@@ -44,8 +44,8 @@ struct DevFSHostApp {
         let pipe = Pipe()
         check.standardOutput = pipe
         try? check.run()
-        check.waitUntilExit()
         let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        check.waitUntilExit()
         if !out.contains(" on \(mountRoot) (bazelfs,") {
             let mnt = Process()
             mnt.executableURL = URL(fileURLWithPath: "/sbin/mount")
@@ -150,6 +150,40 @@ struct DevFSHostApp {
         return "\(UInt64(b)) B"
     }
 
+    private static func parseComment(_ lines: [String], prefix: String) -> String? {
+        for line in lines where line.hasPrefix(prefix) {
+            let val = line.dropFirst(prefix.count).trimmingCharacters(in: .whitespaces)
+            if !val.isEmpty { return val }
+        }
+        return nil
+    }
+
+    private static func liveProcessRSSBytes() -> (ext: Double, host: Double) {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/bin/ps")
+        p.arguments = ["-axo", "rss=,comm="]
+        let pipe = Pipe()
+        p.standardOutput = pipe
+        p.standardError = FileHandle.nullDevice
+        try? p.run()
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        p.waitUntilExit()
+        var extKB = 0.0
+        var hostKB = 0.0
+        for line in out.components(separatedBy: .newlines) {
+            let trimmed = line.trimmingCharacters(in: .whitespaces)
+            guard let sp = trimmed.firstIndex(where: { $0 == " " || $0 == "\t" }) else { continue }
+            guard let kb = Double(trimmed[..<sp]) else { continue }
+            let comm = trimmed[sp...].trimmingCharacters(in: .whitespaces)
+            if comm.hasSuffix("/DevFSExtension") || comm == "DevFSExtension" {
+                extKB += kb
+            } else if comm.hasSuffix("/bazel.fskit") || comm == "bazel.fskit" {
+                hostKB += kb
+            }
+        }
+        return (extKB * 1024.0, hostKB * 1024.0)
+    }
+
     private static func printGolden4Status(metricsPort: UInt16, mountRoot: String, casRoot: String) {
         let health = fetchMetrics(port: metricsPort, path: "/healthz")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "UNREACHABLE"
         guard let raw = fetchMetrics(port: metricsPort, path: "/metrics") else {
@@ -159,9 +193,13 @@ struct DevFSHostApp {
         let lines = raw.components(separatedBy: .newlines)
 
         let extUptime = parseMetricValue(lines, name: "bazelfs_extension_uptime_seconds")
+        let buildsOk = UInt64(parseMetricValue(lines, name: "bazelfs_builds_total", labelMatch: "outcome=\"success\""))
+        let buildsFail = UInt64(parseMetricValue(lines, name: "bazelfs_builds_total", labelMatch: "outcome=\"failed\""))
+
         let vfsOps = UInt64(sumMetric(lines, name: "bazelfs_vfs_ops_total"))
         let rosRpcs = UInt64(sumMetric(lines, name: "bazelfs_ros_rpcs_total"))
         let staged = UInt64(parseMetricValue(lines, name: "bazelfs_ros_staged_artifacts_total"))
+        let stagedBytes = parseMetricValue(lines, name: "bazelfs_ros_staged_bytes_total")
         let xattrHits = UInt64(parseMetricValue(lines, name: "bazelfs_xattr_digest_hits_total"))
         let bytesRead = parseMetricValue(lines, name: "bazelfs_vfs_bytes_total", labelMatch: "direction=\"read\"")
         let bytesWritten = parseMetricValue(lines, name: "bazelfs_vfs_bytes_total", labelMatch: "direction=\"write\"")
@@ -171,9 +209,13 @@ struct DevFSHostApp {
         let negBusts = UInt64(parseMetricValue(lines, name: "bazelfs_vfs_neg_bust_paths_total"))
 
         let vfsErr = UInt64(sumMetric(lines, name: "bazelfs_vfs_errors_total"))
+        let vfsEnoent = UInt64(parseMetricValue(lines, name: "bazelfs_vfs_enoent_total"))
+        let vfsExpected = UInt64(parseMetricValue(lines, name: "bazelfs_vfs_expected_errnos_total"))
         let rosErr = UInt64(sumMetric(lines, name: "bazelfs_ros_errors_total"))
         let casErr = UInt64(parseMetricValue(lines, name: "bazelfs_cas_fetch_errors_total"))
         let integrityErr = UInt64(parseMetricValue(lines, name: "bazelfs_cas_integrity_mismatches_total"))
+        let lastVfsErr = parseComment(lines, prefix: "# LAST_VFS_ERROR:")
+        let lastRosErr = parseComment(lines, prefix: "# LAST_ROS_ERROR:")
 
         let inflightVfs = UInt64(parseMetricValue(lines, name: "bazelfs_inflight_vfs_ops"))
         let inflightRos = UInt64(parseMetricValue(lines, name: "bazelfs_inflight_ros_rpcs"))
@@ -181,12 +223,18 @@ struct DevFSHostApp {
         let views = UInt64(parseMetricValue(lines, name: "bazelfs_active_views"))
         let inodes = UInt64(parseMetricValue(lines, name: "bazelfs_inodes_total"))
         let negTracked = UInt64(parseMetricValue(lines, name: "bazelfs_neg_entries_tracked"))
+        let dirtyMem = parseMetricValue(lines, name: "bazelfs_dirty_mem_bytes")
+        let dirtyCap = max(1.0, parseMetricValue(lines, name: "bazelfs_dirty_mem_cap_bytes"))
+        let dirtyDiskFiles = UInt64(parseMetricValue(lines, name: "bazelfs_dirty_disk_files"))
+        let dirtySpills = UInt64(parseMetricValue(lines, name: "bazelfs_dirty_spills_total"))
         let casDiskBlobs = UInt64(parseMetricValue(lines, name: "bazelfs_cas_disk_blobs"))
         let casDiskBytes = parseMetricValue(lines, name: "bazelfs_cas_disk_bytes")
+        let rss = liveProcessRSSBytes()
 
         let hitRate = (casLocal + casRemote) > 0 ? (Double(casLocal) / Double(casLocal + casRemote) * 100.0) : 100.0
+        let avoidedPct = stagedBytes > 0 ? max(0.0, (1.0 - casNetBytes / stagedBytes) * 100.0) : 0.0
 
-        print("bazel.fskit.app  [\(health.uppercased())]  uptime=\(String(format: "%.0fs", extUptime))")
+        print("bazel.fskit.app  [\(health.uppercased())]  uptime=\(String(format: "%.0fs", extUptime))  builds=\(buildsOk) ok / \(buildsFail) failed")
         print("  Mount : \(mountRoot)")
         print("  CAS   : \(casRoot)/blobs  (\(casDiskBlobs) blobs, \(fmtBytes(casDiskBytes)))")
         print("  Prom  : http://127.0.0.1:\(metricsPort)/metrics  (/healthz)")
@@ -207,21 +255,28 @@ struct DevFSHostApp {
             }
         }
         print("")
-        print("2. TRAFFIC")
+        print("2. TRAFFIC & SAVINGS")
         print("  VFS ops            : \(vfsOps)  (read=\(fmtBytes(bytesRead)), write=\(fmtBytes(bytesWritten)))")
-        print("  ROS RPCs           : \(rosRpcs)  (staged_artifacts=\(staged), neg_busts=\(negBusts))")
+        print("  ROS RPCs           : \(rosRpcs)  (staged=\(staged) files / \(fmtBytes(stagedBytes)), neg_busts=\(negBusts))")
         print("  CAS reads          : local=\(casLocal), remote=\(casRemote) (\(String(format: "%.1f%%", hitRate)) local hit) | net_fetched=\(fmtBytes(casNetBytes))")
+        if stagedBytes > 0 {
+            print("  Network avoided    : \(String(format: "%.1f%%", avoidedPct))  (\(fmtBytes(max(0, stagedBytes - casNetBytes))) never downloaded)")
+        }
         print("  xattr(devfs.sha256): \(xattrHits) zero-read digest hits")
         print("")
         print("3. ERRORS")
-        print("  VFS errors         : \(vfsErr)")
+        print("  VFS errors         : \(vfsErr)  (expected probes: \(vfsEnoent) ENOENT, \(vfsExpected) EEXIST/EROFS/ENOTEMPTY)")
+        if let e = lastVfsErr { print("    last VFS error   : \(e)") }
         print("  ROS errors         : \(rosErr)")
+        if let e = lastRosErr { print("    last ROS error   : \(e)") }
         print("  CAS fetch errors   : \(casErr)")
         print("  SHA-256 mismatches : \(integrityErr)")
         print("")
-        print("4. SATURATION")
+        print("4. SATURATION & MEMORY")
         print("  In-flight          : vfs=\(inflightVfs), ros=\(inflightRos), cas_fetch=\(inflightCas)")
         print("  Active views       : \(views) worktree views  (\(inodes) live inodes)")
+        print("  Dirty RAM buffer   : \(fmtBytes(dirtyMem)) / \(fmtBytes(dirtyCap)) (\(String(format: "%.1f%%", dirtyMem / dirtyCap * 100.0))) | spilled_files=\(dirtyDiskFiles) (spills=\(dirtySpills))")
+        print("  Process RSS        : extension=\(fmtBytes(rss.ext)), host_proxy=\(fmtBytes(rss.host))")
         print("  Neg-dentry table   : \(negTracked) / 131072 (\(String(format: "%.1f%%", Double(negTracked) / 131072.0 * 100.0)))")
     }
 }

@@ -78,11 +78,32 @@ pub enum PathStat {
     Dir,
 }
 
-const INLINE_DIRTY_LIMIT: u64 = 256 * 1024; // Keep small dirty files (<=256 KiB) in RAM; spill larger to APFS.
+const INLINE_DIRTY_LIMIT: u64 = 256 * 1024; // Per-file RAM threshold (<=256 KiB); larger spills to APFS.
+const MAX_TOTAL_DIRTY_MEM: u64 = 256 * 1024 * 1024; // Global in-RAM dirty cap (256 MiB); excess spills to APFS.
+
+#[derive(Default)]
+struct DirtyBudget {
+    mem_bytes: AtomicU64,
+    disk_files: AtomicU64,
+    spills: AtomicU64,
+}
+
+impl DirtyBudget {
+    fn adjust_mem(&self, old: u64, new: u64) {
+        if new >= old {
+            self.mem_bytes.fetch_add(new - old, Ordering::Relaxed);
+        } else {
+            self.mem_bytes.fetch_sub(old - new, Ordering::Relaxed);
+        }
+    }
+    fn mem_bytes(&self) -> u64 {
+        self.mem_bytes.load(Ordering::Relaxed)
+    }
+}
 
 /// Private writable storage for a Dirty inode:
-/// - `Mem`: zero APFS syscalls for small ephemeral files (.params, manifests, ._*, tiny .o)
-/// - `Disk`: on-demand APFS backing for large/sparse files (B08, B36, B37: no permanent FD)
+/// - `Mem`: zero APFS syscalls for small ephemeral files (.params, manifests, tiny .o) within global 256 MiB cap
+/// - `Disk`: on-demand APFS backing for large/sparse files or when global RAM budget is full (B08, B36, B37)
 enum DirtyStore {
     Mem(Mutex<Vec<u8>>),
     Disk(PathBuf),
@@ -90,17 +111,33 @@ enum DirtyStore {
 
 struct Backing {
     store: DirtyStore,
+    budget: Arc<DirtyBudget>,
+    tracked_mem: AtomicU64,
 }
 
 impl Backing {
-    fn new_mem() -> Self {
-        Self { store: DirtyStore::Mem(Mutex::new(Vec::new())) }
+    fn new_mem(budget: Arc<DirtyBudget>) -> Self {
+        Self {
+            store: DirtyStore::Mem(Mutex::new(Vec::new())),
+            budget,
+            tracked_mem: AtomicU64::new(0),
+        }
     }
 
-    fn new_disk(dir: &Path, id: u64) -> Result<Self, FsError> {
+    fn new_disk(dir: &Path, id: u64, budget: Arc<DirtyBudget>) -> Result<Self, FsError> {
         let path = dir.join(format!("d_{}_{id}", std::process::id()));
         OpenOptions::new().write(true).create_new(true).open(&path).map_err(io_err)?;
-        Ok(Self { store: DirtyStore::Disk(path) })
+        budget.disk_files.fetch_add(1, Ordering::Relaxed);
+        Ok(Self {
+            store: DirtyStore::Disk(path),
+            budget,
+            tracked_mem: AtomicU64::new(0),
+        })
+    }
+
+    fn update_tracked_mem(&self, new_len: u64) {
+        let old = self.tracked_mem.swap(new_len, Ordering::Relaxed);
+        self.budget.adjust_mem(old, new_len);
     }
 
     fn write_all(&self, data: &[u8]) -> Result<(), FsError> {
@@ -109,6 +146,7 @@ impl Backing {
                 let mut g = v.lock().unwrap();
                 g.clear();
                 g.extend_from_slice(data);
+                self.update_tracked_mem(g.len() as u64);
                 Ok(())
             }
             DirtyStore::Disk(path) => {
@@ -126,6 +164,7 @@ impl Backing {
                 let end = off + data.len();
                 if g.len() < end { g.resize(end, 0); }
                 g[off..end].copy_from_slice(data);
+                self.update_tracked_mem(g.len() as u64);
                 Ok(data.len())
             }
             DirtyStore::Disk(path) => {
@@ -171,7 +210,12 @@ impl Backing {
 
     fn set_len(&self, new_size: u64) -> Result<(), FsError> {
         match &self.store {
-            DirtyStore::Mem(v) => { v.lock().unwrap().resize(new_size as usize, 0); Ok(()) }
+            DirtyStore::Mem(v) => {
+                let mut g = v.lock().unwrap();
+                g.resize(new_size as usize, 0);
+                self.update_tracked_mem(g.len() as u64);
+                Ok(())
+            }
             DirtyStore::Disk(path) => {
                 OpenOptions::new().write(true).open(path).map_err(io_err)?.set_len(new_size).map_err(io_err)
             }
@@ -206,8 +250,12 @@ impl Backing {
 
 impl Drop for Backing {
     fn drop(&mut self) {
-        if let DirtyStore::Disk(path) = &self.store {
-            let _ = fs::remove_file(path);
+        match &self.store {
+            DirtyStore::Mem(_) => self.update_tracked_mem(0),
+            DirtyStore::Disk(path) => {
+                let _ = fs::remove_file(path);
+                self.budget.disk_files.fetch_sub(1, Ordering::Relaxed);
+            }
         }
     }
 }
@@ -346,6 +394,10 @@ pub struct CoreSnapshot {
     pub inodes_total: usize,
     pub neg_entries_tracked: usize,
     pub cas_verified_blobs: usize,
+    pub dirty_mem_bytes: u64,
+    pub dirty_mem_cap_bytes: u64,
+    pub dirty_disk_files: u64,
+    pub dirty_spills_total: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -363,6 +415,7 @@ pub struct FsCore {
     uid: u32,
     gid: u32,
     backing_seq: AtomicU64,
+    dirty_budget: Arc<DirtyBudget>,
     state: Mutex<State>,
     quiesce_cv: Condvar,
 }
@@ -386,6 +439,7 @@ impl FsCore {
         inodes.insert(ROOT_INO, Inode::new(ROOT_INO, ROOT_VIEW, 0o555, 2, uid, gid, now, InodeKind::Dir(DirData::new(ROOT_INO))));
         Self {
             cas, fetcher, uid, gid, backing_seq: AtomicU64::new(1),
+            dirty_budget: Arc::new(DirtyBudget::default()),
             state: Mutex::new(State {
                 next_ino: ROOT_INO + 1,
                 next_view: 1,
@@ -411,6 +465,10 @@ impl FsCore {
             inodes_total: st.inodes.len(),
             neg_entries_tracked: st.neg_entries.len(),
             cas_verified_blobs: self.cas.verified_count(),
+            dirty_mem_bytes: self.dirty_budget.mem_bytes(),
+            dirty_mem_cap_bytes: MAX_TOTAL_DIRTY_MEM,
+            dirty_disk_files: self.dirty_budget.disk_files.load(Ordering::Relaxed),
+            dirty_spills_total: self.dirty_budget.spills.load(Ordering::Relaxed),
         }
     }
 
@@ -920,13 +978,22 @@ impl FsCore {
         };
         let (backing, old_size, installed_backing) = match cur {
             FileState::Dirty { backing, size } => {
-                if backing.is_mem() && target_end.max(size) > INLINE_DIRTY_LIMIT {
-                    // Spill small in-memory buffer transparently to APFS Backing.
-                    let disk = Arc::new(Backing::new_disk(self.cas.dirty_dir(), self.backing_seq.fetch_add(1, Ordering::Relaxed))?);
+                let est = target_end.max(size);
+                let delta = est.saturating_sub(size);
+                let over_cap = est > INLINE_DIRTY_LIMIT
+                    || self.dirty_budget.mem_bytes().saturating_add(delta) > MAX_TOTAL_DIRTY_MEM;
+                if backing.is_mem() && over_cap {
+                    // Spill in-memory buffer transparently to APFS Backing (per-file or global 256 MiB cap).
+                    let disk = Arc::new(Backing::new_disk(
+                        self.cas.dirty_dir(),
+                        self.backing_seq.fetch_add(1, Ordering::Relaxed),
+                        Arc::clone(&self.dirty_budget),
+                    )?);
                     if let Some(bytes) = backing.snapshot_mem() {
                         if !bytes.is_empty() { disk.write_all(&bytes)?; }
                     }
                     if size > 0 { disk.set_len(size)?; }
+                    self.dirty_budget.spills.fetch_add(1, Ordering::Relaxed);
                     (disk, size, true)
                 } else {
                     (backing, size, false)
@@ -935,10 +1002,16 @@ impl FsCore {
             FileState::Immutable(blob) => {
                 let copy_len = copy_prefix_limit.map(|lim| lim.min(blob.size)).unwrap_or(blob.size);
                 let final_est = target_end.max(copy_len);
-                let backing = if final_est <= INLINE_DIRTY_LIMIT {
-                    Arc::new(Backing::new_mem())
+                let fits_ram = final_est <= INLINE_DIRTY_LIMIT
+                    && self.dirty_budget.mem_bytes().saturating_add(final_est) <= MAX_TOTAL_DIRTY_MEM;
+                let backing = if fits_ram {
+                    Arc::new(Backing::new_mem(Arc::clone(&self.dirty_budget)))
                 } else {
-                    Arc::new(Backing::new_disk(self.cas.dirty_dir(), self.backing_seq.fetch_add(1, Ordering::Relaxed))?)
+                    Arc::new(Backing::new_disk(
+                        self.cas.dirty_dir(),
+                        self.backing_seq.fetch_add(1, Ordering::Relaxed),
+                        Arc::clone(&self.dirty_budget),
+                    )?)
                 };
                 if copy_len > 0 {
                     let prefix = self.cas.read_slice(blob, 0, copy_len as usize, self.fetcher.as_ref())?;
@@ -1023,7 +1096,7 @@ impl FsCore {
         }
         let fino = st.alloc_ino();
         // Small newly-created files start purely in RAM (0 APFS syscalls!); spill to disk if > 256 KiB.
-        let backing = Arc::new(Backing::new_mem());
+        let backing = Arc::new(Backing::new_mem(Arc::clone(&self.dirty_budget)));
         let exclusive_verf = match cmode { CreateMode::Exclusive(v) => Some(v), _ => None };
         let now = TimeSpec::now();
         let child = Inode::new(fino, view_id, mode, 1, self.uid, self.gid, now, InodeKind::File {

@@ -8,6 +8,8 @@
     <string>bazel.fskit.app</string>
     <key>CFBundleExecutable</key>
     <string>bazel.fskit</string>
+    <key>CFBundleIconFile</key>
+    <string>AppIcon</string>
     <key>CFBundleIdentifier</key>
     <string>app.fskit.bazel</string>
     <key>CFBundleInfoDictionaryVersion</key>

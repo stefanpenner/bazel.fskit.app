@@ -1,6 +1,12 @@
-# bazel.fskit.app
+<p align="center">
+  <img src="assets/icon.png" width="112" height="112" alt="bazel.fskit.app icon" />
+</p>
 
-An Apple **FSKit V3** (macOS 27.0+) filesystem for Bazel 9+'s `--experimental_remote_output_service`.
+<h1 align="center">bazel.fskit.app</h1>
+
+<p align="center">
+  An Apple <strong>FSKit V3</strong> (macOS 27.0+) filesystem for Bazel 9+'s <code>--experimental_remote_output_service</code>.
+</p>
 
 It mounts a single content-addressed virtual filesystem at `~/devfs/mnt` and backs every worktree's `bazel-out/` with one shared, SHA-256-verified local blob store (`~/devfs/cas/blobs`).
 
@@ -27,18 +33,27 @@ If you run Bazel on macOS with a remote cache or RBE—especially with multiple 
 
 | Metric | Plain APFS (`bazel-out/`) | `bazel.fskit.app` |
 |---|---:|---:|
-| Multi-worktree `bazel-out/` disk (~17 worktrees) | **57 GB** | **65–87 MB** shared CAS (~650× less) |
+| Multi-worktree `bazel-out/` disk (~17 worktrees) | **57 GB** (accumulated) | **65–284 MB** shared CAS (~200–650× less) |
 | Multi-crate build (`starlift-cli` + `analysis` + `facts`, 1,980 files / 924 MiB logical) | **142 MB** written per worktree | **15 MB** fetched (65 MB after running the 50 MB CLI binary); **0 B** on other worktrees |
 | Network bytes fetched for untouched outputs | All toplevel outputs downloaded per worktree | **0 B** |
 | Incremental edit → rebuild → test | ~1.6 s | **1.59 s** |
 | Clean 1,264-action remote-cache build (`--disk_cache=`) | **10.1 s** | **15.9 s** |
 | AppleDouble `._*` sidecar files | 0 | **0** |
 
-### Honest trade-offs
+**Why the disk footprint drops by orders of magnitude (no compression):** blobs in `~/devfs/cas/blobs/` are stored raw/uncompressed so `pread()` stays zero-copy through macOS's unified buffer cache. The reduction is purely **(1) lazy hydration**—remote outputs that no local process ever reads stay as ~1 KB metadata pointers in RAM (0 bytes on disk)—multiplied by **(2) cross-worktree SHA-256 deduplication** across all ~17 worktrees. *(Note: the 57 GB APFS baseline was accumulated across weeks of building many targets; `~/devfs/cas/blobs/` starts at ~65–284 MB and grows only as unique blobs are actually read.)*
+
+### Honest trade-offs & what's still missing
 
 - **Cold clean builds are currently ~5.8s slower than APFS on 1,264 actions** (`15.9s` vs `10.1s`). FSKit V3 does not yet expose a kernel directory-entry invalidation call for out-of-band gRPC mutations, so the host proxy invalidates XNU's negative namecache with `open(O_CREAT|O_EXCL)` on paths Bazel previously probed as `ENOENT`.
-- **Requires a remote cache or RBE endpoint.** Bazel rejects `--experimental_remote_output_service` if both `--remote_cache` and `--remote_executor` are empty (e.g., `--config=offline` must clear the flag).
+- **Requires a remote cache or RBE endpoint.** Bazel rejects `--experimental_remote_output_service` if both `--remote_cache` and `--remote_executor` are empty—repos without a remote cache (or `--config=offline`) must pass `--config=apfs` (or clear the flag in their repo `.bazelrc`).
+- **Single remote-cache config per mount (`devfs.json`).** Works out of the box with any REv2 `ByteStream/Read` server—**BuildBuddy**, **NativeLink**, **Buildbarn**, **EngFlow**, `bazel-remote`—including custom auth headers and mTLS (`tls_client_cert`/`tls_client_key`). If a single machine switches between multiple *different* remote caches (e.g., BuildBuddy Cloud + a separate LAN mTLS RBE cluster), per-endpoint dynamic routing isn't implemented yet; opt those configs out via `--experimental_remote_output_service=`.
+- **No automatic CAS disk LRU eviction yet.** `~/devfs/cas/blobs/` grows monotonically as unique blobs are hydrated (in practice tens/hundreds of MB, far smaller than APFS `bazel-out/`, and safe to prune when unmounted). A size-capped LRU GC is next on the roadmap.
 - **No hardlinks (`ENOTSUP`)** and **ephemeral mount views**: unmounting/rebooting drops in-memory view trees cleanly (`ESTALE`), while `~/devfs/cas/blobs/` persists on disk.
+
+### Memory & disk behavior (APFS vs `bazel.fskit.app`)
+- **Immutable/remote outputs** live in `~/devfs/cas/blobs/` on APFS, deduplicated by SHA-256 across all worktrees and read through macOS's unified buffer cache (UBC)—zero duplicate RAM.
+- **Local writes (dirty files)** stay in RAM only while small (`<= 256 KiB` per file) AND within a global **256 MiB** in-RAM dirty budget (`MAX_TOTAL_DIRTY_MEM`). Larger files—or anything beyond the 256 MiB cap—spill automatically to private APFS files under `~/devfs/cas/dirty/`, which are unlinked immediately on deletion/drop.
+- **Per-inode metadata** stays in RAM (~1–2 KB per live inode; ~50k inodes is ~50–100 MB) and is subject to normal macOS virtual memory paging under pressure.
 
 ---
 
@@ -123,17 +138,21 @@ Create `~/devfs/cas/devfs.json` (mode `0600`):
 
 To keep it running across logins, put `/Applications/bazel.fskit.app/Contents/MacOS/bazel.fskit --serve` in `~/Library/LaunchAgents/app.fskit.bazel.plist` (`RunAtLoad` + `KeepAlive`) and load it with `launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/app.fskit.bazel.plist`.
 
-### 5. Point Bazel at it (`~/.bazelrc`)
+### 5. Enable machine-wide by default (`~/.bazelrc`)
+
+Putting the flags in `~/.bazelrc` turns `bazel.fskit.app` on automatically for every Bazel 9+ repo and git worktree on your Mac:
 
 ```bazelrc
 startup --unix_digest_hash_attribute_name=devfs.sha256
 build --experimental_remote_output_service=grpc://127.0.0.1:8980
 build --experimental_remote_output_service_output_path_prefix=/Users/<you>/devfs/mnt
 
-# Opt-outs
+# Opt-outs (for offline builds, repos without a remote cache, or alternate RBE endpoints)
 build:offline --experimental_remote_output_service=
 build:apfs --experimental_remote_output_service=
 ```
+
+*(Note: if you also work in Bazel repos that do **not** configure `--remote_cache` or `--remote_executor`, pass `--config=apfs` or add `build --experimental_remote_output_service=` to that repo's `.bazelrc`.)*
 
 Verify it is active on any build:
 ```bash
@@ -145,12 +164,13 @@ readlink -f bazel-out
 
 ## Observability (SRE Golden 4 Signals)
 
-Built-in lock-free telemetry (`src/metrics.rs`) covering **Latency**, **Traffic**, **Errors**, and **Saturation** across VFS ops, Bazel ROS RPCs, remote CAS ByteStream fetches, and XNU negative-dentry invalidations:
+Built-in lock-free telemetry (`src/metrics.rs`) covering **Latency**, **Traffic & Savings**, **Errors**, and **Saturation & Memory** across VFS ops, Bazel ROS RPCs, remote CAS ByteStream fetches, dirty RAM spills, and XNU negative-dentry invalidations:
 
-- **Terminal dashboard**:
+- **Terminal dashboard** (best way to check in days later):
   ```bash
   /Applications/bazel.fskit.app/Contents/MacOS/bazel.fskit --status
   ```
+  Key numbers to check: `Network avoided %` (`staged_bytes` vs `net_fetched`), `CAS local hit %`, `builds ok / failed`, `VFS/ROS/CAS/SHA-256 errors` (with last error string if non-zero), `Dirty RAM buffer` + `spills`, and live `Process RSS` of `DevFSExtension` and `bazel.fskit`.
 - **Prometheus scrape endpoint** (`0.0.4` histograms, counters, gauges):
   ```bash
   curl http://127.0.0.1:9108/metrics

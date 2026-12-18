@@ -8,7 +8,7 @@ use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::tcb::core::FsCore;
@@ -119,11 +119,14 @@ pub struct ExtensionMetrics {
     pub cas_bytes_fetched: AtomicU64,
     pub xattr_digest_hits: AtomicU64,
     pub ros_staged_artifacts: AtomicU64,
+    pub ros_staged_bytes: AtomicU64,
     // 3. Errors
     vfs_errors: [AtomicU64; 13],
     vfs_enoent: [AtomicU64; 13],
+    pub vfs_expected_errnos: AtomicU64,
     pub cas_fetch_errors: AtomicU64,
     pub cas_integrity_mismatches: AtomicU64,
+    last_vfs_error: Mutex<String>,
     // 4. Saturation
     pub inflight_vfs_ops: AtomicI64,
     pub inflight_cas_fetches: AtomicI64,
@@ -149,10 +152,13 @@ impl ExtensionMetrics {
             cas_bytes_fetched: AtomicU64::new(0),
             xattr_digest_hits: AtomicU64::new(0),
             ros_staged_artifacts: AtomicU64::new(0),
+            ros_staged_bytes: AtomicU64::new(0),
             vfs_errors: std::array::from_fn(|_| AtomicU64::new(0)),
             vfs_enoent: std::array::from_fn(|_| AtomicU64::new(0)),
+            vfs_expected_errnos: AtomicU64::new(0),
             cas_fetch_errors: AtomicU64::new(0),
             cas_integrity_mismatches: AtomicU64::new(0),
+            last_vfs_error: Mutex::new(String::new()),
             inflight_vfs_ops: AtomicI64::new(0),
             inflight_cas_fetches: AtomicI64::new(0),
         }
@@ -173,9 +179,13 @@ impl ExtensionMetrics {
             if errno == 2 {
                 // ENOENT (expected on negative lookups / Bazel probes)
                 self.vfs_enoent[op_idx].fetch_add(1, Ordering::Relaxed);
-            } else if errno != 0 && errno != 17 && errno != 93 {
-                // Real error (exclude EEXIST=17 on mkdir/O_CREAT|O_EXCL probes and ENOATTR=93 on xattr probes)
+            } else if errno == 17 || errno == 30 || errno == 66 || errno == 93 {
+                // Expected POSIX probes: EEXIST(17), EROFS(30 on mount-root Spotlight/Finder probes),
+                // ENOTEMPTY(66 on Bazel rmdir probes), ENOATTR(93 on xattr probes)
+                self.vfs_expected_errnos.fetch_add(1, Ordering::Relaxed);
+            } else if errno != 0 {
                 self.vfs_errors[op_idx].fetch_add(1, Ordering::Relaxed);
+                *self.last_vfs_error.lock().unwrap() = format!("op={} errno={}", VFS_OPS[op_idx], errno);
             }
         }
     }
@@ -232,8 +242,12 @@ impl ExtensionMetrics {
         let _ = writeln!(out, "# TYPE bazelfs_ros_staged_artifacts_total counter");
         let _ = writeln!(out, "bazelfs_ros_staged_artifacts_total {}", self.ros_staged_artifacts.load(Ordering::Relaxed));
 
+        let _ = writeln!(out, "# HELP bazelfs_ros_staged_bytes_total Total logical bytes of artifacts staged lazily (compare vs cas_bytes_fetched_total).");
+        let _ = writeln!(out, "# TYPE bazelfs_ros_staged_bytes_total counter");
+        let _ = writeln!(out, "bazelfs_ros_staged_bytes_total {}", self.ros_staged_bytes.load(Ordering::Relaxed));
+
         // --- GOLDEN SIGNAL 3: ERRORS ---
-        let _ = writeln!(out, "# HELP bazelfs_vfs_errors_total Non-ENOENT/ENOATTR VFS errors by operation.");
+        let _ = writeln!(out, "# HELP bazelfs_vfs_errors_total Unexpected VFS errors by operation.");
         let _ = writeln!(out, "# TYPE bazelfs_vfs_errors_total counter");
         let mut total_vfs_err = 0u64;
         for (i, &op) in VFS_OPS.iter().enumerate() {
@@ -246,9 +260,16 @@ impl ExtensionMetrics {
         if total_vfs_err == 0 {
             let _ = writeln!(out, "bazelfs_vfs_errors_total{{op=\"all\"}} 0");
         }
+        let last_err = self.last_vfs_error.lock().unwrap().clone();
+        if !last_err.is_empty() {
+            let _ = writeln!(out, "# LAST_VFS_ERROR: {last_err}");
+        }
         let _ = writeln!(out, "# HELP bazelfs_vfs_enoent_total Expected ENOENT lookup probes.");
         let _ = writeln!(out, "# TYPE bazelfs_vfs_enoent_total counter");
         let _ = writeln!(out, "bazelfs_vfs_enoent_total {}", self.vfs_enoent[0].load(Ordering::Relaxed));
+        let _ = writeln!(out, "# HELP bazelfs_vfs_expected_errnos_total Expected POSIX probe errnos (EEXIST/EROFS/ENOTEMPTY/ENOATTR).");
+        let _ = writeln!(out, "# TYPE bazelfs_vfs_expected_errnos_total counter");
+        let _ = writeln!(out, "bazelfs_vfs_expected_errnos_total {}", self.vfs_expected_errnos.load(Ordering::Relaxed));
 
         let _ = writeln!(out, "# HELP bazelfs_cas_fetch_errors_total Failed remote CAS ByteStream fetches.");
         let _ = writeln!(out, "# TYPE bazelfs_cas_fetch_errors_total counter");
@@ -283,6 +304,22 @@ impl ExtensionMetrics {
         let _ = writeln!(out, "# TYPE bazelfs_cas_verified_blobs gauge");
         let _ = writeln!(out, "bazelfs_cas_verified_blobs {}", snap.cas_verified_blobs);
 
+        let _ = writeln!(out, "# HELP bazelfs_dirty_mem_bytes In-RAM small dirty file bytes currently held (auto-spills to APFS above cap).");
+        let _ = writeln!(out, "# TYPE bazelfs_dirty_mem_bytes gauge");
+        let _ = writeln!(out, "bazelfs_dirty_mem_bytes {}", snap.dirty_mem_bytes);
+
+        let _ = writeln!(out, "# HELP bazelfs_dirty_mem_cap_bytes Global in-RAM dirty file budget in bytes.");
+        let _ = writeln!(out, "# TYPE bazelfs_dirty_mem_cap_bytes gauge");
+        let _ = writeln!(out, "bazelfs_dirty_mem_cap_bytes {}", snap.dirty_mem_cap_bytes);
+
+        let _ = writeln!(out, "# HELP bazelfs_dirty_disk_files Active dirty files currently spilled to APFS backing files.");
+        let _ = writeln!(out, "# TYPE bazelfs_dirty_disk_files gauge");
+        let _ = writeln!(out, "bazelfs_dirty_disk_files {}", snap.dirty_disk_files);
+
+        let _ = writeln!(out, "# HELP bazelfs_dirty_spills_total Total times an in-RAM dirty file spilled to APFS.");
+        let _ = writeln!(out, "# TYPE bazelfs_dirty_spills_total counter");
+        let _ = writeln!(out, "bazelfs_dirty_spills_total {}", snap.dirty_spills_total);
+
         out
     }
 }
@@ -294,9 +331,12 @@ pub struct ProxyMetrics {
     pub neg_bust_latency: Histogram,
     ros_rpcs: [AtomicU64; 6],
     ros_errors: [AtomicU64; 6],
+    pub builds_succeeded: AtomicU64,
+    pub builds_failed: AtomicU64,
     pub neg_bust_paths_total: AtomicU64,
     pub inflight_ros_rpcs: AtomicI64,
     pub inflight_neg_busts: AtomicI64,
+    last_ros_error: Mutex<String>,
 }
 
 impl Default for ProxyMetrics {
@@ -313,9 +353,12 @@ impl ProxyMetrics {
             neg_bust_latency: Histogram::new(),
             ros_rpcs: std::array::from_fn(|_| AtomicU64::new(0)),
             ros_errors: std::array::from_fn(|_| AtomicU64::new(0)),
+            builds_succeeded: AtomicU64::new(0),
+            builds_failed: AtomicU64::new(0),
             neg_bust_paths_total: AtomicU64::new(0),
             inflight_ros_rpcs: AtomicI64::new(0),
             inflight_neg_busts: AtomicI64::new(0),
+            last_ros_error: Mutex::new(String::new()),
         }
     }
 
@@ -326,13 +369,15 @@ impl ProxyMetrics {
     }
 
     #[inline]
-    pub fn end_rpc(&self, method_idx: usize, t0: Instant, is_err: bool) {
+    pub fn end_rpc(&self, method_idx: usize, t0: Instant, err: Option<&str>) {
         self.inflight_ros_rpcs.fetch_sub(1, Ordering::Relaxed);
         if method_idx < self.ros_rpcs.len() {
             self.ros_rpcs[method_idx].fetch_add(1, Ordering::Relaxed);
             self.ros_latency[method_idx].observe(t0.elapsed());
-            if is_err {
+            if let Some(msg) = err {
                 self.ros_errors[method_idx].fetch_add(1, Ordering::Relaxed);
+                let clean = msg.replace('\n', " ");
+                *self.last_ros_error.lock().unwrap() = format!("method={} {}", ROS_METHODS[method_idx], clean);
             }
         }
     }
@@ -368,6 +413,11 @@ impl ProxyMetrics {
         let _ = writeln!(out, "# TYPE bazelfs_vfs_neg_bust_paths_total counter");
         let _ = writeln!(out, "bazelfs_vfs_neg_bust_paths_total {}", self.neg_bust_paths_total.load(Ordering::Relaxed));
 
+        let _ = writeln!(out, "# HELP bazelfs_builds_total Total finalized Bazel builds by outcome.");
+        let _ = writeln!(out, "# TYPE bazelfs_builds_total counter");
+        let _ = writeln!(out, "bazelfs_builds_total{{outcome=\"success\"}} {}", self.builds_succeeded.load(Ordering::Relaxed));
+        let _ = writeln!(out, "bazelfs_builds_total{{outcome=\"failed\"}} {}", self.builds_failed.load(Ordering::Relaxed));
+
         let _ = writeln!(out, "# HELP bazelfs_ros_errors_total Total Bazel ROS RPC errors by method.");
         let _ = writeln!(out, "# TYPE bazelfs_ros_errors_total counter");
         let mut total_err = 0u64;
@@ -380,6 +430,10 @@ impl ProxyMetrics {
         }
         if total_err == 0 {
             let _ = writeln!(out, "bazelfs_ros_errors_total{{method=\"all\"}} 0");
+        }
+        let last_ros = self.last_ros_error.lock().unwrap().clone();
+        if !last_ros.is_empty() {
+            let _ = writeln!(out, "# LAST_ROS_ERROR: {last_ros}");
         }
 
         let _ = writeln!(out, "# HELP bazelfs_inflight_ros_rpcs Concurrent Bazel ROS RPCs currently executing.");

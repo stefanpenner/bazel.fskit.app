@@ -87,6 +87,23 @@ impl CasStore {
         for d in [&blobs_dir, &tmp_dir, &dirty_dir] {
             fs::create_dir_all(d).map_err(io_err)?;
         }
+        // Sweep orphaned dirty/tmp files from previous (dead) mount processes.
+        let my_pid = std::process::id().to_string();
+        for dir in [&dirty_dir, &tmp_dir] {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    let name = e.file_name();
+                    let s = name.to_string_lossy();
+                    let is_mine = s
+                        .split('_')
+                        .nth(1)
+                        .is_some_and(|pid_part| pid_part == my_pid);
+                    if !is_mine {
+                        let _ = fs::remove_file(e.path());
+                    }
+                }
+            }
+        }
         Ok(Self {
             blobs_dir,
             tmp_dir,

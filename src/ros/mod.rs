@@ -481,10 +481,11 @@ impl BazelRosService {
                 &mut neg_hit_paths,
                 &mut seen_neg,
             ) {
-                Ok(()) => {
+                Ok(staged_bytes) => {
                     self.metrics.staged_artifacts.fetch_add(1, Ordering::SeqCst);
                     if let Some(em) = self.ext_metrics.lock().unwrap().as_ref() {
                         em.ros_staged_artifacts.fetch_add(1, Ordering::Relaxed);
+                        em.ros_staged_bytes.fetch_add(staged_bytes, Ordering::Relaxed);
                     }
                     RpcStatus {
                         code: 0,
@@ -584,7 +585,7 @@ fn stage_one(
     replaced_inos: &mut Vec<InodeId>,
     neg_hit_paths: &mut Vec<Vec<u8>>,
     seen_neg: &mut HashSet<Vec<u8>>,
-) -> Result<(), (i32, String)> {
+) -> Result<u64, (i32, String)> {
     let clean_path = art.path.trim_start_matches('/');
     let any = art
         .locator
@@ -605,7 +606,7 @@ fn stage_one(
         if let Some(r) = out.replaced_ino {
             replaced_inos.push(r);
         }
-        Ok(())
+        Ok(blob.size)
     } else if any.type_url.ends_with("TreeArtifactLocator") {
         let loc = TreeArtifactLocator::decode(any.value.as_slice())
             .map_err(|e| (3, format!("invalid TreeArtifactLocator: {e}")))?;
@@ -631,10 +632,11 @@ fn stage_one(
             .map_err(|e| (13, format!("stage_dir failed: {e:?}")))?;
         mutated_dirs.extend(d_out.mutated_dirs);
         push_unique_paths(neg_hit_paths, seen_neg, d_out.neg_hit_rel_paths);
+        let mut total_bytes = 0u64;
         if let Some(root_dir) = &tree.root {
-            stage_re_dir(core, view_id, clean_path, root_dir, &child_map, mutated_dirs, replaced_inos, neg_hit_paths, seen_neg)?;
+            total_bytes += stage_re_dir(core, view_id, clean_path, root_dir, &child_map, mutated_dirs, replaced_inos, neg_hit_paths, seen_neg)?;
         }
-        Ok(())
+        Ok(total_bytes)
     } else {
         Err((12, format!("unsupported locator type: {}", any.type_url)))
     }
@@ -650,7 +652,8 @@ fn stage_re_dir(
     replaced_inos: &mut Vec<InodeId>,
     neg_hit_paths: &mut Vec<Vec<u8>>,
     seen_neg: &mut HashSet<Vec<u8>>,
-) -> Result<(), (i32, String)> {
+) -> Result<u64, (i32, String)> {
+    let mut bytes = 0u64;
     for f in &dir.files {
         let d = f.digest.as_ref().ok_or_else(|| (3, "missing file digest".into()))?;
         let blob = parse_re_digest(d)?;
@@ -663,6 +666,7 @@ fn stage_re_dir(
         if let Some(r) = out.replaced_ino {
             replaced_inos.push(r);
         }
+        bytes = bytes.saturating_add(blob.size);
     }
     for s in &dir.symlinks {
         let rel = format!("{prefix}/{}", s.name);
@@ -685,11 +689,11 @@ fn stage_re_dir(
         if let Some(d) = &sub.digest {
             let b = parse_re_digest(d)?;
             if let Some(sub_dir) = children.get(&b) {
-                stage_re_dir(core, view_id, &rel, sub_dir, children, mutated_dirs, replaced_inos, neg_hit_paths, seen_neg)?;
+                bytes = bytes.saturating_add(stage_re_dir(core, view_id, &rel, sub_dir, children, mutated_dirs, replaced_inos, neg_hit_paths, seen_neg)?);
             }
         }
     }
-    Ok(())
+    Ok(bytes)
 }
 
 pub fn parse_re_digest(d: &ReDigest) -> Result<BlobId, (i32, String)> {
@@ -1019,7 +1023,8 @@ impl UnaryService<CleanRequest> for ProxyCleanSvc {
             let res: Result<CleanResponse, Status> = p
                 .forward_unary("/bazel_output_service.BazelOutputService/Clean", request.into_inner())
                 .await;
-            p.metrics.end_rpc(0, t0, res.is_err());
+            let err_s = res.as_ref().err().map(|e| format!("{:?}: {}", e.code(), e.message()));
+            p.metrics.end_rpc(0, t0, err_s.as_deref());
             Ok(tonic::Response::new(res?))
         })
     }
@@ -1039,7 +1044,8 @@ impl UnaryService<StartBuildRequest> for ProxyStartBuildSvc {
             let res: Result<StartBuildResponse, Status> = p
                 .forward_unary("/bazel_output_service.BazelOutputService/StartBuild", req)
                 .await;
-            p.metrics.end_rpc(1, t0, res.is_err());
+            let err_s = res.as_ref().err().map(|e| format!("{:?}: {}", e.code(), e.message()));
+            p.metrics.end_rpc(1, t0, err_s.as_deref());
             let resp = res?;
             let view_root = if !prefix.is_empty() {
                 PathBuf::from(&prefix).join(&resp.output_path_suffix)
@@ -1070,7 +1076,8 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
             let upstream_resp = match upstream_res {
                 Ok(r) => r,
                 Err(e) => {
-                    p.metrics.end_rpc(2, t0, true);
+                    let msg = format!("{:?}: {}", e.code(), e.message());
+                    p.metrics.end_rpc(2, t0, Some(&msg));
                     return Err(e);
                 }
             };
@@ -1097,7 +1104,7 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
                     .await;
                 }
             }
-            p.metrics.end_rpc(2, t0, false);
+            p.metrics.end_rpc(2, t0, None);
             Ok(tonic::Response::new(upstream_resp.into_inner()))
         })
     }
@@ -1112,7 +1119,7 @@ impl UnaryService<FinalizeArtifactsRequest> for ProxyFinalizeArtifactsSvc {
         // FinalizeArtifacts is a no-op in BazelRosService; reply immediately without an extra TCP hop!
         Box::pin(async move {
             let t0 = p.metrics.begin_rpc();
-            p.metrics.end_rpc(3, t0, false);
+            p.metrics.end_rpc(3, t0, None);
             Ok(tonic::Response::new(FinalizeArtifactsResponse {}))
         })
     }
@@ -1128,11 +1135,18 @@ impl UnaryService<FinalizeBuildRequest> for ProxyFinalizeBuildSvc {
             let t0 = p.metrics.begin_rpc();
             let req = request.into_inner();
             let build_id = req.build_id.clone();
+            let ok_build = req.build_successful;
             let res: Result<FinalizeBuildResponse, Status> = p
                 .forward_unary("/bazel_output_service.BazelOutputService/FinalizeBuild", req)
                 .await;
-            p.metrics.end_rpc(4, t0, res.is_err());
+            let err_s = res.as_ref().err().map(|e| format!("{:?}: {}", e.code(), e.message()));
+            p.metrics.end_rpc(4, t0, err_s.as_deref());
             let resp = res?;
+            if ok_build {
+                p.metrics.builds_succeeded.fetch_add(1, Ordering::Relaxed);
+            } else {
+                p.metrics.builds_failed.fetch_add(1, Ordering::Relaxed);
+            }
             p.build_views.lock().unwrap().remove(&build_id);
             Ok(tonic::Response::new(resp))
         })
@@ -1150,7 +1164,8 @@ impl UnaryService<BatchStatRequest> for ProxyBatchStatSvc {
             let res: Result<BatchStatResponse, Status> = p
                 .forward_unary("/bazel_output_service.BazelOutputService/BatchStat", request.into_inner())
                 .await;
-            p.metrics.end_rpc(5, t0, res.is_err());
+            let err_s = res.as_ref().err().map(|e| format!("{:?}: {}", e.code(), e.message()));
+            p.metrics.end_rpc(5, t0, err_s.as_deref());
             Ok(tonic::Response::new(res?))
         })
     }
