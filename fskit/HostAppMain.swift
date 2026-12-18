@@ -1,4 +1,36 @@
+import AppKit
 import Foundation
+import Sparkle
+
+private final class SparkleDelegate: NSObject, SPUUpdaterDelegate {
+    private let exitOnFinish: Bool
+    private let managedByLaunchd: Bool
+
+    init(exitOnFinish: Bool, managedByLaunchd: Bool) {
+        self.exitOnFinish = exitOnFinish
+        self.managedByLaunchd = managedByLaunchd
+    }
+
+    func updaterShouldRelaunchApplication(_ updater: SPUUpdater) -> Bool {
+        // Under launchd (KeepAlive=true), exiting lets launchd respawn `--serve` cleanly.
+        !managedByLaunchd
+    }
+
+    func updater(
+        _ updater: SPUUpdater,
+        didFinishUpdateCycleFor updateCheck: SPUUpdateCheck,
+        error: (any Error)?
+    ) {
+        if let error {
+            fputs("bazel.fskit.app: Sparkle update check note: \(error.localizedDescription)\n", stderr)
+        }
+        if exitOnFinish {
+            DispatchQueue.main.async {
+                NSApplication.shared.terminate(nil)
+            }
+        }
+    }
+}
 
 private struct HostJsonConfig: Decodable {
     var mount_root: String?
@@ -60,6 +92,8 @@ struct DevFSHostApp {
             ?? fileCfg.ext_metrics_port ?? 9109
 
         if args.contains("--config") {
+            let feedURL = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String ?? "(unset)"
+            let pubKey = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String ?? "(unset)"
             print("bazel.fskit.app effective configuration:")
             print("  config_file   : \(cfgPath ?? "(none — using defaults)")")
             print("  mount_root    : \(mountRoot)")
@@ -67,6 +101,15 @@ struct DevFSHostApp {
             print("  listen_port   : \(listenPort)")
             print("  upstream_port : \(upstreamPort)")
             print("  metrics_port  : \(metricsPort)")
+            print("  update_feed   : \(feedURL)")
+            print("  update_ed_key : \(pubKey)")
+            return
+        }
+
+        if args.contains("--check-updates") {
+            MainActor.assumeIsolated {
+                runInteractiveUpdateCheck()
+            }
             return
         }
 
@@ -89,7 +132,8 @@ struct DevFSHostApp {
             print("  --serve               Mount \(mountRoot), run ROS proxy (:\(listenPort)) & Prometheus (:\(metricsPort))")
             print("  --status              Show live SRE Golden-4 dashboard (Latency, Traffic, Errors, Saturation)")
             print("  --metrics             Dump raw Prometheus metrics from http://127.0.0.1:\(metricsPort)/metrics")
-            print("  --config              Show effective resolved paths & ports")
+            print("  --config              Show effective resolved paths, ports & Sparkle feed")
+            print("  --check-updates       Check for signed updates via Sparkle 2")
             print("Options (override env vars & ~/.bazel/cas/config.json):")
             print("  --mount <path>        Mount directory (default: ~/.bazel/mnt, env: BAZELFS_MNT)")
             print("  --cas <path>          CAS & config directory (default: ~/.bazel/cas, env: BAZELFS_CAS)")
@@ -123,8 +167,54 @@ struct DevFSHostApp {
         }
 
         fputs("bazel.fskit.app: serving ROS on 127.0.0.1:\(listenPort) -> 127.0.0.1:\(upstreamPort), Prometheus on http://127.0.0.1:\(metricsPort)/metrics (mnt=\(mountRoot))\n", stderr)
-        let rc = devfs_run_ros_proxy(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort)
-        exit(rc)
+        if env["BAZELFS_NO_AUTO_UPDATE"] != "1"
+            && Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil
+        {
+            Thread.detachNewThread {
+                let rc = devfs_run_ros_proxy(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort)
+                exit(rc)
+            }
+            MainActor.assumeIsolated {
+                runBackgroundUpdaterLoop()
+            }
+        } else {
+            let rc = devfs_run_ros_proxy(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort)
+            exit(rc)
+        }
+    }
+
+    @MainActor
+    private static func runInteractiveUpdateCheck() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = SparkleDelegate(exitOnFinish: true, managedByLaunchd: false)
+        let controller = SPUStandardUpdaterController(
+            startingUpdater: true,
+            updaterDelegate: delegate,
+            userDriverDelegate: nil
+        )
+        DispatchQueue.main.async {
+            app.activate(ignoringOtherApps: true)
+            controller.checkForUpdates(nil)
+        }
+        withExtendedLifetime((delegate, controller)) {
+            app.run()
+        }
+    }
+
+    @MainActor
+    private static func runBackgroundUpdaterLoop() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        let delegate = SparkleDelegate(exitOnFinish: false, managedByLaunchd: true)
+        let controller = SPUStandardUpdaterController(
+            startingUpdater: true,
+            updaterDelegate: delegate,
+            userDriverDelegate: nil
+        )
+        withExtendedLifetime((delegate, controller)) {
+            app.run()
+        }
     }
 
     private static func fetchMetrics(port: UInt16, path: String) -> String? {

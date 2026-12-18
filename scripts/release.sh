@@ -1,0 +1,183 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+# Build, Developer ID sign, notarize, Sparkle-sign, and publish bazel.fskit.app to GitHub Releases.
+# Hosting:
+#   - Archive: https://github.com/<REPO>/releases/download/v<VERSION>/bazel.fskit-<VERSION>-arm64.zip
+#   - Appcast: https://github.com/<REPO>/releases/latest/download/appcast.xml
+#
+# Usage:
+#   ./scripts/release.sh                    # Full signed + notarized release & GitHub publish
+#   ./scripts/release.sh --dry-run          # Build, sign, package & generate appcast locally in dist/
+#   ./scripts/release.sh --skip-notarize    # Skip Apple notarization (testing only)
+#
+# One-time setup:
+#   1. Ensure a "Developer ID Application" cert is in your login Keychain.
+#   2. Store Apple notarization credentials once:
+#        xcrun notarytool store-credentials bazel-fskit-notary \
+#          --apple-id <EMAIL> --team-id <TEAM_ID> --password <APP_SPECIFIC_PASSWORD>
+#   3. Ensure Sparkle EdDSA key exists in Keychain (account: app.fskit.bazel):
+#        fskit/build/DerivedData/SourcePackages/artifacts/sparkle/Sparkle/bin/generate_keys --account app.fskit.bazel
+
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REPO="${BAZELFS_GITHUB_REPO:-stefanpenner/bazel.fskit.app}"
+SPARKLE_ACCOUNT="${SPARKLE_ACCOUNT:-app.fskit.bazel}"
+NOTARY_PROFILE="${NOTARY_PROFILE:-bazel-fskit-notary}"
+DRY_RUN=0
+SKIP_NOTARIZE=0
+
+for arg in "$@"; do
+  case "$arg" in
+    --dry-run) DRY_RUN=1 ;;
+    --skip-notarize) SKIP_NOTARIZE=1 ;;
+    -h|--help)
+      sed -n '3,22p' "$0"
+      exit 0
+      ;;
+    *)
+      echo "ERROR: unknown argument '$arg'" >&2
+      exit 1
+      ;;
+  esac
+done
+
+if [[ -n "${DEVELOPMENT_TEAM:-}" ]]; then
+  TEAM_ID="$DEVELOPMENT_TEAM"
+else
+  TEAM_ID="$(security find-identity -v -p codesigning 2>/dev/null \
+    | grep 'Developer ID Application:' \
+    | sed -n 's/.*(\([A-Z0-9]\{10\}\))".*/\1/p' \
+    | head -n 1 || true)"
+fi
+if [[ -z "$TEAM_ID" ]]; then
+  echo "ERROR: no 'Developer ID Application' signing identity found in Keychain (or set DEVELOPMENT_TEAM)." >&2
+  exit 1
+fi
+
+VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$REPO_ROOT/fskit/HostInfo.plist")"
+BUILD_NUM="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$REPO_ROOT/fskit/HostInfo.plist")"
+TAG="v${VERSION}"
+DIST_DIR="$REPO_ROOT/dist"
+ARCHIVE_PATH="$DIST_DIR/bazel.fskit.xcarchive"
+EXPORT_DIR="$DIST_DIR/export"
+UPDATES_DIR="$DIST_DIR/updates"
+ZIP_NAME="bazel.fskit-${VERSION}-arm64.zip"
+ZIP_PATH="$UPDATES_DIR/$ZIP_NAME"
+
+echo "==> Releasing bazel.fskit.app ${VERSION} (build ${BUILD_NUM}, team=${TEAM_ID}, repo=${REPO})"
+
+cd "$REPO_ROOT"
+
+if [[ "${DEVFS_SKIP_TESTS:-0}" != "1" ]]; then
+  echo "==> Running Rust workspace release tests & clippy..."
+  cargo test --workspace --release
+  cargo clippy --workspace --release --all-targets -- -D warnings
+fi
+
+echo "==> Building libdevfs_ffi.a (release)..."
+cargo build --release -p devfs-ffi
+TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+LIB_A="$TARGET_DIR/release/libdevfs_ffi.a"
+if [[ ! -f "$LIB_A" ]]; then
+  echo "ERROR: libdevfs_ffi.a not found at $LIB_A" >&2
+  exit 1
+fi
+
+rm -rf "$DIST_DIR"
+mkdir -p "$EXPORT_DIR" "$UPDATES_DIR"
+
+cleanup_staged_apps() {
+  # Remove staged .app copies so LaunchServices/fskitd only sees /Applications/bazel.fskit.app
+  rm -rf "$EXPORT_DIR" "$ARCHIVE_PATH" \
+    "$REPO_ROOT/fskit/build/DerivedData/Build/Intermediates.noindex/ArchiveIntermediates" \
+    2>/dev/null || true
+}
+trap cleanup_staged_apps EXIT
+
+echo "==> Generating Xcode project & archiving bazel.fskit.app..."
+cd "$REPO_ROOT/fskit"
+xcodegen generate
+xcodebuild -project BazelFSKit.xcodeproj -scheme bazel.fskit -configuration Release \
+  -derivedDataPath build/DerivedData -allowProvisioningUpdates \
+  -archivePath "$ARCHIVE_PATH" \
+  DEVELOPMENT_TEAM="$TEAM_ID" \
+  DEVFS_FFI_LIB="$LIB_A" \
+  archive
+
+TMP_EXPORT_PLIST="$DIST_DIR/ExportOptions.resolved.plist"
+cp "$REPO_ROOT/fskit/ExportOptions.plist" "$TMP_EXPORT_PLIST"
+/usr/libexec/PlistBuddy -c "Add :teamID string $TEAM_ID" "$TMP_EXPORT_PLIST"
+
+echo "==> Exporting Developer ID signed app..."
+xcodebuild -exportArchive \
+  -archivePath "$ARCHIVE_PATH" \
+  -exportPath "$EXPORT_DIR" \
+  -exportOptionsPlist "$TMP_EXPORT_PLIST" \
+  -allowProvisioningUpdates
+
+APP_PATH="$EXPORT_DIR/bazel.fskit.app"
+if [[ ! -d "$APP_PATH" ]]; then
+  echo "ERROR: exported app missing at $APP_PATH" >&2
+  exit 1
+fi
+
+echo "==> Verifying Developer ID codesign..."
+codesign --verify --deep --strict --verbose=2 "$APP_PATH"
+codesign -dvv "$APP_PATH" 2>&1 | grep -E 'Authority=|TeamIdentifier=|Timestamp=' || true
+
+echo "==> Packaging $ZIP_NAME (ditto --keepParent)..."
+ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$ZIP_PATH"
+
+if [[ "$SKIP_NOTARIZE" != "1" ]]; then
+  echo "==> Submitting to Apple notarization service (profile=$NOTARY_PROFILE)..."
+  xcrun notarytool submit "$ZIP_PATH" --keychain-profile "$NOTARY_PROFILE" --wait
+  echo "==> Stapling notarization ticket & re-packing zip..."
+  xcrun stapler staple "$APP_PATH"
+  xcrun stapler validate "$APP_PATH"
+  spctl --assess --type execute --verbose=2 "$APP_PATH"
+  rm -f "$ZIP_PATH"
+  ditto -c -k --sequesterRsrc --keepParent "$APP_PATH" "$ZIP_PATH"
+else
+  echo "WARNING: skipping Apple notarization (--skip-notarize). Do not ship un-notarized builds publicly." >&2
+fi
+
+SPARKLE_BIN="$REPO_ROOT/fskit/build/DerivedData/SourcePackages/artifacts/sparkle/Sparkle/bin"
+if [[ ! -x "$SPARKLE_BIN/generate_appcast" ]]; then
+  echo "ERROR: Sparkle generate_appcast not found at $SPARKLE_BIN/generate_appcast" >&2
+  exit 1
+fi
+
+# Preserve previous appcast entries if a release already exists on GitHub.
+curl -fsSL "https://github.com/${REPO}/releases/latest/download/appcast.xml" \
+  -o "$UPDATES_DIR/appcast.xml" 2>/dev/null || true
+
+echo "==> Generating Sparkle EdDSA-signed appcast.xml (account=$SPARKLE_ACCOUNT)..."
+"$SPARKLE_BIN/generate_appcast" \
+  --account "$SPARKLE_ACCOUNT" \
+  --download-url-prefix "https://github.com/${REPO}/releases/download/${TAG}/" \
+  --link "https://github.com/${REPO}" \
+  "$UPDATES_DIR"
+
+if ! grep -q 'sparkle:edSignature=' "$UPDATES_DIR/appcast.xml"; then
+  echo "ERROR: generated appcast.xml missing sparkle:edSignature" >&2
+  exit 1
+fi
+
+echo "==> Release artifacts ready:"
+ls -lh "$ZIP_PATH" "$UPDATES_DIR/appcast.xml"
+
+if [[ "$DRY_RUN" == "1" ]]; then
+  echo "==> Dry run complete (--dry-run). Inspect $UPDATES_DIR/appcast.xml"
+  exit 0
+fi
+
+echo "==> Publishing GitHub Release ${TAG} on ${REPO}..."
+gh release create "$TAG" \
+  "$ZIP_PATH" \
+  "$UPDATES_DIR/appcast.xml" \
+  --repo "$REPO" \
+  --title "bazel.fskit.app ${TAG}" \
+  --generate-notes
+
+echo "==> Published! Sparkle feed live at:"
+echo "    https://github.com/${REPO}/releases/latest/download/appcast.xml"

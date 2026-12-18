@@ -24,5 +24,15 @@
     <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>27.0</string>
+    <key>LSUIElement</key>
+    <true/>
+    <key>SUFeedURL</key>
+    <string>https://github.com/stefanpenner/bazel.fskit.app/releases/latest/download/appcast.xml</string>
+    <key>SUPublicEDKey</key>
+    <string>E2tV744zt4a0UwRV4Xw/EW8lUT4RSoOoAcVfKqyYa0U=</string>
+    <key>SUEnableAutomaticChecks</key>
+    <true/>
+    <key>SUScheduledCheckInterval</key>
+    <integer>86400</integer>
 </dict>
 </plist>

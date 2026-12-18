@@ -3,6 +3,10 @@ options:
   bundleIdPrefix: app.fskit
   deploymentTarget:
     macOS: "27.0"
+packages:
+  Sparkle:
+    url: https://github.com/sparkle-project/Sparkle
+    from: 2.6.4
 settings:
   base:
     MACOSX_DEPLOYMENT_TARGET: "27.0"
@@ -23,6 +27,9 @@ targets:
         PRODUCT_NAME: "bazel.fskit"
         PRODUCT_BUNDLE_IDENTIFIER: app.fskit.bazel
         SWIFT_OBJC_BRIDGING_HEADER: DevFS-Bridging-Header.h
+        LD_RUNPATH_SEARCH_PATHS:
+          - "$(inherited)"
+          - "@executable_path/../Frameworks"
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "$(DEVFS_FFI_LIB)"
@@ -31,6 +38,7 @@ targets:
           - "-framework"
           - "CoreFoundation"
     dependencies:
+      - package: Sparkle
       - target: DevFSExtension
         embed: true
         copy:

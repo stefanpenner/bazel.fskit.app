@@ -193,6 +193,29 @@ DevFSExtension.appex (sandboxed FSKit V3 module mounted at ~/.bazel/mnt)
 
 See [SPEC.md](SPEC.md) for the locked specification, [REVIEW_PACK.md](REVIEW_PACK.md) for the ~10-minute TCB code review guide, [examples/](examples/) for ready-to-use configs, and [CONTRIBUTING.md](CONTRIBUTING.md) if you want to contribute.
 
+---
+
+## Updates & Signed Releases (Sparkle 2)
+
+`bazel.fskit.app` embeds **Sparkle 2** with EdDSA signature verification (`SUPublicEDKey`) and checks GitHub Releases automatically every 24h (set `BAZELFS_NO_AUTO_UPDATE=1` to disable):
+
+- **Appcast feed**: `https://github.com/stefanpenner/bazel.fskit.app/releases/latest/download/appcast.xml`
+- **Check manually**:
+  ```bash
+  /Applications/bazel.fskit.app/Contents/MacOS/bazel.fskit --check-updates
+  ```
+- **Cut a signed, notarized release** (Developer ID Application + `notarytool` + Sparkle `generate_appcast` → GitHub Releases):
+  ```bash
+  # One-time Apple notarization keychain profile:
+  xcrun notarytool store-credentials bazel-fskit-notary \
+    --apple-id <EMAIL> --team-id <TEAM_ID> --password <APP_SPECIFIC_PASSWORD>
+
+  # Build, sign, notarize, generate EdDSA-signed appcast.xml, and publish:
+  ./scripts/release.sh            # or --dry-run to inspect dist/updates/ locally
+  ```
+
+Sparkle replaces `/Applications/bazel.fskit.app` in place (same Bundle ID + Developer ID Team ID), preserving macOS File System Extensions approval, and `launchd` (`KeepAlive=true`) cleanly restarts `--serve`.
+
 ## License
 
 MIT
