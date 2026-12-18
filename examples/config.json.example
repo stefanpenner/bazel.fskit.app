@@ -1,6 +1,8 @@
 {
-  "mount_root": "/Users/<YOUR_USER>/devfs/mnt",
+  "mount_root": "~/.bazel/mnt",
+  "listen_port": 8980,
   "ros_port": 8981,
+  "metrics_port": 9108,
   "remote_cache": "grpcs://remote.buildbuddy.io",
   "header_key": "x-buildbuddy-api-key",
   "header_val": "<YOUR_API_KEY>",

@@ -5,13 +5,13 @@
 - **macOS 27.0 FSKit V3 (`lifs`)**: user-space filesystem extension (`DevFSExtension.appex`) with `Handler`, `ReadWriteHandler`, `DataCacheHandler`, and `XattrHandler` (`devfs.sha256` + `com.apple.*` no-op = zero `._*` AppleDouble).
   - *Hard OS floor*: FSKit V3 has **no directory negative-cache invalidation API** (`setCacheState` rejects directories with `kIOReturnBadArgument`), and App Sandbox (`com.apple.security.app-sandbox`) blocks `DevFSExtension` from opening paths inside its own mount.
 - **Bazel 9.3+ `BazelOutputService` + REv2 `ByteStream/Read`**: Bazel declares every remote cache artifact by `(sha256, size)` via `StageArtifacts`, reads digests via `--unix_digest_hash_attribute_name=devfs.sha256`, and tears down views cleanly via `Clean`.
-- **Disposable-session scope**: views are ephemeral build outputs (`~/devfs/mnt`); unmounting/rebooting starts a new `mount_epoch` (`ESTALE`). Only verified CAS blobs (`~/devfs/cas/blobs`) persist across restarts.
+- **Disposable-session scope**: views are ephemeral build outputs (`~/.bazel/mnt`); unmounting/rebooting starts a new `mount_epoch` (`ESTALE`). Only verified CAS blobs (`~/.bazel/cas/blobs`) persist across restarts.
 
 ## 2. Minimal Trusted Computing Base (`src/tcb/`, `#![forbid(unsafe_code)]`, `std` + `sha2` only)
 Total TCB: **~1,373 LOC** across two files:
-1. **`src/tcb/cas.rs` (481 LOC)** — SHA-256 + size verified immutable blob store (`~/devfs/cas/blobs`), atomic write-temp-rename publish, bounded 16-entry read-only FD cache, startup sweep of orphaned `dirty/`/`tmp/` files from dead PIDs, and true-LRU disk GC cap (default 10 GiB, 85% hysteresis, safe concurrent unlinking with automatic upstream heal).
+1. **`src/tcb/cas.rs` (481 LOC)** — SHA-256 + size verified immutable blob store (`~/.bazel/cas/blobs`), atomic write-temp-rename publish, bounded 16-entry read-only FD cache, startup sweep of orphaned `dirty/`/`tmp/` files from dead PIDs, and true-LRU disk GC cap (default 10 GiB, 85% hysteresis, safe concurrent unlinking with automatic upstream heal).
 2. **`src/tcb/core.rs` (1,072 LOC)** — In-memory inode/view tree:
-   - Two file states only: `Immutable(BlobId)` (0 bytes on disk until read) or `Dirty { backing: Arc<Backing>, size }` (`Mem` <= 256 KiB within global 256 MiB cap, auto-spilling to APFS `~/devfs/cas/dirty/`).
+   - Two file states only: `Immutable(BlobId)` (0 bytes on disk until read) or `Dirty { backing: Arc<Backing>, size }` (`Mem` <= 256 KiB within global 256 MiB cap, auto-spilling to APFS `~/.bazel/cas/dirty/`).
    - Per-inode `write_lock` outside `State` lock for concurrent CoW safety.
    - Monotonic per-directory cookies (`readdir` embeds `Attr` directly, eliminating N+1 lock amplification).
    - 1-bit `dirty_between_builds` tracker powering `StartBuildResponse.initial_output_path_contents` (sound incremental scan skip).

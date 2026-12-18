@@ -50,9 +50,10 @@ fi
 
 echo "==> Building libdevfs_ffi.a (release)..."
 cargo build --release -p devfs-ffi
-LIB_A="$(find "$REPO_ROOT" "${CARGO_TARGET_DIR:-$REPO_ROOT/target}" -name libdevfs_ffi.a -path '*/release/*' 2>/dev/null | head -n 1)"
+TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
+LIB_A="$TARGET_DIR/release/libdevfs_ffi.a"
 if [[ -z "$LIB_A" || ! -f "$LIB_A" ]]; then
-  echo "ERROR: libdevfs_ffi.a not found after release build" >&2
+  echo "ERROR: libdevfs_ffi.a not found at $LIB_A after release build" >&2
   exit 1
 fi
 
@@ -107,7 +108,7 @@ if mount | grep -q "bazelfs"; then
   echo "OK: bazelfs mounted and healthy."
   mount | grep "bazelfs"
 else
-  echo "WARNING: bazelfs is not mounted yet. Check $HOME/devfs/logs/host.stderr.log" >&2
+  echo "WARNING: bazelfs is not mounted yet. Check $HOME/.bazel/logs/host.stderr.log" >&2
   echo "If macOS disabled the extension, re-enable in: System Settings -> General -> Login Items & Extensions -> By Category -> File System Extensions -> (i)" >&2
   exit 2
 fi

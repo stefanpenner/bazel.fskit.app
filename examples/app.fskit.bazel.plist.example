@@ -14,8 +14,8 @@
     <key>KeepAlive</key>
     <true/>
     <key>StandardOutPath</key>
-    <string>/Users/<YOUR_USER>/devfs/logs/host.stdout.log</string>
+    <string>/Users/<YOUR_USER>/.bazel/logs/host.stdout.log</string>
     <key>StandardErrorPath</key>
-    <string>/Users/<YOUR_USER>/devfs/logs/host.stderr.log</string>
+    <string>/Users/<YOUR_USER>/.bazel/logs/host.stderr.log</string>
 </dict>
 </plist>

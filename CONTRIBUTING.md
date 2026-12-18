@@ -18,7 +18,7 @@ cargo test --workspace --release
 # Strict lint gate (zero warnings allowed)
 cargo clippy --workspace --release --all-targets -- -D warnings
 
-# Optional: run against a live mounted ~/devfs/mnt + :8980 ROS proxy
+# Optional: run against a live mounted ~/.bazel/mnt + :8980 ROS proxy
 cargo test --release --test verifier_live_fskit -- --ignored --nocapture
 ```
 

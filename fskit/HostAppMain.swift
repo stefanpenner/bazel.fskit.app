@@ -1,16 +1,74 @@
 import Foundation
 
+private struct HostJsonConfig: Decodable {
+    var mount_root: String?
+    var cas_root: String?
+    var listen_port: UInt16?
+    var ros_port: UInt16?
+    var metrics_port: UInt16?
+    var ext_metrics_port: UInt16?
+}
+
 @main
 struct DevFSHostApp {
+    private static func argValue(_ args: [String], _ flag: String) -> String? {
+        guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
+        return args[idx + 1]
+    }
+
+    private static func expandPath(_ p: String) -> String {
+        (p as NSString).expandingTildeInPath
+    }
+
     static func main() {
         let args = CommandLine.arguments
+        let env = ProcessInfo.processInfo.environment
         let home = FileManager.default.homeDirectoryForCurrentUser.path
-        let casRoot = ProcessInfo.processInfo.environment["BAZELFS_CAS"] ?? "\(home)/devfs/cas"
-        let mountRoot = ProcessInfo.processInfo.environment["BAZELFS_MNT"] ?? "\(home)/devfs/mnt"
-        let listenPort = UInt16(ProcessInfo.processInfo.environment["BAZELFS_PORT"] ?? "8980") ?? 8980
-        let upstreamPort = UInt16(ProcessInfo.processInfo.environment["BAZELFS_UPSTREAM_PORT"] ?? "8981") ?? 8981
-        let metricsPort = UInt16(ProcessInfo.processInfo.environment["BAZELFS_METRICS_PORT"] ?? "9108") ?? 9108
-        let extMetricsPort = UInt16(ProcessInfo.processInfo.environment["BAZELFS_EXT_METRICS_PORT"] ?? "9109") ?? 9109
+
+        // Resolve CAS root first (CLI -> env -> default ~/.bazel/cas) so we can read config.json from it.
+        var casRoot = expandPath(argValue(args, "--cas") ?? env["BAZELFS_CAS"] ?? "\(home)/.bazel/cas")
+        var cfgPath: String? = nil
+        var fileCfg = HostJsonConfig()
+        for name in ["config.json", "devfs.json"] {
+            let candidate = "\(casRoot)/\(name)"
+            if let data = try? Data(contentsOf: URL(fileURLWithPath: candidate)),
+               let parsed = try? JSONDecoder().decode(HostJsonConfig.self, from: data)
+            {
+                fileCfg = parsed
+                cfgPath = candidate
+                break
+            }
+        }
+        if argValue(args, "--cas") == nil && env["BAZELFS_CAS"] == nil, let cfgCas = fileCfg.cas_root {
+            casRoot = expandPath(cfgCas)
+        }
+
+        // Priority: CLI flags > env vars > config.json > defaults (~/.bazel/mnt)
+        let mountRoot = expandPath(
+            argValue(args, "--mount")
+                ?? env["BAZELFS_MNT"]
+                ?? fileCfg.mount_root
+                ?? "\(home)/.bazel/mnt"
+        )
+        let listenPort = UInt16(argValue(args, "--port") ?? env["BAZELFS_PORT"] ?? "")
+            ?? fileCfg.listen_port ?? 8980
+        let upstreamPort = UInt16(argValue(args, "--upstream-port") ?? env["BAZELFS_UPSTREAM_PORT"] ?? "")
+            ?? fileCfg.ros_port ?? 8981
+        let metricsPort = UInt16(argValue(args, "--metrics-port") ?? env["BAZELFS_METRICS_PORT"] ?? "")
+            ?? fileCfg.metrics_port ?? 9108
+        let extMetricsPort = UInt16(env["BAZELFS_EXT_METRICS_PORT"] ?? "")
+            ?? fileCfg.ext_metrics_port ?? 9109
+
+        if args.contains("--config") {
+            print("bazel.fskit.app effective configuration:")
+            print("  config_file   : \(cfgPath ?? "(none — using defaults)")")
+            print("  mount_root    : \(mountRoot)")
+            print("  cas_root      : \(casRoot)")
+            print("  listen_port   : \(listenPort)")
+            print("  upstream_port : \(upstreamPort)")
+            print("  metrics_port  : \(metricsPort)")
+            return
+        }
 
         if args.contains("--metrics") {
             guard let body = fetchMetrics(port: metricsPort, path: "/metrics") else {
@@ -26,11 +84,17 @@ struct DevFSHostApp {
             return
         }
 
-        guard args.contains("--serve") || ProcessInfo.processInfo.environment["BAZELFS_SERVE"] == "1" else {
+        guard args.contains("--serve") || env["BAZELFS_SERVE"] == "1" else {
             print("bazel.fskit.app — FSKit V3 Bazel Remote Output Service")
-            print("  --serve    Mount ~/devfs/mnt, run ROS proxy (:8980) & Prometheus metrics (:9108)")
-            print("  --status   Show live SRE Golden-4 dashboard (Latency, Traffic, Errors, Saturation)")
-            print("  --metrics  Dump raw Prometheus metrics from http://127.0.0.1:9108/metrics")
+            print("  --serve               Mount \(mountRoot), run ROS proxy (:\(listenPort)) & Prometheus (:\(metricsPort))")
+            print("  --status              Show live SRE Golden-4 dashboard (Latency, Traffic, Errors, Saturation)")
+            print("  --metrics             Dump raw Prometheus metrics from http://127.0.0.1:\(metricsPort)/metrics")
+            print("  --config              Show effective resolved paths & ports")
+            print("Options (override env vars & ~/.bazel/cas/config.json):")
+            print("  --mount <path>        Mount directory (default: ~/.bazel/mnt, env: BAZELFS_MNT)")
+            print("  --cas <path>          CAS & config directory (default: ~/.bazel/cas, env: BAZELFS_CAS)")
+            print("  --port <u16>          Bazel ROS listen port (default: 8980, env: BAZELFS_PORT)")
+            print("  --metrics-port <u16>  Prometheus HTTP port (default: 9108, env: BAZELFS_METRICS_PORT)")
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
             return
         }

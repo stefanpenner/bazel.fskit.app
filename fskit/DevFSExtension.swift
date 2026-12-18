@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import FSKit
 
@@ -9,6 +10,21 @@ private struct DevFSJsonConfig: Decodable {
     var header_key: String?
     var header_val: String?
     var tls_ca: String?
+}
+
+private func realHomeDirectory() -> String {
+    if let pw = getpwuid(getuid()), let dir = pw.pointee.pw_dir {
+        return String(cString: dir)
+    }
+    return NSHomeDirectory()
+}
+
+private func expandRealTilde(_ path: String) -> String {
+    if path == "~" { return realHomeDirectory() }
+    if path.hasPrefix("~/") {
+        return realHomeDirectory() + String(path.dropFirst(1))
+    }
+    return path
 }
 
 @available(macOS 27.0, *)
@@ -45,17 +61,26 @@ public final class DevFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
         do {
             let vid = FSVolume.Identifier(uuid: UUID())
             let casRoot = pathRes.url.path
-            let cfgURL = pathRes.url.appendingPathComponent("devfs.json")
+            let configCandidates = [
+                pathRes.url.appendingPathComponent("config.json"),
+                pathRes.url.appendingPathComponent("devfs.json"),
+            ]
             var rosCfg = DevFSVolume.RosConfig()
-            if let data = try? Data(contentsOf: cfgURL),
-               let parsed = try? JSONDecoder().decode(DevFSJsonConfig.self, from: data)
-            {
-                if let m = parsed.mount_root { rosCfg.mountRoot = m }
-                if let p = parsed.ros_port { rosCfg.rosPort = p }
-                if let r = parsed.remote_cache { rosCfg.remoteCache = r }
-                if let k = parsed.header_key { rosCfg.headerKey = k }
-                if let v = parsed.header_val { rosCfg.headerVal = v }
-                if let ca = parsed.tls_ca { rosCfg.tlsCaPath = ca }
+            rosCfg.mountRoot = pathRes.url.deletingLastPathComponent().appendingPathComponent("mnt").path
+            for cfgURL in configCandidates {
+                if let data = try? Data(contentsOf: cfgURL),
+                   let parsed = try? JSONDecoder().decode(DevFSJsonConfig.self, from: data)
+                {
+                    if let m = parsed.mount_root {
+                        rosCfg.mountRoot = expandRealTilde(m)
+                    }
+                    if let p = parsed.ros_port { rosCfg.rosPort = p }
+                    if let r = parsed.remote_cache { rosCfg.remoteCache = r }
+                    if let k = parsed.header_key { rosCfg.headerKey = k }
+                    if let v = parsed.header_val { rosCfg.headerVal = v }
+                    if let ca = parsed.tls_ca { rosCfg.tlsCaPath = expandRealTilde(ca) }
+                    break
+                }
             }
             let vol = try DevFSVolume(
                 volumeID: vid,

@@ -1,4 +1,4 @@
-//! Live integration verifier against running `bazel.fskit.app` (`127.0.0.1:8980` + `~/devfs/mnt`).
+//! Live integration verifier against running `bazel.fskit.app` (`127.0.0.1:8980` + `~/.bazel/mnt`).
 //! Run with: `cargo test --release --test verifier_live_fskit -- --ignored --nocapture`
 
 use std::fs;
@@ -21,7 +21,9 @@ use devfs::tcb::cas::BlobId;
 #[ignore]
 fn live_fskit_tree_neg_dentry_0555_large_batch_and_readdir_delete() {
     let home = std::env::var("HOME").unwrap();
-    let mnt = PathBuf::from(&home).join("devfs/mnt");
+    let mnt = std::env::var("BAZELFS_MNT")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(&home).join(".bazel/mnt"));
     assert!(mnt.exists(), "mnt missing");
 
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
