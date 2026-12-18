@@ -522,33 +522,45 @@ public final class DevFSVolume: FSVolume,
             reply(nil, Self.posixError(EINVAL))
             return
         }
-        var rawEntries = [DevFsDirEntry](repeating: DevFsDirEntry(), count: 128)
-        var count = 0
-        var eof = false
-        let rc = devfs_readdir(handle, dir.ino, cookie.rawValue, &rawEntries, rawEntries.count, &count, &eof)
-        if rc != 0 {
-            reply(nil, Self.posixError(rc))
-            return
-        }
-        for i in 0..<count {
-            var e = rawEntries[i]
-            let nameData = withUnsafeBytes(of: &e.name) { Data($0.prefix(Int(e.name_len))) }
-            let fsName = FSFileName(data: nameData)
-            var entryAttrs: FSItem.Attributes? = nil
-            if attributes != nil {
-                var a = DevFsAttr()
-                if devfs_getattr(handle, e.ino, &a) == 0 {
-                    entryAttrs = Self.toFSAttributes(a)
-                }
+        var rawEntries = [DevFsDirEntry](repeating: DevFsDirEntry(), count: 256)
+        var curCookie = cookie.rawValue
+        while true {
+            var count = 0
+            var eof = false
+            let rc = devfs_readdir(handle, dir.ino, curCookie, &rawEntries, rawEntries.count, &count, &eof)
+            if rc != 0 {
+                reply(nil, Self.posixError(rc))
+                return
             }
-            let fits = packer.packEntry(
-                name: fsName,
-                itemType: Self.toFSItemType(e.ftype),
-                itemID: FSItem.Identifier(e.ino),
-                nextCookie: FSDirectoryCookie(e.cookie),
-                attributes: entryAttrs
-            )
-            if !fits {
+            if count == 0 {
+                break
+            }
+            var filled = false
+            for i in 0..<count {
+                var e = rawEntries[i]
+                let nameData = withUnsafeBytes(of: &e.name) { Data($0.prefix(Int(e.name_len))) }
+                let fsName = FSFileName(data: nameData)
+                var entryAttrs: FSItem.Attributes? = nil
+                if attributes != nil {
+                    var a = DevFsAttr()
+                    if devfs_getattr(handle, e.ino, &a) == 0 {
+                        entryAttrs = Self.toFSAttributes(a)
+                    }
+                }
+                let fits = packer.packEntry(
+                    name: fsName,
+                    itemType: Self.toFSItemType(e.ftype),
+                    itemID: FSItem.Identifier(e.ino),
+                    nextCookie: FSDirectoryCookie(e.cookie),
+                    attributes: entryAttrs
+                )
+                if !fits {
+                    filled = true
+                    break
+                }
+                curCookie = e.cookie
+            }
+            if filled || eof {
                 break
             }
         }

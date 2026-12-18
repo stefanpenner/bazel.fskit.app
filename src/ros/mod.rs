@@ -4,7 +4,7 @@
 pub mod bytestream_fetcher;
 pub mod reapi_cache;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
@@ -16,7 +16,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost::Message;
 use tokio::net::TcpListener;
-use tokio::sync::oneshot;
+use tokio::sync::{oneshot, Notify, Semaphore};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::body::BoxBody;
 use tonic::codegen::http::{Request, Response};
@@ -456,7 +456,7 @@ impl BazelRosService {
     fn handle_stage_artifacts(
         &self,
         req: StageArtifactsRequest,
-    ) -> Result<(StageArtifactsResponse, Vec<Vec<u8>>), Status> {
+    ) -> Result<(StageArtifactsResponse, Vec<Vec<u8>>, Vec<u64>, u64), Status> {
         let view_id = *self
             .builds
             .lock()
@@ -469,6 +469,8 @@ impl BazelRosService {
         let mut replaced_inos: Vec<InodeId> = Vec::new();
         let mut neg_hit_paths: Vec<Vec<u8>> = Vec::new();
         let mut seen_neg: HashSet<Vec<u8>> = HashSet::new();
+        let mut assigned_seqs: Vec<u64> = Vec::new();
+        let mut wait_seq: u64 = 0;
         for art in req.artifacts {
             let st = match stage_one(
                 &self.core,
@@ -480,6 +482,8 @@ impl BazelRosService {
                 &mut replaced_inos,
                 &mut neg_hit_paths,
                 &mut seen_neg,
+                &mut assigned_seqs,
+                &mut wait_seq,
             ) {
                 Ok(staged_bytes) => {
                     self.metrics.staged_artifacts.fetch_add(1, Ordering::SeqCst);
@@ -504,7 +508,7 @@ impl BazelRosService {
         for r in replaced_inos {
             self.notify_mutation(0, r);
         }
-        Ok((StageArtifactsResponse { responses }, neg_hit_paths))
+        Ok((StageArtifactsResponse { responses }, neg_hit_paths, assigned_seqs, wait_seq))
     }
 
     fn handle_finalize_artifacts(
@@ -593,6 +597,8 @@ fn stage_one(
     replaced_inos: &mut Vec<InodeId>,
     neg_hit_paths: &mut Vec<Vec<u8>>,
     seen_neg: &mut HashSet<Vec<u8>>,
+    assigned_seqs: &mut Vec<u64>,
+    wait_seq: &mut u64,
 ) -> Result<u64, (i32, String)> {
     let clean_path = art.path.trim_start_matches('/');
     let any = art
@@ -611,6 +617,10 @@ fn stage_one(
             .map_err(|e| (13, format!("stage_file failed: {e:?}")))?;
         mutated_dirs.extend(out.mutated_dirs);
         push_unique_paths(neg_hit_paths, seen_neg, out.neg_hit_rel_paths);
+        if let Some(s) = out.assigned_bust_seq {
+            assigned_seqs.push(s);
+        }
+        *wait_seq = (*wait_seq).max(out.observed_bust_seq);
         if let Some(r) = out.replaced_ino {
             replaced_inos.push(r);
         }
@@ -640,9 +650,25 @@ fn stage_one(
             .map_err(|e| (13, format!("stage_dir failed: {e:?}")))?;
         mutated_dirs.extend(d_out.mutated_dirs);
         push_unique_paths(neg_hit_paths, seen_neg, d_out.neg_hit_rel_paths);
+        if let Some(s) = d_out.assigned_bust_seq {
+            assigned_seqs.push(s);
+        }
+        *wait_seq = (*wait_seq).max(d_out.observed_bust_seq);
         let mut total_bytes = 0u64;
         if let Some(root_dir) = &tree.root {
-            total_bytes += stage_re_dir(core, view_id, clean_path, root_dir, &child_map, mutated_dirs, replaced_inos, neg_hit_paths, seen_neg)?;
+            total_bytes += stage_re_dir(
+                core,
+                view_id,
+                clean_path,
+                root_dir,
+                &child_map,
+                mutated_dirs,
+                replaced_inos,
+                neg_hit_paths,
+                seen_neg,
+                assigned_seqs,
+                wait_seq,
+            )?;
         }
         Ok(total_bytes)
     } else {
@@ -660,6 +686,8 @@ fn stage_re_dir(
     replaced_inos: &mut Vec<InodeId>,
     neg_hit_paths: &mut Vec<Vec<u8>>,
     seen_neg: &mut HashSet<Vec<u8>>,
+    assigned_seqs: &mut Vec<u64>,
+    wait_seq: &mut u64,
 ) -> Result<u64, (i32, String)> {
     let mut bytes = 0u64;
     for f in &dir.files {
@@ -671,6 +699,10 @@ fn stage_re_dir(
             .map_err(|e| (13, format!("stage_file({rel}): {e:?}")))?;
         mutated_dirs.extend(out.mutated_dirs);
         push_unique_paths(neg_hit_paths, seen_neg, out.neg_hit_rel_paths);
+        if let Some(s) = out.assigned_bust_seq {
+            assigned_seqs.push(s);
+        }
+        *wait_seq = (*wait_seq).max(out.observed_bust_seq);
         if let Some(r) = out.replaced_ino {
             replaced_inos.push(r);
         }
@@ -683,6 +715,10 @@ fn stage_re_dir(
             .map_err(|e| (13, format!("stage_symlink({rel}): {e:?}")))?;
         mutated_dirs.extend(out.mutated_dirs);
         push_unique_paths(neg_hit_paths, seen_neg, out.neg_hit_rel_paths);
+        if let Some(seq) = out.assigned_bust_seq {
+            assigned_seqs.push(seq);
+        }
+        *wait_seq = (*wait_seq).max(out.observed_bust_seq);
         if let Some(r) = out.replaced_ino {
             replaced_inos.push(r);
         }
@@ -694,10 +730,26 @@ fn stage_re_dir(
             .map_err(|e| (13, format!("stage_dir({rel}): {e:?}")))?;
         mutated_dirs.extend(out.mutated_dirs);
         push_unique_paths(neg_hit_paths, seen_neg, out.neg_hit_rel_paths);
+        if let Some(seq) = out.assigned_bust_seq {
+            assigned_seqs.push(seq);
+        }
+        *wait_seq = (*wait_seq).max(out.observed_bust_seq);
         if let Some(d) = &sub.digest {
             let b = parse_re_digest(d)?;
             if let Some(sub_dir) = children.get(&b) {
-                bytes = bytes.saturating_add(stage_re_dir(core, view_id, &rel, sub_dir, children, mutated_dirs, replaced_inos, neg_hit_paths, seen_neg)?);
+                bytes = bytes.saturating_add(stage_re_dir(
+                    core,
+                    view_id,
+                    &rel,
+                    sub_dir,
+                    children,
+                    mutated_dirs,
+                    replaced_inos,
+                    neg_hit_paths,
+                    seen_neg,
+                    assigned_seqs,
+                    wait_seq,
+                )?);
             }
         }
     }
@@ -761,6 +813,17 @@ macro_rules! blocking_unary_svc {
 }
 
 const INVAL_DIRS_HEADER: &str = "x-bazelfs-inval-dirs";
+const BUST_SEQS_HEADER: &str = "x-bazelfs-bust-seqs";
+const WAIT_SEQ_HEADER: &str = "x-bazelfs-wait-seq";
+const EPOCH_HEADER: &str = "x-bazelfs-epoch";
+
+fn encode_u64_list(vals: &[u64]) -> String {
+    vals.iter().map(|v| v.to_string()).collect::<Vec<_>>().join(",")
+}
+
+fn decode_u64_list(s: &str) -> Vec<u64> {
+    s.split(',').filter_map(|p| p.trim().parse::<u64>().ok()).collect()
+}
 
 fn encode_hex_paths(paths: &[Vec<u8>]) -> String {
     let mut out = String::new();
@@ -821,7 +884,8 @@ impl UnaryService<StageArtifactsRequest> for StageArtifactsSvc {
         let svc = self.0.clone();
         Box::pin(async move {
             let req = request.into_inner();
-            let (resp_body, neg_hit_dirs) = tokio::task::spawn_blocking(move || {
+            let epoch = svc.mount_epoch;
+            let (resp_body, neg_hit_dirs, assigned_seqs, wait_seq) = tokio::task::spawn_blocking(move || {
                 svc.handle_stage_artifacts(req)
             })
             .await
@@ -832,6 +896,20 @@ impl UnaryService<StageArtifactsRequest> for StageArtifactsSvc {
                 if let Ok(val) = tonic::metadata::MetadataValue::try_from(encoded.as_str()) {
                     resp.metadata_mut().insert(INVAL_DIRS_HEADER, val);
                 }
+            }
+            if !assigned_seqs.is_empty() {
+                let encoded = encode_u64_list(&assigned_seqs);
+                if let Ok(val) = tonic::metadata::MetadataValue::try_from(encoded.as_str()) {
+                    resp.metadata_mut().insert(BUST_SEQS_HEADER, val);
+                }
+            }
+            if wait_seq > 0 {
+                if let Ok(val) = tonic::metadata::MetadataValue::try_from(wait_seq.to_string().as_str()) {
+                    resp.metadata_mut().insert(WAIT_SEQ_HEADER, val);
+                }
+            }
+            if let Ok(val) = tonic::metadata::MetadataValue::try_from(epoch.to_string().as_str()) {
+                resp.metadata_mut().insert(EPOCH_HEADER, val);
             }
             Ok(resp)
         })
@@ -970,12 +1048,89 @@ impl Drop for RosServer {
 // `mount_root` BEFORE replying to Bazel (~40 us/dir). That triggers XNU's
 // `VNOP_CREATE` -> `cache_purge_negatives(dvp)` with 100% POSIX semantics.
 
+/// Linearizability barrier ensuring parallel `StageArtifacts` RPCs never return to Bazel
+/// before earlier negative-dentry busts for shared ancestors/paths have completed in XNU.
+struct BustBarrierState {
+    epoch: u64,
+    contiguous_done: u64,
+    pending_done: BTreeSet<u64>,
+}
+
+pub struct BustBarrier {
+    state: Mutex<BustBarrierState>,
+    notify: Notify,
+}
+
+impl BustBarrier {
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(BustBarrierState {
+                epoch: 0,
+                contiguous_done: 0,
+                pending_done: BTreeSet::new(),
+            }),
+            notify: Notify::new(),
+        }
+    }
+
+    pub fn complete_all(&self, epoch: u64, seqs: &[u64]) {
+        if seqs.is_empty() {
+            return;
+        }
+        let mut st = self.state.lock().unwrap();
+        if epoch != 0 && st.epoch != epoch {
+            st.epoch = epoch;
+            st.contiguous_done = 0;
+            st.pending_done.clear();
+        }
+        for &s in seqs {
+            if s > st.contiguous_done {
+                st.pending_done.insert(s);
+            }
+        }
+        loop {
+            let next = st.contiguous_done + 1;
+            if !st.pending_done.remove(&next) {
+                break;
+            }
+            st.contiguous_done = next;
+        }
+        drop(st);
+        self.notify.notify_waiters();
+    }
+
+    pub async fn wait_until(&self, epoch: u64, target_seq: u64) {
+        if target_seq == 0 {
+            return;
+        }
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(30);
+        loop {
+            let notified = self.notify.notified();
+            tokio::pin!(notified);
+            notified.as_mut().enable();
+            {
+                let st = self.state.lock().unwrap();
+                if (epoch != 0 && st.epoch != 0 && st.epoch != epoch)
+                    || st.contiguous_done >= target_seq
+                {
+                    return;
+                }
+            }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() {
+                return;
+            }
+        }
+    }
+}
+
 #[derive(Clone)]
 struct RosVfsProxy {
     upstream: tonic::transport::Channel,
     mount_root: PathBuf,
     build_views: Arc<Mutex<HashMap<String, PathBuf>>>,
     metrics: Arc<ProxyMetrics>,
+    bust_barrier: Arc<BustBarrier>,
+    bust_sem: Arc<Semaphore>,
 }
 
 impl RosVfsProxy {
@@ -1088,66 +1243,99 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
         let p = self.0.clone();
         Box::pin(async move {
             let guard = p.metrics.start_rpc(2);
-            let cancel_flag = guard.cancelled_flag();
             let req = request.into_inner();
             let build_id = req.build_id.clone();
-            let upstream_res: Result<tonic::Response<StageArtifactsResponse>, Status> = p
-                .forward_unary_raw("/bazel_output_service.BazelOutputService/StageArtifacts", req)
-                .await;
-            let upstream_resp = match upstream_res {
-                Ok(r) => r,
+
+            // Run upstream StageArtifacts + XNU negative-dentry bust + barrier completion inside a
+            // detached task so client disconnects/cancellations can NEVER drop an assigned bust_seq
+            // or leave staged paths permanently hidden behind stale XNU negative dentries!
+            let p_task = p.clone();
+            let task = tokio::spawn(async move {
+                let upstream_resp: tonic::Response<StageArtifactsResponse> = p_task
+                    .forward_unary_raw("/bazel_output_service.BazelOutputService/StageArtifacts", req)
+                    .await?;
+                let epoch: u64 = upstream_resp
+                    .metadata()
+                    .get(EPOCH_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let assigned_seqs: Vec<u64> = upstream_resp
+                    .metadata()
+                    .get(BUST_SEQS_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(decode_u64_list)
+                    .unwrap_or_default();
+                let wait_seq: u64 = upstream_resp
+                    .metadata()
+                    .get(WAIT_SEQ_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse().ok())
+                    .unwrap_or(0);
+                let inval_paths: Vec<PathBuf> = upstream_resp
+                    .metadata()
+                    .get(INVAL_DIRS_HEADER)
+                    .and_then(|v| v.to_str().ok())
+                    .map(decode_hex_paths)
+                    .unwrap_or_default();
+
+                if !inval_paths.is_empty() {
+                    let view_root = { p_task.build_views.lock().unwrap().get(&build_id).cloned() };
+                    if let Some(view_root) = view_root {
+                        // Cap concurrent XNU VFS bust syscalls so FSKit's XPC queue never backs up to >3s.
+                        let _permit = p_task.bust_sem.acquire().await;
+                        let metrics = Arc::clone(&p_task.metrics);
+                        let _ = tokio::task::spawn_blocking(move || {
+                            for rel_path in inval_paths {
+                                let inflight = metrics.inflight_neg_busts.fetch_add(1, Ordering::Relaxed) + 1;
+                                let tb = std::time::Instant::now();
+                                let err_no = bust_neg_entry(&view_root, &rel_path);
+                                let elapsed = tb.elapsed();
+                                metrics.neg_bust_latency.observe(elapsed);
+                                metrics.neg_bust_paths_total.fetch_add(1, Ordering::Relaxed);
+                                metrics.inflight_neg_busts.fetch_sub(1, Ordering::Relaxed);
+                                if elapsed.as_millis() >= 100 {
+                                    let now_sec = current_mount_epoch();
+                                    let prev = LAST_SLOW_BUST_SEC.load(Ordering::Relaxed);
+                                    if now_sec >= prev + 5
+                                        && LAST_SLOW_BUST_SEC
+                                            .compare_exchange(prev, now_sec, Ordering::Relaxed, Ordering::Relaxed)
+                                            .is_ok()
+                                    {
+                                        eprintln!(
+                                            "bazel.fskit: slow neg-bust {}ms errno={} inflight={} path={}",
+                                            elapsed.as_millis(),
+                                            err_no,
+                                            inflight,
+                                            rel_path.display()
+                                        );
+                                    }
+                                }
+                            }
+                        })
+                        .await;
+                    }
+                }
+                // Complete all sequences allocated by this RPC BEFORE waiting on earlier sequences (deadlock-free!).
+                p_task.bust_barrier.complete_all(epoch, &assigned_seqs);
+                Ok::<_, Status>((upstream_resp.into_inner(), epoch, wait_seq))
+            });
+
+            let res = task
+                .await
+                .map_err(|e| Status::internal(format!("proxy stage task panicked: {e}")))?;
+            let (body, epoch, wait_seq) = match res {
+                Ok(v) => v,
                 Err(e) => {
                     let msg = format!("{:?}: {}", e.code(), e.message());
                     guard.finish(Some(&msg));
                     return Err(e);
                 }
             };
-            let inval_paths: Vec<PathBuf> = upstream_resp
-                .metadata()
-                .get(INVAL_DIRS_HEADER)
-                .and_then(|v| v.to_str().ok())
-                .map(decode_hex_paths)
-                .unwrap_or_default();
-            if !inval_paths.is_empty() {
-                let view_root = { p.build_views.lock().unwrap().get(&build_id).cloned() };
-                if let Some(view_root) = view_root {
-                    let metrics = Arc::clone(&p.metrics);
-                    let _ = tokio::task::spawn_blocking(move || {
-                        for rel_path in inval_paths {
-                            if cancel_flag.load(Ordering::Relaxed) {
-                                break;
-                            }
-                            let inflight = metrics.inflight_neg_busts.fetch_add(1, Ordering::Relaxed) + 1;
-                            let tb = std::time::Instant::now();
-                            let err_no = bust_neg_entry(&view_root, &rel_path);
-                            let elapsed = tb.elapsed();
-                            metrics.neg_bust_latency.observe(elapsed);
-                            metrics.neg_bust_paths_total.fetch_add(1, Ordering::Relaxed);
-                            metrics.inflight_neg_busts.fetch_sub(1, Ordering::Relaxed);
-                            if elapsed.as_millis() >= 100 {
-                                let now_sec = current_mount_epoch();
-                                let prev = LAST_SLOW_BUST_SEC.load(Ordering::Relaxed);
-                                if now_sec >= prev + 5
-                                    && LAST_SLOW_BUST_SEC
-                                        .compare_exchange(prev, now_sec, Ordering::Relaxed, Ordering::Relaxed)
-                                        .is_ok()
-                                {
-                                    eprintln!(
-                                        "bazel.fskit: slow neg-bust {}ms errno={} inflight={} path={}",
-                                        elapsed.as_millis(),
-                                        err_no,
-                                        inflight,
-                                        rel_path.display()
-                                    );
-                                }
-                            }
-                        }
-                    })
-                    .await;
-                }
-            }
+            // Ensure every earlier negative-dentry bust observed by this stage has completed in XNU.
+            p.bust_barrier.wait_until(epoch, wait_seq).await;
             guard.finish(None);
-            Ok(tonic::Response::new(upstream_resp.into_inner()))
+            Ok(tonic::Response::new(body))
         })
     }
 }
@@ -1304,6 +1492,8 @@ pub fn run_ros_vfs_proxy(
             mount_root,
             build_views: Arc::new(Mutex::new(HashMap::new())),
             metrics,
+            bust_barrier: Arc::new(BustBarrier::new()),
+            bust_sem: Arc::new(Semaphore::new(8)),
         };
         let listener = TcpListener::bind(format!("127.0.0.1:{listen_port}")).await?;
         let incoming = TcpListenerStream::new(listener);

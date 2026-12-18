@@ -1069,3 +1069,69 @@ fn rpc_guard_raii_never_leaks_on_cancel() {
     assert_eq!(m.inflight_ros_rpcs.load(Ordering::Relaxed), 0);
     assert_eq!(m.ros_cancelled.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn unlink_rmdir_rename_and_replace_trigger_neg_bust_and_monotonic_bust_seq() {
+    let dir = CleanupDir(tmp_dir("neg_unlink_seq"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let core = FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20);
+    let vid = core.project_view(b"v", &Manifest::default(), true).unwrap();
+    let (vdir, _) = core.lookup(core.root_ino(), b"v").unwrap();
+
+    // 1. Create + unlink via VFS -> subsequent StageArtifacts MUST flag path for XNU bust.
+    core.create(vdir, b"old.repo_mapping", 0o644, CreateMode::Guarded).unwrap();
+    core.remove(vdir, b"old.repo_mapping").unwrap();
+    let blob1 = cas.put_bytes(b"v1").unwrap();
+    let out1 = core.stage_file_tracked(vid, b"old.repo_mapping", blob1, false).unwrap();
+    assert_eq!(out1.neg_hit_rel_paths, vec![b"old.repo_mapping".to_vec()]);
+    assert_eq!(out1.assigned_bust_seq, Some(1));
+    assert_eq!(out1.observed_bust_seq, 1);
+
+    // 2. Replacing an existing staged file MUST also flag path & advance bust_seq.
+    let blob2 = cas.put_bytes(b"v2").unwrap();
+    let out2 = core.stage_file_tracked(vid, b"old.repo_mapping", blob2, false).unwrap();
+    assert_eq!(out2.neg_hit_rel_paths, vec![b"old.repo_mapping".to_vec()]);
+    assert!(out2.replaced_ino.is_some());
+    assert_eq!(out2.assigned_bust_seq, Some(2));
+    assert_eq!(out2.observed_bust_seq, 2);
+
+    // 3. Parallel stage without its own neg-hit still observes bust_seq == 2 so proxy waits!
+    let out3 = core.stage_file_tracked(vid, b"fresh.rlib", blob2, false).unwrap();
+    assert!(out3.neg_hit_rel_paths.is_empty());
+    assert_eq!(out3.assigned_bust_seq, None);
+    assert_eq!(out3.observed_bust_seq, 2);
+
+    // 4. mkdir + rmdir -> staging under that dir MUST flag the dir for XNU bust.
+    core.mkdir(vdir, b"sub", 0o755).unwrap();
+    core.rmdir(vdir, b"sub").unwrap();
+    let out4 = core.stage_file_tracked(vid, b"sub/a.o", blob1, false).unwrap();
+    assert_eq!(out4.neg_hit_rel_paths, vec![b"sub".to_vec()]);
+    assert_eq!(out4.assigned_bust_seq, Some(3));
+
+    // 5. rename away -> staging at the old source path MUST flag it for XNU bust.
+    core.create(vdir, b"src.txt", 0o644, CreateMode::Guarded).unwrap();
+    core.rename(vdir, b"src.txt", vdir, b"dst.txt").unwrap();
+    let out5 = core.stage_file_tracked(vid, b"src.txt", blob1, false).unwrap();
+    assert_eq!(out5.neg_hit_rel_paths, vec![b"src.txt".to_vec()]);
+    assert_eq!(out5.assigned_bust_seq, Some(4));
+}
+
+#[test]
+fn bust_barrier_linearizes_out_of_order_completions() {
+    use devfs::ros::BustBarrier;
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let barrier = Arc::new(BustBarrier::new());
+        let b2 = Arc::clone(&barrier);
+        let waiter = tokio::spawn(async move {
+            b2.wait_until(99, 2).await;
+        });
+        // Completing seq 2 before seq 1 must NOT release waiter waiting on 2!
+        barrier.complete_all(99, &[2]);
+        tokio::task::yield_now().await;
+        assert!(!waiter.is_finished(), "waiter released before contiguous seq 1 completed");
+        // Completing seq 1 advances contiguous_done to 2 and wakes waiter immediately!
+        barrier.complete_all(99, &[1]);
+        tokio::time::timeout(Duration::from_secs(2), waiter).await.unwrap().unwrap();
+    });
+}

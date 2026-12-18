@@ -130,6 +130,11 @@ impl NegTracker {
         self.set.remove(key)
     }
 
+    fn remove_dir(&mut self, dir_ino: InodeId) {
+        self.set.retain(|(d, _)| *d != dir_ino);
+        self.order.retain(|(d, _)| *d != dir_ino);
+    }
+
     fn retain_not_in(&mut self, dropped: &HashSet<InodeId>) {
         self.set.retain(|(d, _)| !dropped.contains(d));
         self.order.retain(|(d, _)| !dropped.contains(d));
@@ -384,8 +389,12 @@ struct State {
     views: HashMap<ViewId, ViewMeta>,
     inodes: HashMap<InodeId, Inode>,
     /// Exact `(dir_ino, name)` pairs for which VFS `lookup` returned `ENOENT`
-    /// and which have not yet been created via VFS. FIFO-evicting so recent ENOENTs are never dropped.
+    /// (or which were unlinked/rmdir'd/renamed away) and have not yet been re-created via VFS.
+    /// FIFO-evicting so recent ENOENTs are never dropped.
     neg_entries: NegTracker,
+    /// Monotonic sequence bumped atomically under `State` lock whenever out-of-band staging
+    /// produces one or more XNU negative-dentry bust paths (linearizes parallel StageArtifacts RPCs).
+    bust_seq: u64,
 }
 
 impl State {
@@ -463,6 +472,10 @@ pub struct StageOutcome {
     pub replaced_ino: Option<InodeId>,
     /// Exact view-relative entry paths (shallowest-first) where XNU may hold a stale negative dentry.
     pub neg_hit_rel_paths: Vec<Vec<u8>>,
+    /// Sequence allocated for this stage's `neg_hit_rel_paths` (if non-empty).
+    pub assigned_bust_seq: Option<u64>,
+    /// Latest `bust_seq` in `FsCore` observed atomically with this stage (must complete before replying).
+    pub observed_bust_seq: u64,
 }
 
 pub struct FsCore {
@@ -502,6 +515,7 @@ impl FsCore {
                 views: HashMap::new(),
                 inodes,
                 neg_entries: NegTracker::new(NEG_ENTRIES_CAP),
+                bust_seq: 0,
             }),
             quiesce_cv: Condvar::new(),
         }
@@ -827,7 +841,21 @@ impl FsCore {
                 cur = sub;
             }
         }
-        Ok(StageOutcome { ino: cur, mutated_dirs, replaced_ino: None, neg_hit_rel_paths })
+        let assigned_bust_seq = if !neg_hit_rel_paths.is_empty() {
+            st.bust_seq += 1;
+            Some(st.bust_seq)
+        } else {
+            None
+        };
+        let observed_bust_seq = st.bust_seq;
+        Ok(StageOutcome {
+            ino: cur,
+            mutated_dirs,
+            replaced_ino: None,
+            neg_hit_rel_paths,
+            assigned_bust_seq,
+            observed_bust_seq,
+        })
     }
 
     fn stage_entry(
@@ -895,13 +923,31 @@ impl FsCore {
             };
             let replaced_ino = removed.as_ref().map(|n| n.ino);
             mutated_dirs.push(cur);
-            if st.neg_entries.remove(&(cur, leaf.clone())) {
+            let had_neg = st.neg_entries.remove(&(cur, leaf.clone()));
+            if had_neg || replaced_ino.is_some() {
                 neg_hit_rel_paths.push(cur_rel);
             }
             let fino = st.alloc_ino();
             let node = build(fino, view_id, now, self.uid, self.gid);
             st.attach_child(cur, leaf.clone(), node, false, now);
-            (StageOutcome { ino: fino, mutated_dirs, replaced_ino, neg_hit_rel_paths }, removed)
+            let assigned_bust_seq = if !neg_hit_rel_paths.is_empty() {
+                st.bust_seq += 1;
+                Some(st.bust_seq)
+            } else {
+                None
+            };
+            let observed_bust_seq = st.bust_seq;
+            (
+                StageOutcome {
+                    ino: fino,
+                    mutated_dirs,
+                    replaced_ino,
+                    neg_hit_rel_paths,
+                    assigned_bust_seq,
+                    observed_bust_seq,
+                },
+                removed,
+            )
         };
         drop(replaced);
         Ok(outcome)
@@ -1226,6 +1272,9 @@ impl FsCore {
             if let InodeKind::Dir(d) = &mut parent.kind { d.remove(name); }
             parent.touch_data(TimeSpec::now());
             let a = parent.attr();
+            // XNU may retain or enter a negative dentry for removed paths; track so subsequent ROS
+            // StageArtifacts at the same path always busts XNU's namecache.
+            st.neg_entries.insert((dir_ino, name.to_vec()));
             (st.inodes.remove(&cino), a)
         };
         drop(removed);
@@ -1247,6 +1296,8 @@ impl FsCore {
         parent.nlink = parent.nlink.saturating_sub(1);
         parent.touch_data(TimeSpec::now());
         let a = parent.attr();
+        st.neg_entries.remove_dir(cino);
+        st.neg_entries.insert((dir_ino, name.to_vec()));
         st.inodes.remove(&cino);
         Ok(a)
     }
@@ -1300,6 +1351,13 @@ impl FsCore {
                 if let Some(Inode { kind: InodeKind::Dir(sd), .. }) = st.inodes.get_mut(&src_ino) { sd.parent = to_dir; }
             }
             if let Some(sn) = st.inodes.get_mut(&src_ino) { sn.touch_meta(now); }
+            if dst_is_dir {
+                if let Some(dst_ino) = dst_opt {
+                    st.neg_entries.remove_dir(dst_ino);
+                }
+            }
+            st.neg_entries.insert((from_dir, from_name.to_vec()));
+            st.neg_entries.remove(&(to_dir, to_name.to_vec()));
             removed_dst
         };
         drop(replaced);
