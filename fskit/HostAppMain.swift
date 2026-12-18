@@ -166,7 +166,10 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func checkForUpdates() {
         NSApplication.shared.activate(ignoringOtherApps: true)
-        updater?.checkForUpdates(nil)
+        if let updater {
+            updater.startUpdater()
+            updater.checkForUpdates(nil)
+        }
     }
 
     @objc private func restartProxy() {
@@ -233,6 +236,11 @@ struct DevFSHostApp {
         let extMetricsPort = UInt16(env["BAZELFS_EXT_METRICS_PORT"] ?? "")
             ?? fileCfg.ext_metrics_port ?? 9109
 
+        let isReleaseBuild = (Bundle.main.object(forInfoDictionaryKey: "BazelFSReleaseBuild") as? String) == "1"
+        let enableAutoUpdate = ((isReleaseBuild && env["BAZELFS_NO_AUTO_UPDATE"] != "1")
+            || env["BAZELFS_AUTO_UPDATE"] == "1")
+            && Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil
+
         if args.contains("--config") {
             let feedURL = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") as? String ?? "(unset)"
             let pubKey = Bundle.main.object(forInfoDictionaryKey: "SUPublicEDKey") as? String ?? "(unset)"
@@ -245,6 +253,7 @@ struct DevFSHostApp {
             print("  metrics_port  : \(metricsPort)")
             print("  update_feed   : \(feedURL)")
             print("  update_ed_key : \(pubKey)")
+            print("  auto_updates  : \(enableAutoUpdate ? "enabled" : "disabled (local dev build)")")
             return
         }
 
@@ -309,10 +318,8 @@ struct DevFSHostApp {
         }
 
         fputs("bazel.fskit.app: serving ROS on 127.0.0.1:\(listenPort) -> 127.0.0.1:\(upstreamPort), Prometheus on http://127.0.0.1:\(metricsPort)/metrics (mnt=\(mountRoot))\n", stderr)
-        let enableUpdater = env["BAZELFS_NO_AUTO_UPDATE"] != "1"
-            && Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil
         let enableMenuBar = env["BAZELFS_NO_MENUBAR"] != "1"
-        if enableUpdater || enableMenuBar {
+        if enableAutoUpdate || enableMenuBar {
             Thread.detachNewThread {
                 let rc = devfs_run_ros_proxy(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort)
                 exit(rc)
@@ -322,7 +329,7 @@ struct DevFSHostApp {
                     mountRoot: mountRoot,
                     listenPort: listenPort,
                     metricsPort: metricsPort,
-                    enableUpdater: enableUpdater,
+                    enableAutoUpdate: enableAutoUpdate,
                     enableMenuBar: enableMenuBar
                 )
             }
@@ -356,21 +363,27 @@ struct DevFSHostApp {
         mountRoot: String,
         listenPort: UInt16,
         metricsPort: UInt16,
-        enableUpdater: Bool,
+        enableAutoUpdate: Bool,
         enableMenuBar: Bool
     ) {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
+        let hasFeed = Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil
         var delegate: SparkleDelegate? = nil
         var controller: SPUStandardUpdaterController? = nil
-        if enableUpdater {
+        if hasFeed {
             let d = SparkleDelegate(exitOnFinish: false, managedByLaunchd: true)
             delegate = d
-            controller = SPUStandardUpdaterController(
-                startingUpdater: true,
+            let c = SPUStandardUpdaterController(
+                startingUpdater: false,
                 updaterDelegate: d,
                 userDriverDelegate: nil
             )
+            c.updater.automaticallyChecksForUpdates = enableAutoUpdate
+            if enableAutoUpdate {
+                c.startUpdater()
+            }
+            controller = c
         }
         let menuBar = enableMenuBar
             ? MenuBarController(mountRoot: mountRoot, listenPort: listenPort, metricsPort: metricsPort, updater: controller)

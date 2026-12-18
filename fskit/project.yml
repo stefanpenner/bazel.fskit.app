@@ -26,6 +26,7 @@ targets:
         INFOPLIST_FILE: HostInfo.plist
         PRODUCT_NAME: "bazel.fskit"
         PRODUCT_BUNDLE_IDENTIFIER: app.fskit.bazel
+        BAZELFS_RELEASE_BUILD: "0"
         SWIFT_OBJC_BRIDGING_HEADER: DevFS-Bridging-Header.h
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"

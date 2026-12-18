@@ -102,6 +102,7 @@ xcodebuild -project BazelFSKit.xcodeproj -scheme bazel.fskit -configuration Rele
   -archivePath "$ARCHIVE_PATH" \
   DEVELOPMENT_TEAM="$TEAM_ID" \
   DEVFS_FFI_LIB="$LIB_A" \
+  BAZELFS_RELEASE_BUILD="1" \
   archive
 
 TMP_EXPORT_PLIST="$DIST_DIR/ExportOptions.resolved.plist"

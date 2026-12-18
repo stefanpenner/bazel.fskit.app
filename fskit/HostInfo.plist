@@ -31,7 +31,9 @@
     <key>SUPublicEDKey</key>
     <string>E2tV744zt4a0UwRV4Xw/EW8lUT4RSoOoAcVfKqyYa0U=</string>
     <key>SUEnableAutomaticChecks</key>
-    <true/>
+    <false/>
+    <key>BazelFSReleaseBuild</key>
+    <string>$(BAZELFS_RELEASE_BUILD)</string>
     <key>SUScheduledCheckInterval</key>
     <integer>86400</integer>
 </dict>
