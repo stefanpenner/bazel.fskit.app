@@ -27,6 +27,12 @@ If you run Bazel on macOS with a remote cache or RBE—especially with multiple 
 - Every file is immediately visible in `bazel-bin/` with its real size, permissions, and `devfs.sha256` extended attribute.
 - Bytes are fetched over TLS REv2 `ByteStream/Read` only when a process actually `read()`s the file, verified by SHA-256, and persisted once in `~/.bazel/cas/blobs/`.
 
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/worktrees-cas-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/worktrees-cas-light.svg">
+  <img alt="How multiple git worktrees share one FSKit V3 mount and one SHA-256-verified local CAS with lazy remote hydration" src="assets/worktrees-cas-light.svg" width="1060">
+</picture>
+
 ---
 
 ## Impact (measured on `sc-rs`, Apple M4 Pro, macOS 27.0, Bazel 9.3.3)
@@ -190,24 +196,11 @@ Built-in lock-free telemetry (`src/metrics.rs`) covering **Latency**, **Traffic 
 
 ## Architecture & TCB
 
-```text
-Bazel 9.3+ (--experimental_remote_output_service=grpc://127.0.0.1:8980)
-        │
-        ▼
-bazel.fskit.app --serve (unsandboxed host: :8980 ROS proxy, :9108 Prometheus)
-        │  gRPC (:8981) + exact O_CREAT|O_EXCL negative-dentry invalidation
-        ▼
-BazelFSExtension.appex (sandboxed FSKit V3 module mounted at ~/.bazel/mnt)
-  ├─ Swift FSKit V3 adapter (fskit/DevFSVolume.swift)
-  │    Handler + ReadWriteHandler + DataCacheHandler (.readCache/.writeBack)
-  │    XattrHandler (devfs.sha256, zero AppleDouble) + concurrent remoteReadQueue
-  ├─ Rust TCB (src/tcb/, #![forbid(unsafe_code)], std + sha2 only)
-  │    ├─ core.rs : Immutable(BlobId) | Dirty(Mem <=256 KiB | APFS spill)
-  │    └─ cas.rs  : SHA-256 + size verified immutable store (~/.bazel/cas/blobs)
-  └─ Out-of-TCB ROS + Fetcher (src/ros/)
-       ├─ BazelOutputService (FileArtifactLocator + TreeArtifactLocator)
-       └─ TLS REv2 ByteStream.Read client (untrusted; every blob verified by cas.rs)
-```
+<picture>
+  <source media="(prefers-color-scheme: dark)" srcset="assets/architecture-dark.svg">
+  <source media="(prefers-color-scheme: light)" srcset="assets/architecture-light.svg">
+  <img alt="bazel.fskit.app system architecture showing host proxy, sandboxed BazelFSExtension FSKit V3 module, minimal Rust TCB, and untrusted ROS and metrics components" src="assets/architecture-light.svg" width="1060">
+</picture>
 
 See [SPEC.md](SPEC.md) for the locked specification, [REVIEW_PACK.md](REVIEW_PACK.md) for the ~10-minute TCB code review guide, [examples/](examples/) for ready-to-use configs, and [CONTRIBUTING.md](CONTRIBUTING.md) if you want to contribute.
 

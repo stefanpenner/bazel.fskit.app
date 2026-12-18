@@ -1,0 +1,133 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 440" width="1060" height="440" role="img" aria-label="How multiple git worktrees share one FSKit V3 mount and one SHA-256-verified local CAS with lazy remote hydration">
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+    .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: 0.09em; text-transform: uppercase; }
+    .role-sm { font-size: 10px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+    .h2 { font-size: 16px; font-weight: 650; letter-spacing: -0.015em; }
+    .h3 { font-size: 13.5px; font-weight: 650; letter-spacing: -0.01em; }
+    .body { font-size: 12.5px; font-weight: 400; }
+    .code { font-size: 12px; font-weight: 600; }
+    .code-sm { font-size: 11px; font-weight: 500; }
+    .pill { font-size: 11.5px; font-weight: 600; }
+    .edge { font-size: 11.5px; font-weight: 600; }
+    .time { font-size: 10.5px; font-weight: 500; letter-spacing: 0.01em; }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#6e7681"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#58a6ff"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#3fb950"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#d29922"/>
+    </marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="1059" height="439" rx="14" fill="#0d1117" stroke="#30363d"/>
+
+  <!-- Column 1 Header -->
+  <text x="24" y="32" class="sans eyebrow" fill="#8b949e">1. GIT WORKTREES</text>
+  <text x="24" y="47" class="sans time" fill="#6e7681">Bazel 9.3+ · symlinked bazel-out/</text>
+
+  <!-- Column 1 Outer Card (x=24..280, w=256, y=62..414) -->
+  <rect x="24" y="62" width="256" height="352" rx="12" fill="#161b22" stroke="#30363d"/>
+
+  <!-- Worktree 1 -->
+  <rect x="40" y="80" width="224" height="84" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="54" y="102" class="mono code" fill="#e6edf3">worktree-1/</text>
+  <text x="54" y="122" class="mono code-sm" fill="#8b949e">bazel-out -&gt; ~/.bazel/mnt/v1</text>
+  <rect x="54" y="132" width="152" height="22" rx="11" fill="#0f291a" stroke="#3fb950" stroke-width="0.8"/>
+  <text x="130" y="147" text-anchor="middle" class="sans pill" fill="#56d364">0 B remote download</text>
+
+  <!-- Worktree 2 -->
+  <rect x="40" y="178" width="224" height="84" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="54" y="200" class="mono code" fill="#e6edf3">worktree-2/</text>
+  <text x="54" y="220" class="mono code-sm" fill="#8b949e">bazel-out -&gt; ~/.bazel/mnt/v2</text>
+  <rect x="54" y="230" width="176" height="22" rx="11" fill="#21262d"/>
+  <text x="142" y="245" text-anchor="middle" class="sans pill" fill="#8b949e">isolated view · shared CAS</text>
+
+  <!-- Worktree N -->
+  <rect x="40" y="276" width="224" height="84" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="54" y="298" class="mono code" fill="#e6edf3">worktree-N/ (agents / MQ)</text>
+  <text x="54" y="318" class="mono code-sm" fill="#8b949e">bazel-out -&gt; ~/.bazel/mnt/vN</text>
+  <rect x="54" y="328" width="176" height="22" rx="11" fill="#21262d"/>
+  <text x="142" y="343" text-anchor="middle" class="sans pill" fill="#8b949e">no duplicate APFS copies</text>
+
+  <text x="40" y="394" class="sans body" fill="#8b949e">All worktrees share one mount &amp; CAS.</text>
+
+  <!-- Arrow 1 -> 2 (x=280..374, gap=94) -->
+  <line x1="280" y1="220" x2="368" y2="220" stroke="#58a6ff" stroke-width="1.9" marker-end="url(#arrow-blue)"/>
+  <text x="327" y="207" text-anchor="middle" class="mono time" fill="#58a6ff">StageArtifacts</text>
+  <text x="327" y="236" text-anchor="middle" class="sans time" fill="#6e7681">metadata only</text>
+
+  <!-- Column 2 Header -->
+  <text x="374" y="32" class="sans eyebrow" fill="#58a6ff">2. ~/.BAZEL/MNT (FSKIT V3)</text>
+  <text x="374" y="47" class="sans time" fill="#6e7681">BazelFSExtension · lazy pointers in RAM</text>
+
+  <!-- Column 2 Focus Card (x=374..678, w=304, y=62..414) -->
+  <rect x="374" y="62" width="304" height="352" rx="12" fill="#0e223d" stroke="#58a6ff" stroke-width="1.5"/>
+
+  <!-- Inner Card A: Immutable Pointers -->
+  <rect x="390" y="80" width="272" height="114" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="404" y="100" class="sans role-sm" fill="#58a6ff">REMOTE CACHE HITS</text>
+  <text x="404" y="120" class="sans h3" fill="#e6edf3">Immutable(sha256, size)</text>
+  <text x="404" y="140" class="sans body" fill="#8b949e">Visible in bazel-bin/ at 0 B on disk</text>
+  <text x="404" y="157" class="sans body" fill="#8b949e">until a process actually calls read().</text>
+  <rect x="404" y="166" width="224" height="20" rx="6" fill="#21262d"/>
+  <text x="516" y="180" text-anchor="middle" class="mono code-sm" fill="#e6edf3">xattr devfs.sha256 · 0.01 ms</text>
+
+  <!-- Inner Card B: Dirty Writes -->
+  <rect x="390" y="208" width="272" height="92" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="404" y="228" class="sans role-sm" fill="#8b949e">LOCAL WRITES &amp; COW</text>
+  <text x="404" y="248" class="sans h3" fill="#e6edf3">Dirty(Mem &lt;= 256 KiB | Spill)</text>
+  <text x="404" y="268" class="sans body" fill="#8b949e">Capped at 256 MiB RAM globally;</text>
+  <text x="404" y="285" class="sans body" fill="#8b949e">larger files spill to private APFS.</text>
+
+  <!-- Inner Card C: Incremental Rebuilds -->
+  <rect x="390" y="314" width="272" height="82" rx="8" fill="#0d1117" stroke="#30363d"/>
+  <text x="404" y="334" class="sans role-sm" fill="#56d364">CLEAN INCREMENTAL BUILDS</text>
+  <text x="404" y="354" class="mono code" fill="#e6edf3">InitialOutputPathContents</text>
+  <text x="404" y="374" class="sans body" fill="#8b949e">Skips output scans (~1.4 s rebuilds).</text>
+
+  <!-- Arrows 2 -> 3 (x=678..762, gap=84) -->
+  <!-- Local Hit (green) -->
+  <line x1="678" y1="150" x2="756" y2="150" stroke="#3fb950" stroke-width="1.9" marker-end="url(#arrow-green)"/>
+  <text x="720" y="138" text-anchor="middle" class="sans edge" fill="#56d364">read() hit</text>
+  <text x="720" y="166" text-anchor="middle" class="sans time" fill="#6e7681">99.6% · 0.03 ms</text>
+
+  <!-- Remote Miss (amber) -->
+  <line x1="678" y1="330" x2="756" y2="330" stroke="#d29922" stroke-width="1.9" stroke-dasharray="5 3" marker-end="url(#arrow-amber)"/>
+  <text x="720" y="318" text-anchor="middle" class="sans edge" fill="#e3b341">cold miss</text>
+  <text x="720" y="346" text-anchor="middle" class="sans time" fill="#6e7681">0.4% · fetch once</text>
+
+  <!-- Column 3 Header -->
+  <text x="762" y="32" class="sans eyebrow" fill="#8b949e">3. SHARED CAS &amp; REMOTE</text>
+  <text x="762" y="47" class="sans time" fill="#6e7681">fetch once · verify SHA-256</text>
+
+  <!-- Local CAS Card (Green, x=762..1036, w=274, y=62..246) -->
+  <rect x="762" y="62" width="274" height="184" rx="12" fill="#0f291a" stroke="#3fb950" stroke-width="1.4"/>
+  <text x="780" y="86" class="sans role-sm" fill="#56d364">PERSISTENT DEDUP STORE</text>
+  <text x="780" y="108" class="sans h2" fill="#e6edf3">Shared Local CAS</text>
+  <rect x="780" y="120" width="184" height="22" rx="6" fill="#0d1117" stroke="#3fb950" stroke-width="0.8"/>
+  <text x="872" y="135" text-anchor="middle" class="mono code-sm" fill="#56d364">~/.bazel/cas/blobs/</text>
+  <text x="780" y="164" class="sans body" fill="#8b949e">Uncompressed raw blobs read</text>
+  <text x="780" y="181" class="sans body" fill="#8b949e">zero-copy via macOS UBC.</text>
+  <text x="780" y="203" class="sans body" fill="#8b949e">10 GiB LRU cap (85% GC);</text>
+  <text x="780" y="220" class="sans body" fill="#8b949e">evicted blobs auto-heal on read.</text>
+
+  <!-- Arrow from Remote up to Local CAS (verify & persist) -->
+  <line x1="824" y1="292" x2="824" y2="252" stroke="#3fb950" stroke-width="1.8" marker-end="url(#arrow-green)"/>
+  <text x="836" y="275" class="sans time" fill="#56d364">SHA-256 verify + atomic publish</text>
+
+  <!-- Remote Cache Card (Amber/Neutral, x=762..1036, w=274, y=292..414) -->
+  <rect x="762" y="292" width="274" height="122" rx="12" fill="#291e08" stroke="#d29922" stroke-width="1.2"/>
+  <text x="780" y="316" class="sans role-sm" fill="#e3b341">REv2 BYTESTREAM (TLS)</text>
+  <text x="780" y="338" class="sans h3" fill="#e6edf3">Remote Cache / RBE</text>
+  <text x="780" y="359" class="sans body" fill="#8b949e">BuildBuddy, NativeLink, Buildbarn,</text>
+  <text x="780" y="376" class="sans body" fill="#8b949e">EngFlow, or bazel-remote (mTLS).</text>
+  <text x="780" y="397" class="sans time" fill="#e3b341">99% of staged bytes never fetched</text>
+</svg>

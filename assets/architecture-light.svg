@@ -1,0 +1,136 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1060 472" width="1060" height="472" role="img" aria-label="bazel.fskit.app system architecture showing host proxy, sandboxed BazelFSExtension FSKit V3 module, minimal Rust TCB, and untrusted ROS and metrics components">
+  <style>
+    .sans { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Helvetica, Arial, sans-serif; }
+    .mono { font-family: ui-monospace, SFMono-Regular, "SF Mono", Menlo, Consolas, monospace; }
+    .eyebrow { font-size: 11px; font-weight: 600; letter-spacing: 0.09em; text-transform: uppercase; }
+    .role-sm { font-size: 10px; font-weight: 600; letter-spacing: 0.08em; text-transform: uppercase; }
+    .h2 { font-size: 16px; font-weight: 650; letter-spacing: -0.015em; }
+    .h3 { font-size: 13.5px; font-weight: 650; letter-spacing: -0.01em; }
+    .body { font-size: 12.5px; font-weight: 400; }
+    .code { font-size: 12px; font-weight: 600; }
+    .code-sm { font-size: 11px; font-weight: 500; }
+    .pill { font-size: 11.5px; font-weight: 600; }
+    .edge { font-size: 11.5px; font-weight: 600; }
+    .time { font-size: 10.5px; font-weight: 500; letter-spacing: 0.01em; }
+  </style>
+  <defs>
+    <marker id="arrow" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#8c959f"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#0969da"/>
+    </marker>
+    <marker id="arrow-green" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#1a7f37"/>
+    </marker>
+    <marker id="arrow-amber" viewBox="0 0 10 10" refX="8.5" refY="5" markerWidth="6.5" markerHeight="6.5" orient="auto-start-reverse">
+      <path d="M 1 1.5 L 8.5 5 L 1 8.5 z" fill="#bf8700"/>
+    </marker>
+  </defs>
+  <rect x="0.5" y="0.5" width="1059" height="471" rx="14" fill="#ffffff" stroke="#d0d7de"/>
+
+  <!-- Column 1 Header -->
+  <text x="24" y="32" class="sans eyebrow" fill="#656d76">1. BAZEL &amp; HOST PROXY</text>
+  <text x="24" y="47" class="sans time" fill="#848d97">unsandboxed · macOS user space</text>
+
+  <!-- Bazel Card (x=24..274, w=250, y=62..172) -->
+  <rect x="24" y="62" width="250" height="110" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="40" y="86" class="sans role-sm" fill="#848d97">CLIENT</text>
+  <text x="40" y="106" class="sans h2" fill="#1f2328">Bazel 9.3+</text>
+  <rect x="40" y="118" width="218" height="22" rx="6" fill="#eaeef2"/>
+  <text x="149" y="133" text-anchor="middle" class="mono code-sm" fill="#1f2328">BazelOutputService (gRPC)</text>
+  <text x="40" y="158" class="mono code-sm" fill="#656d76">xattr: devfs.sha256</text>
+
+  <!-- Arrow Bazel -> Host Proxy -->
+  <line x1="149" y1="172" x2="149" y2="210" stroke="#8c959f" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <text x="159" y="196" class="mono code-sm" fill="#656d76">gRPC :8980</text>
+
+  <!-- Host App Card (x=24..274, w=250, y=216..446) -->
+  <rect x="24" y="216" width="250" height="230" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="40" y="240" class="sans role-sm" fill="#848d97">LAUNCHAGENT · MENU BAR</text>
+  <text x="40" y="260" class="mono code" fill="#1f2328">bazel.fskit.app --serve</text>
+  <text x="40" y="282" class="sans body" fill="#656d76">• ROS proxy (:8980 -&gt; :8981)</text>
+  <text x="40" y="302" class="sans body" fill="#656d76">• Causal neg-dentry bust</text>
+  <text x="48" y="319" class="mono code-sm" fill="#848d97">open(O_CREAT|O_EXCL) / mkdir</text>
+  <text x="40" y="340" class="sans body" fill="#656d76">• Golden-4 Prom (:9108/metrics)</text>
+  <text x="40" y="360" class="sans body" fill="#656d76">• Menu bar + Sparkle 2 updates</text>
+  <rect x="40" y="378" width="218" height="22" rx="6" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="149" y="393" text-anchor="middle" class="mono time" fill="#656d76">--status · --config · --metrics</text>
+  <text x="40" y="424" class="sans time" fill="#848d97">4-tier config: CLI &gt; env &gt; json</text>
+
+  <!-- Arrows 1 -> 2 (x=274..348, gap=74) -->
+  <line x1="274" y1="294" x2="342" y2="294" stroke="#0969da" stroke-width="1.9" marker-end="url(#arrow-blue)"/>
+  <text x="311" y="283" text-anchor="middle" class="mono code-sm" fill="#0969da">gRPC :8981</text>
+  <text x="311" y="310" text-anchor="middle" class="sans time" fill="#848d97">+ VFS bust</text>
+
+  <!-- Column 2 Header -->
+  <text x="348" y="32" class="sans eyebrow" fill="#0969da">2. BAZELFSEXTENSION.APPEX</text>
+  <text x="348" y="47" class="sans time" fill="#848d97">sandboxed FSKit V3 module · mounted at ~/.bazel/mnt</text>
+
+  <!-- Column 2 Focus Frame (x=348..740, w=392, y=62..446) -->
+  <rect x="348" y="62" width="392" height="384" rx="12" fill="#f0f7ff" stroke="#0969da" stroke-width="1.5"/>
+
+  <!-- Swift FSKit V3 Adapter (x=366..722, w=356, y=80..216) -->
+  <rect x="366" y="80" width="356" height="136" rx="8" fill="#ffffff" stroke="#d0d7de"/>
+  <text x="382" y="100" class="sans role-sm" fill="#0969da">SWIFT FSKIT V3 ADAPTER + QUARANTINED C-ABI</text>
+  <text x="382" y="120" class="mono code" fill="#1f2328">fskit/DevFSVolume.swift  +  ffi/src/lib.rs</text>
+  <text x="382" y="141" class="sans body" fill="#656d76">• Handler, ReadWrite, DataCache (.readCache/.writeBack)</text>
+  <text x="382" y="159" class="sans body" fill="#656d76">• XattrHandler (devfs.sha256, 0 AppleDouble ._*)</text>
+  <text x="382" y="177" class="sans body" fill="#656d76">• 16-shard DevFSItem table · single-lock FFI calls</text>
+  <text x="382" y="195" class="sans body" fill="#656d76">• Concurrent remoteReadQueue (never stalls XPC)</text>
+
+  <!-- Rust TCB Card (Green, x=366..722, w=356, y=232..428) -->
+  <rect x="366" y="232" width="356" height="196" rx="8" fill="#ecfdf3" stroke="#1a7f37" stroke-width="1.5"/>
+  <text x="382" y="253" class="sans role-sm" fill="#116329">TRUSTED COMPUTING BASE · #![forbid(unsafe_code)]</text>
+  <text x="382" y="274" class="sans h3" fill="#1f2328">Rust TCB  (src/tcb/ · std + sha2 only)</text>
+
+  <text x="382" y="298" class="mono code-sm" fill="#116329">core.rs</text>
+  <text x="440" y="298" class="sans body" fill="#656d76">RwLock&lt;State&gt;, Immutable/Dirty CoW,</text>
+  <text x="440" y="314" class="sans body" fill="#656d76">lazy write_lock, Arc&lt;[u8]&gt; dir names</text>
+
+  <text x="382" y="338" class="mono code-sm" fill="#116329">cas.rs</text>
+  <text x="440" y="338" class="sans body" fill="#656d76">SHA-256 + size verified blob store,</text>
+  <text x="440" y="354" class="sans body" fill="#656d76">atomic rename, 16-FD cache, 10 GiB LRU</text>
+
+  <text x="382" y="378" class="mono code-sm" fill="#116329">neg.rs</text>
+  <text x="440" y="378" class="sans body" fill="#656d76">524k FIFO NegTracker + causal bust_seq</text>
+
+  <rect x="382" y="394" width="324" height="22" rx="11" fill="#ffffff" stroke="#1a7f37" stroke-width="0.8"/>
+  <text x="544" y="409" text-anchor="middle" class="sans pill" fill="#116329">~1,400 LOC · auditable in ~10 min · 24 tests</text>
+
+  <!-- Arrows 2 -> 3 (x=740..806, gap=66) -->
+  <line x1="740" y1="128" x2="800" y2="128" stroke="#bf8700" stroke-width="1.8" stroke-dasharray="5 3" marker-end="url(#arrow-amber)"/>
+  <text x="772" y="118" text-anchor="middle" class="sans time" fill="#7d4e00">TLS fetch</text>
+  <line x1="740" y1="256" x2="800" y2="256" stroke="#8c959f" stroke-width="1.8" marker-end="url(#arrow)"/>
+  <text x="772" y="246" text-anchor="middle" class="sans time" fill="#848d97">scrape</text>
+  <line x1="740" y1="382" x2="800" y2="382" stroke="#1a7f37" stroke-width="1.8" marker-end="url(#arrow-green)"/>
+  <text x="772" y="372" text-anchor="middle" class="sans time" fill="#116329">CAS I/O</text>
+
+  <!-- Column 3 Header -->
+  <text x="806" y="32" class="sans eyebrow" fill="#656d76">3. OUT-OF-TCB &amp; DISK</text>
+  <text x="806" y="47" class="sans time" fill="#848d97">untrusted · verified by cas.rs</text>
+
+  <!-- ROS + Fetcher Card (Amber, x=806..1036, w=230, y=62..196) -->
+  <rect x="806" y="62" width="230" height="134" rx="12" fill="#fffbeb" stroke="#bf8700" stroke-width="1.2"/>
+  <text x="822" y="84" class="sans role-sm" fill="#7d4e00">UNTRUSTED NETWORK</text>
+  <text x="822" y="104" class="mono code" fill="#1f2328">src/ros/</text>
+  <text x="822" y="125" class="sans body" fill="#656d76">• BazelOutputService (:8981)</text>
+  <text x="822" y="143" class="sans body" fill="#656d76">• File + TreeArtifact locators</text>
+  <text x="822" y="161" class="sans body" fill="#656d76">• TLS REv2 ByteStream/Read</text>
+  <text x="822" y="180" class="sans time" fill="#7d4e00">cannot corrupt CAS integrity</text>
+
+  <!-- Metrics Card (x=806..1036, w=230, y=210..312) -->
+  <rect x="806" y="210" width="230" height="102" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="822" y="232" class="sans role-sm" fill="#848d97">OBSERVABILITY</text>
+  <text x="822" y="252" class="mono code" fill="#1f2328">src/metrics.rs</text>
+  <text x="822" y="273" class="sans body" fill="#656d76">• Lock-free SRE Golden-4</text>
+  <text x="822" y="291" class="sans body" fill="#656d76">• RAII RpcGuard · :9109</text>
+
+  <!-- APFS Storage Card (x=806..1036, w=230, y=326..446) -->
+  <rect x="806" y="326" width="230" height="120" rx="12" fill="#f6f8fa" stroke="#d0d7de"/>
+  <text x="822" y="348" class="sans role-sm" fill="#116329">APFS BACKING</text>
+  <text x="822" y="368" class="mono code" fill="#1f2328">~/.bazel/cas/</text>
+  <text x="822" y="389" class="mono code-sm" fill="#656d76">blobs/   (0444 immutable)</text>
+  <text x="822" y="407" class="mono code-sm" fill="#656d76">dirty/   (spills &gt;256 KiB)</text>
+  <text x="822" y="425" class="mono code-sm" fill="#656d76">config.json (mode 0600)</text>
+</svg>
