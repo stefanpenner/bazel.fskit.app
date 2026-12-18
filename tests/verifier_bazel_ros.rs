@@ -235,3 +235,227 @@ fn ros_grpc_end_to_end_lazy_staging_bytestream_and_clean() {
     bs_rt.shutdown_timeout(std::time::Duration::from_secs(1));
     let _ = fs::remove_dir_all(&base);
 }
+
+#[derive(Clone, PartialEq, Message)]
+struct TestReFileNode {
+    #[prost(string, tag = "1")] name: String,
+    #[prost(message, optional, tag = "2")] digest: Option<ReDigest>,
+    #[prost(bool, tag = "4")] is_executable: bool,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct TestReDirNode {
+    #[prost(string, tag = "1")] name: String,
+    #[prost(message, optional, tag = "2")] digest: Option<ReDigest>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct TestReDir {
+    #[prost(message, repeated, tag = "1")] files: Vec<TestReFileNode>,
+    #[prost(message, repeated, tag = "2")] directories: Vec<TestReDirNode>,
+    #[prost(bytes = "vec", optional, tag = "5")] node_properties_raw: Option<Vec<u8>>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct TestReTreeWire {
+    #[prost(bytes = "vec", optional, tag = "1")] root: Option<Vec<u8>>,
+    #[prost(bytes = "vec", repeated, tag = "2")] children: Vec<Vec<u8>>,
+}
+
+#[test]
+fn ros_proxy_tree_artifact_unknown_fields_and_large_neg_bust_batch_no_h2_overflow() {
+    use devfs::ros::{RosProxyServer, TreeArtifactLocator};
+
+    let base = tmp_dir("proxy_tree");
+    let cas_dir = base.join("cas");
+    let mnt_prefix = base.join("mnt");
+    fs::create_dir_all(&mnt_prefix).unwrap();
+
+    let bs_store = Arc::new(MockByteStream::default());
+    let (bs_addr, bs_tx, bs_rt) = start_mock_bytestream(Arc::clone(&bs_store));
+    let reapi_uri = format!("grpc://127.0.0.1:{}", bs_addr.port());
+
+    // Build a TreeArtifact with 300 files in a nested subdirectory whose Directory proto
+    // includes tag=5 (`node_properties`) unknown to ReDirectory, testing raw wire-byte hashing.
+    let mut sub_files = Vec::new();
+    for i in 0..300 {
+        let payload = format!("lir_fn_{i:04}").into_bytes();
+        let bid = bs_store.put(payload);
+        sub_files.push(TestReFileNode {
+            name: format!("f_{i:04}_body.rs"),
+            digest: Some(ReDigest { hash: bid.hex(), size_bytes: bid.size as i64 }),
+            is_executable: false,
+        });
+    }
+    let child_dir = TestReDir {
+        files: sub_files,
+        directories: vec![],
+        node_properties_raw: Some(vec![0x0a, 0x04, b't', b'e', b's', b't']),
+    };
+    let child_bytes = child_dir.encode_to_vec();
+    let child_blob = bs_store.put(child_bytes);
+
+    let root_dir = TestReDir {
+        files: vec![],
+        directories: vec![TestReDirNode {
+            name: "lir".into(),
+            digest: Some(ReDigest { hash: child_blob.hex(), size_bytes: child_blob.size as i64 }),
+        }],
+        node_properties_raw: None,
+    };
+    let tree_wire = TestReTreeWire {
+        root: Some(root_dir.encode_to_vec()),
+        children: vec![bs_store.blobs.lock().unwrap().get(&child_blob.hex()).unwrap().clone()],
+    };
+    let tree_blob = bs_store.put(tree_wire.encode_to_vec());
+
+    let cas = Arc::new(CasStore::open(&cas_dir).unwrap());
+    let remote_fetcher = RemoteCasFetcher::new(RemoteCasConfig::default()).unwrap();
+    let core = Arc::new(FsCore::new(Arc::clone(&cas), remote_fetcher.clone(), 501, 20));
+    let svc = BazelRosService::new_with_remote(Arc::clone(&core), Arc::clone(&cas), Arc::clone(&remote_fetcher), mnt_prefix.clone());
+    let ros = RosServer::start_service("127.0.0.1:0", svc).unwrap();
+    let proxy = RosProxyServer::start(ros.addr().port(), mnt_prefix.clone()).unwrap();
+    let proxy_uri = format!("http://127.0.0.1:{}", proxy.addr().port());
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let view_suffix = rt.block_on(async {
+        let ch = Endpoint::from_shared(proxy_uri.clone()).unwrap().connect().await.unwrap();
+        let mut grpc = Grpc::new(ch);
+
+        let args_any = prost_types::Any {
+            type_url: "type.googleapis.com/bazel_output_service_rev2.StartBuildArgs".into(),
+            value: StartBuildArgs { remote_cache: reapi_uri, instance_name: String::new(), digest_function: 1 }.encode_to_vec(),
+        };
+        grpc.ready().await.unwrap();
+        let start_resp: StartBuildResponse = grpc.unary(
+            tonic::Request::new(StartBuildRequest {
+                version: 1, output_base_id: "ob_proxy_tree".into(), build_id: "b-tree".into(),
+                args: Some(args_any), output_path_prefix: mnt_prefix.to_string_lossy().into_owned(),
+                output_path_aliases: Default::default(),
+            }),
+            PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StartBuild"),
+            ProstCodec::<StartBuildRequest, StartBuildResponse>::default(),
+        ).await.unwrap().into_inner();
+        let v_root = mnt_prefix.join(&start_resp.output_path_suffix);
+        fs::create_dir_all(&v_root).unwrap();
+
+        // Populate 250 neg_entries in FsCore before staging a single batch (>60 KiB header equivalent!).
+        let (vdir, _) = core.lookup(core.root_ino(), start_resp.output_path_suffix.as_bytes()).unwrap();
+        let (batch_dir, _) = core.mkdir(vdir, b"batch", 0o755).unwrap();
+        let batch_blob = bs_store.put(b"batch-payload".to_vec());
+        let mut arts = Vec::new();
+        for i in 0..250 {
+            let fname = format!("very_long_crate_artifact_name_padding_for_header_test_{i:04}.rlib");
+            assert!(core.lookup(batch_dir, fname.as_bytes()).is_err());
+            arts.push(StageArtifact {
+                path: format!("batch/{fname}"),
+                locator: Some(blob_to_locator_any(batch_blob)),
+            });
+        }
+        // Also negative-lookup the tree artifact parent before staging TreeArtifactLocator.
+        assert!(core.lookup(vdir, b"my_tree_lifted").is_err());
+        let tree_loc = TreeArtifactLocator {
+            tree_digest: Some(ReDigest { hash: tree_blob.hex(), size_bytes: tree_blob.size as i64 }),
+            root_directory_digest: None,
+        };
+        arts.push(StageArtifact {
+            path: "my_tree_lifted".into(),
+            locator: Some(prost_types::Any {
+                type_url: "type.googleapis.com/bazel_output_service_rev2.TreeArtifactLocator".into(),
+                value: tree_loc.encode_to_vec(),
+            }),
+        });
+
+        grpc.ready().await.unwrap();
+        let stage_resp: StageArtifactsResponse = grpc.unary(
+            tonic::Request::new(StageArtifactsRequest { build_id: "b-tree".into(), artifacts: arts }),
+            PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StageArtifacts"),
+            ProstCodec::<StageArtifactsRequest, StageArtifactsResponse>::default(),
+        ).await.expect("StageArtifacts with >60 KiB neg_hits must NOT hit h2 protocol error!").into_inner();
+        assert_eq!(stage_resp.responses.len(), 251);
+        assert!(stage_resp.responses.iter().all(|r| r.status.as_ref().unwrap().code == 0));
+
+        start_resp.output_path_suffix
+    });
+
+    // Verify all 300 files inside the TreeArtifact's nested subdirectory (with unknown tag=5 proto field!) were staged.
+    let (vdir, _) = core.lookup(core.root_ino(), view_suffix.as_bytes()).unwrap();
+    let (tdir, _) = core.lookup(vdir, b"my_tree_lifted").unwrap();
+    let (lir_dir, _) = core.lookup(tdir, b"lir").unwrap();
+    let (entries, eof, _) = core.readdir(lir_dir, 0, 512).unwrap();
+    assert!(eof);
+    assert_eq!(entries.len(), 300);
+
+    core.check_invariants().unwrap();
+    proxy.shutdown();
+    ros.shutdown();
+    let _ = bs_tx.send(());
+    bs_rt.shutdown_timeout(std::time::Duration::from_secs(1));
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn ros_initial_output_path_contents_tracks_clean_and_dirty_builds() {
+    let base = tmp_dir("init_contents");
+    let cas = Arc::new(CasStore::open(base.join("cas")).unwrap());
+    let core = Arc::new(FsCore::new(Arc::clone(&cas), Arc::new(devfs::tcb::cas::NoopFetcher), 501, 20));
+    let svc = BazelRosService::new(Arc::clone(&core), base.join("mnt"));
+    let ros = RosServer::start_service("127.0.0.1:0", svc).unwrap();
+    let uri = format!("http://127.0.0.1:{}", ros.addr().port());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+    let view_suffix = rt.block_on(async {
+        let ch = Endpoint::from_shared(uri.clone()).unwrap().connect().await.unwrap();
+        let mut grpc = Grpc::new(ch);
+
+        async fn start(grpc: &mut Grpc<tonic::transport::Channel>, bid: &str) -> StartBuildResponse {
+            let req = StartBuildRequest {
+                version: 1, output_base_id: "ob_inc".into(), build_id: bid.into(),
+                args: None, output_path_prefix: "/mnt".into(), output_path_aliases: Default::default(),
+            };
+            grpc.ready().await.unwrap();
+            grpc.unary(
+                tonic::Request::new(req),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StartBuild"),
+                ProstCodec::<StartBuildRequest, StartBuildResponse>::default(),
+            ).await.unwrap().into_inner()
+        }
+        async fn finalize(grpc: &mut Grpc<tonic::transport::Channel>, bid: &str, ok: bool) {
+            let req = FinalizeBuildRequest { build_id: bid.into(), build_successful: ok };
+            grpc.ready().await.unwrap();
+            let _: FinalizeBuildResponse = grpc.unary(
+                tonic::Request::new(req),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/FinalizeBuild"),
+                ProstCodec::<FinalizeBuildRequest, FinalizeBuildResponse>::default(),
+            ).await.unwrap().into_inner();
+        }
+
+        // 1. Fresh build -> initial_output_path_contents MUST be None.
+        let r1 = start(&mut grpc, "b1").await;
+        assert!(r1.initial_output_path_contents.is_none());
+        finalize(&mut grpc, "b1", true).await;
+
+        // 2. Clean incremental build -> returns prior finalized build_id ("b1") with 0 modified prefixes!
+        let r2 = start(&mut grpc, "b2").await;
+        let init2 = r2.initial_output_path_contents.expect("clean incremental build must return InitialOutputPathContents");
+        assert_eq!(init2.build_id, "b1");
+        assert!(init2.modified_path_prefixes.is_empty());
+        finalize(&mut grpc, "b2", true).await;
+
+        // 3. External VFS write between builds -> MUST invalidate and return None!
+        let (vdir, _) = core.lookup(core.root_ino(), r1.output_path_suffix.as_bytes()).unwrap();
+        core.create(vdir, b"external_edit.txt", 0o644).unwrap();
+        let r3 = start(&mut grpc, "b3").await;
+        assert!(r3.initial_output_path_contents.is_none(), "external VFS mutation must invalidate InitialOutputPathContents");
+
+        // 4. Failed build -> next build MUST return None!
+        finalize(&mut grpc, "b3", false).await;
+        let r4 = start(&mut grpc, "b4").await;
+        assert!(r4.initial_output_path_contents.is_none(), "failed build must not advertise clean initial contents");
+        r1.output_path_suffix
+    });
+
+    assert!(core.lookup(core.root_ino(), view_suffix.as_bytes()).is_ok());
+    ros.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}

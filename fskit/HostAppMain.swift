@@ -232,6 +232,9 @@ struct DevFSHostApp {
         let dirtySpills = UInt64(parseMetricValue(lines, name: "bazelfs_dirty_spills_total"))
         let casDiskBlobs = UInt64(parseMetricValue(lines, name: "bazelfs_cas_disk_blobs"))
         let casDiskBytes = parseMetricValue(lines, name: "bazelfs_cas_disk_bytes")
+        let casMaxBytes = parseMetricValue(lines, name: "bazelfs_cas_max_disk_bytes")
+        let casEvictedBlobs = UInt64(parseMetricValue(lines, name: "bazelfs_cas_evicted_blobs_total"))
+        let casEvictedBytes = parseMetricValue(lines, name: "bazelfs_cas_evicted_bytes_total")
         let rss = liveProcessRSSBytes()
 
         let hitRate = (casLocal + casRemote) > 0 ? (Double(casLocal) / Double(casLocal + casRemote) * 100.0) : 100.0
@@ -239,7 +242,9 @@ struct DevFSHostApp {
 
         print("bazel.fskit.app  [\(health.uppercased())]  uptime=\(String(format: "%.0fs", extUptime))  builds=\(buildsOk) ok / \(buildsFail) failed")
         print("  Mount : \(mountRoot)")
-        print("  CAS   : \(casRoot)/blobs  (\(casDiskBlobs) blobs, \(fmtBytes(casDiskBytes)))")
+        let casCapStr = casMaxBytes > 0 ? " / \(fmtBytes(casMaxBytes)) cap" : ""
+        let casGcStr = casEvictedBlobs > 0 ? ", gc_evicted=\(casEvictedBlobs) (\(fmtBytes(casEvictedBytes)))" : ""
+        print("  CAS   : \(casRoot)/blobs  (\(casDiskBlobs) blobs, \(fmtBytes(casDiskBytes))\(casCapStr)\(casGcStr))")
         print("  Prom  : http://127.0.0.1:\(metricsPort)/metrics  (/healthz)")
         print("")
         print("1. LATENCY (p50 / p90 / p99)")

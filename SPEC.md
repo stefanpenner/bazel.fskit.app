@@ -9,18 +9,19 @@
 
 ## 2. Minimal Trusted Computing Base (`src/tcb/`, `#![forbid(unsafe_code)]`, `std` + `sha2` only)
 Total TCB: **~1,373 LOC** across two files:
-1. **`src/tcb/cas.rs` (332 LOC)** — SHA-256 + size verified immutable blob store (`~/devfs/cas/blobs`), atomic write-temp-rename publish, bounded 16-entry read-only FD cache, and startup sweep of orphaned `dirty/`/`tmp/` files from dead PIDs. Never trusts untrusted remote fetchers or pre-existing disk files without verification.
-2. **`src/tcb/core.rs` (1,041 LOC)** — In-memory inode/view tree:
+1. **`src/tcb/cas.rs` (481 LOC)** — SHA-256 + size verified immutable blob store (`~/devfs/cas/blobs`), atomic write-temp-rename publish, bounded 16-entry read-only FD cache, startup sweep of orphaned `dirty/`/`tmp/` files from dead PIDs, and true-LRU disk GC cap (default 10 GiB, 85% hysteresis, safe concurrent unlinking with automatic upstream heal).
+2. **`src/tcb/core.rs` (1,072 LOC)** — In-memory inode/view tree:
    - Two file states only: `Immutable(BlobId)` (0 bytes on disk until read) or `Dirty { backing: Arc<Backing>, size }` (`Mem` <= 256 KiB within global 256 MiB cap, auto-spilling to APFS `~/devfs/cas/dirty/`).
    - Per-inode `write_lock` outside `State` lock for concurrent CoW safety.
-   - Monotonic per-directory cookies (`readdir` never skips entries during unlink).
-   - O(1) FIFO-evicting `NegTracker` (cap `262,144 > kern.maxvnodes`) + per-inode causal `bust_seq` so concurrent `StageArtifacts` RPCs wait only on shared ancestors/entries (zero global head-of-line blocking).
+   - Monotonic per-directory cookies (`readdir` embeds `Attr` directly, eliminating N+1 lock amplification).
+   - 1-bit `dirty_between_builds` tracker powering `StartBuildResponse.initial_output_path_contents` (sound incremental scan skip).
+3. **`src/tcb/neg.rs` (52 LOC)** — Isolated O(1) FIFO-evicting `NegTracker` (cap `262,144 > kern.maxvnodes`) + per-inode causal `bust_seq` so concurrent `StageArtifacts` RPCs wait only on shared ancestors/entries (zero global head-of-line blocking).
 
 ## 3. Out-of-TCB Components (Untrusted; Cannot Violate L1–L3)
-- **`src/ros/mod.rs` (1,019 LOC)**: `BazelOutputService` gRPC server (`:8981` in extension) + unsandboxed host VFS-coherent proxy (`:8980` in `bazel.fskit --serve`) with causal `BustTracker` and `open(O_CREAT|O_EXCL)` XNU negative-dentry invalidation.
+- **`src/ros/mod.rs` (1,207 LOC)**: `BazelOutputService` gRPC server (`:8981`, incl. `InitialOutputPathContents`, raw-bytes `ReTreeRaw` hashing, and `__TakeBustBatch` ticket RPC for >4 KB bust batches) + unsandboxed host proxy (`:8980`) with causal `BustTracker`, level-parallelized neg-busts, and `bust_sem = 64`.
 - **`src/ros/bytestream_fetcher.rs` (272 LOC)**: TLS REv2 `ByteStream/Read` client (BuildBuddy, NativeLink, Buildbarn, EngFlow, mTLS). Every fetched byte is verified by `cas.rs`.
-- **`src/metrics.rs` (593 LOC)**: Lock-free SRE Golden-4 telemetry (`/metrics`, `/healthz`, RAII `RpcGuard`).
-- **`ffi/src/lib.rs` (405 LOC) + `fskit/`**: Thin C-ABI + Swift FSKit V3 adapter (`DevFSVolume.swift` + `HostAppMain.swift`). All `unsafe` is quarantined in `ffi/`.
+- **`src/metrics.rs` (605 LOC)**: Lock-free SRE Golden-4 telemetry (`/metrics`, `/healthz`, RAII `RpcGuard`, CAS GC stats).
+- **`ffi/src/lib.rs` (477 LOC, incl. C-ABI seam test) + `fskit/`**: Thin C-ABI + Swift FSKit V3 adapter (`DevFSVolume.swift` + `HostAppMain.swift`). All `unsafe` is quarantined in `ffi/`.
 
 ## 4. Proven-Necessary Mechanisms (Adversarial Break Justification)
 | Mechanism | Concrete Counterexample if Removed |

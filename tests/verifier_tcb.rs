@@ -619,3 +619,63 @@ fn rpc_guard_raii_never_leaks_on_cancel() {
     assert_eq!(m.inflight_ros_rpcs.load(Ordering::Relaxed), 0);
     assert_eq!(m.ros_cancelled.load(Ordering::Relaxed), 1);
 }
+
+#[test]
+fn l2_b20_readdir_delete_over_300_entries_spanning_256_batches() {
+    let dir = CleanupDir(tmp_dir("l2_b20_300"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let core = FsCore::new(cas, Arc::new(NoopFetcher), 501, 20);
+    let vid = core.create_view(b"v").unwrap();
+    let (vdir, _) = core.lookup(core.root_ino(), b"v").unwrap();
+    let (tree, _) = core.mkdir(vdir, b"tree", 0o755).unwrap();
+
+    for i in 0..320 {
+        core.create(tree, format!("f_{i:04}.rs").as_bytes(), 0o644).unwrap();
+    }
+    // Setting size on a directory is ignored per FSKit spec (never fails with EISDIR).
+    core.setattr(tree, SetAttr { size: Some(0), ..Default::default() }).unwrap();
+
+    let (mut cookie, mut deleted) = (0u64, 0usize);
+    loop {
+        let (entries, eof, _) = core.readdir(tree, cookie, 64).unwrap();
+        for e in &entries {
+            core.remove(tree, &e.name).unwrap();
+            deleted += 1;
+            cookie = e.cookie;
+        }
+        if eof || entries.is_empty() { break; }
+    }
+    assert_eq!(deleted, 320);
+    core.rmdir(vdir, b"tree").unwrap();
+    core.drop_view(vid).unwrap();
+    core.check_invariants().unwrap();
+}
+
+#[test]
+fn l1_cas_lru_gc_evicts_coldest_and_heals_on_reread() {
+    let dir = CleanupDir(tmp_dir("cas_lru_gc"));
+    let cas = CasStore::open(&dir.0).unwrap().with_max_bytes(1024 * 1024);
+    let fetcher = MapFetcher::new(Duration::ZERO);
+
+    let mut ids = Vec::new();
+    for i in 0u8..5 {
+        let data = vec![i + 1; 64 * 1024];
+        let id = fetcher.insert(data.clone());
+        cas.put_verified(id, &data).unwrap();
+        ids.push(id);
+    }
+    // Touch blob #0 so it becomes MOST recently used (true LRU must keep #0 and evict #1/#2/#3!).
+    assert_eq!(cas.read_slice(ids[0], 0, 16, &NoopFetcher).unwrap(), vec![1u8; 16]);
+
+    // Cap = 200 KiB -> target hysteresis = 85% = 170 KiB (fits 2 of five 64 KiB blobs).
+    let (evicted, freed) = cas.gc_to_max_bytes(200 * 1024);
+    assert_eq!(evicted, 3, "expected 3 of 5 blobs evicted to reach <=85% of 200 KiB");
+    assert_eq!(freed, 3 * 64 * 1024);
+    assert!(cas.contains_verified(ids[0]).unwrap(), "recently-read blob #0 must survive LRU GC");
+    assert!(!cas.contains_verified(ids[1]).unwrap(), "coldest blob #1 must be evicted");
+
+    // Reading an evicted blob seamlessly re-fetches from upstream and re-verifies SHA-256!
+    assert_eq!(cas.read_slice(ids[1], 0, 16, &fetcher).unwrap(), vec![2u8; 16]);
+    assert_eq!(fetcher.fetch_count(), 1);
+    assert!(cas.contains_verified(ids[1]).unwrap());
+}

@@ -12,6 +12,7 @@ use sha2::{Digest, Sha256};
 use crate::tcb::core::FsError;
 
 pub const MAX_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB logical cap (B36)
+pub const DEFAULT_MAX_CAS_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB default LRU CAS disk cap
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BlobId {
@@ -73,10 +74,19 @@ pub struct CasStore {
     dirty_dir: PathBuf,
     tmp_seq: AtomicU64,
     hash_ops: AtomicU64,
+    max_disk_bytes: AtomicU64,
+    approx_disk_bytes: AtomicU64,
+    publishes: AtomicU64,
+    access_seq: AtomicU64,
+    evicted_blobs: AtomicU64,
+    evicted_bytes: AtomicU64,
     /// Blobs verified in this session (B34: never trust pre-existing disk paths without check).
     verified: RwLock<HashSet<BlobId>>,
+    /// In-memory LRU access ticks per hex digest (avoids APFS noatime blind spots).
+    last_access: RwLock<HashMap<String, u64>>,
     /// Bounded read-only FD cache for immutable CAS blobs to avoid repeated open/close on sequential reads.
     fd_cache: Mutex<FdCache>,
+    gc_lock: Mutex<()>,
 }
 
 impl CasStore {
@@ -104,18 +114,113 @@ impl CasStore {
                 }
             }
         }
-        Ok(Self {
+        let initial_bytes = scan_blobs_bytes(&blobs_dir);
+        let max_bytes = std::env::var("BAZELFS_CAS_MAX_BYTES")
+            .ok()
+            .and_then(|s| s.parse::<u64>().ok())
+            .filter(|&v| v > 0)
+            .unwrap_or(DEFAULT_MAX_CAS_BYTES);
+        let store = Self {
             blobs_dir,
             tmp_dir,
             dirty_dir,
             tmp_seq: AtomicU64::new(1),
             hash_ops: AtomicU64::new(0),
+            max_disk_bytes: AtomicU64::new(max_bytes),
+            approx_disk_bytes: AtomicU64::new(initial_bytes),
+            publishes: AtomicU64::new(0),
+            access_seq: AtomicU64::new(1),
+            evicted_blobs: AtomicU64::new(0),
+            evicted_bytes: AtomicU64::new(0),
             verified: RwLock::new(HashSet::new()),
+            last_access: RwLock::new(HashMap::new()),
             fd_cache: Mutex::new(FdCache {
                 order: VecDeque::with_capacity(FD_CACHE_CAP),
                 map: HashMap::with_capacity(FD_CACHE_CAP),
             }),
-        })
+            gc_lock: Mutex::new(()),
+        };
+        if initial_bytes > max_bytes {
+            store.gc_to_max_bytes(max_bytes);
+        }
+        Ok(store)
+    }
+
+    pub fn with_max_bytes(self, max_bytes: u64) -> Self {
+        self.max_disk_bytes.store(max_bytes, Ordering::Relaxed);
+        if self.approx_disk_bytes.load(Ordering::Relaxed) > max_bytes {
+            self.gc_to_max_bytes(max_bytes);
+        }
+        self
+    }
+
+    pub fn evicted_stats(&self) -> (u64, u64) {
+        (self.evicted_blobs.load(Ordering::Relaxed), self.evicted_bytes.load(Ordering::Relaxed))
+    }
+
+    pub fn max_disk_bytes(&self) -> u64 {
+        self.max_disk_bytes.load(Ordering::Relaxed)
+    }
+
+    fn touch_lru(&self, hex: &str) {
+        let tick = self.access_seq.fetch_add(1, Ordering::Relaxed);
+        self.last_access.write().unwrap().insert(hex.to_string(), tick);
+    }
+
+    /// Evicts oldest unused CAS blobs on disk until total size <= 85% of `max_bytes`.
+    /// Removes from `verified` + `fd_cache` BEFORE unlinking so concurrent readers stay safe
+    /// and future readers seamlessly re-fetch & SHA-256-verify from upstream CAS.
+    pub fn gc_to_max_bytes(&self, max_bytes: u64) -> (u64, u64) {
+        let Ok(_g) = self.gc_lock.try_lock() else { return (0, 0); };
+        let Ok(shards) = fs::read_dir(&self.blobs_dir) else { return (0, 0); };
+        let mut entries: Vec<(u64, u64, String, PathBuf, u64)> = Vec::new();
+        let mut total = 0u64;
+        let lru = self.last_access.read().unwrap();
+        for shard in shards.flatten() {
+            if let Ok(files) = fs::read_dir(shard.path()) {
+                for e in files.flatten() {
+                    if let Ok(meta) = e.metadata() {
+                        if !meta.is_file() { continue; }
+                        let sz = meta.len();
+                        total = total.saturating_add(sz);
+                        let hex = e.file_name().to_string_lossy().into_owned();
+                        let tick = lru.get(&hex).copied().unwrap_or(0);
+                        let mtime = meta.modified().ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs())
+                            .unwrap_or(0);
+                        entries.push((tick, mtime, hex, e.path(), sz));
+                    }
+                }
+            }
+        }
+        drop(lru);
+        self.approx_disk_bytes.store(total, Ordering::Relaxed);
+        if total <= max_bytes { return (0, 0); }
+        let target = (max_bytes / 100).saturating_mul(85);
+        // Evict never-touched-this-session (tick == 0) oldest mtime first, then lowest LRU tick.
+        entries.sort_by_key(|(tick, mtime, _, _, _)| (*tick, *mtime));
+        let (mut evicted_n, mut freed_b) = (0u64, 0u64);
+        for (_, _, hex, path, sz) in entries {
+            if total <= target { break; }
+            if let Some(bid) = parse_blob_id(&hex, sz) {
+                self.verified.write().unwrap().remove(&bid);
+                let mut fdc = self.fd_cache.lock().unwrap();
+                if fdc.map.remove(&bid).is_some() {
+                    fdc.order.retain(|b| b != &bid);
+                }
+            }
+            self.last_access.write().unwrap().remove(&hex);
+            if remove_corrupt(&path).is_ok() {
+                total = total.saturating_sub(sz);
+                evicted_n += 1;
+                freed_b = freed_b.saturating_add(sz);
+            }
+        }
+        self.approx_disk_bytes.store(total, Ordering::Relaxed);
+        self.evicted_blobs.fetch_add(evicted_n, Ordering::Relaxed);
+        self.evicted_bytes.fetch_add(freed_b, Ordering::Relaxed);
+        (evicted_n, freed_b)
     }
 
     pub fn dirty_dir(&self) -> &Path {
@@ -235,32 +340,46 @@ impl CasStore {
         len: usize,
         fetcher: &dyn Fetcher,
     ) -> Result<Vec<u8>, FsError> {
-        if !self.contains_verified(blob)? {
-            let fetched = fetcher.fetch(blob)?;
-            self.put_verified(blob, &fetched)?;
-        }
-        if offset >= blob.size || len == 0 {
-            return Ok(Vec::new());
-        }
-        let avail = (blob.size - offset).min(len as u64) as usize;
-        let f = self.open_cached_blob(blob)?;
-        let mut out = vec![0u8; avail];
-        let mut done = 0usize;
-        while done < avail {
-            let n = f.read_at(&mut out[done..], offset + done as u64).map_err(io_err)?;
-            if n == 0 {
-                return Err(FsError::IntegrityMismatch);
+        for attempt in 0..2 {
+            if !self.contains_verified(blob)? {
+                let fetched = fetcher.fetch(blob)?;
+                self.put_verified(blob, &fetched)?;
             }
-            done += n;
+            if offset >= blob.size || len == 0 {
+                self.touch_lru(&blob.hex());
+                return Ok(Vec::new());
+            }
+            let avail = (blob.size - offset).min(len as u64) as usize;
+            let f = match self.open_cached_blob(blob) {
+                Ok(f) => f,
+                Err(FsError::NotFound) if attempt == 0 => {
+                    self.verified.write().unwrap().remove(&blob);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            self.touch_lru(&blob.hex());
+            let mut out = vec![0u8; avail];
+            let mut done = 0usize;
+            while done < avail {
+                let n = f.read_at(&mut out[done..], offset + done as u64).map_err(io_err)?;
+                if n == 0 {
+                    return Err(FsError::IntegrityMismatch);
+                }
+                done += n;
+            }
+            return Ok(out);
         }
-        Ok(out)
+        Err(FsError::NotFound)
     }
 
     fn open_cached_blob(&self, blob: BlobId) -> Result<Arc<File>, FsError> {
         if let Some(f) = self.fd_cache.lock().unwrap().map.get(&blob) {
             return Ok(Arc::clone(f));
         }
-        let opened = Arc::new(File::open(self.blob_path(blob)).map_err(io_err)?);
+        let opened = Arc::new(File::open(self.blob_path(blob)).map_err(|e| {
+            if e.kind() == io::ErrorKind::NotFound { FsError::NotFound } else { io_err(e) }
+        })?);
         let mut cache = self.fd_cache.lock().unwrap();
         if !cache.map.contains_key(&blob) {
             if cache.order.len() >= FD_CACHE_CAP {
@@ -318,8 +437,38 @@ impl CasStore {
             io_err(e)
         })?;
         self.verified.write().unwrap().insert(id);
+        self.touch_lru(&id.hex());
+        let approx = self.approx_disk_bytes.fetch_add(id.size, Ordering::Relaxed) + id.size;
+        let max_b = self.max_disk_bytes.load(Ordering::Relaxed);
+        if max_b > 0 && approx > max_b && self.publishes.fetch_add(1, Ordering::Relaxed) % 32 == 0 {
+            self.gc_to_max_bytes(max_b);
+        }
         Ok(())
     }
+}
+
+fn scan_blobs_bytes(blobs_dir: &Path) -> u64 {
+    let Ok(shards) = fs::read_dir(blobs_dir) else { return 0; };
+    let mut total = 0u64;
+    for shard in shards.flatten() {
+        if let Ok(files) = fs::read_dir(shard.path()) {
+            for e in files.flatten() {
+                if let Ok(m) = e.metadata() {
+                    if m.is_file() { total = total.saturating_add(m.len()); }
+                }
+            }
+        }
+    }
+    total
+}
+
+fn parse_blob_id(hex: &str, size: u64) -> Option<BlobId> {
+    if hex.len() != 64 { return None; }
+    let mut sha256 = [0u8; 32];
+    for i in 0..32 {
+        sha256[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(BlobId { sha256, size })
 }
 
 fn remove_corrupt(path: &Path) -> io::Result<()> {

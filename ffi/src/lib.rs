@@ -403,3 +403,75 @@ pub unsafe extern "C" fn devfs_get_digest_xattr(h: *const DevFsHandle, ino: u64,
         Err(e) => to_errno(e),
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::ffi::CString;
+
+    #[test]
+    fn ffi_c_abi_500_entry_paginated_readdir_read_write_and_xattr() {
+        let dir = std::env::temp_dir().join(format!("devfs_ffi_seam_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let c_cas = CString::new(dir.to_str().unwrap()).unwrap();
+        let c_mnt = CString::new("/tmp/devfs_mnt_test").unwrap();
+        let mut bound_port: u16 = 0;
+
+        unsafe {
+            let h = devfs_open_with_ros(
+                c_cas.as_ptr(), c_mnt.as_ptr(), 0,
+                std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                501, 20, &mut bound_port,
+            );
+            assert!(!h.is_null() && bound_port > 0);
+            let root = devfs_root_ino(h);
+            let vid = (&*h).core.create_view(b"v_ffi").unwrap();
+            let mut vattr = std::mem::zeroed::<DevFsAttr>();
+            assert_eq!(devfs_lookup(h, root, b"v_ffi".as_ptr(), 5, &mut vattr), 0);
+
+            // Create 500 entries and paginate through 128-entry C-ABI buffers (verifies >128 & inline DevFsAttr!).
+            for i in 0..500 {
+                let name = format!("item_{i:04}");
+                let mut a = std::mem::zeroed::<DevFsAttr>();
+                assert_eq!(devfs_create(h, vattr.ino, name.as_ptr(), name.len(), 0o644, &mut a), 0);
+                if i == 0 {
+                    let mut written = 0usize;
+                    let payload = b"ffi_verified_payload";
+                    assert_eq!(devfs_write(h, a.ino, 0, payload.as_ptr(), payload.len(), &mut written, &mut a), 0);
+                    assert_eq!(written, payload.len());
+                    let mut rbuf = [0u8; 32];
+                    let mut nread = 0usize;
+                    assert_eq!(devfs_read(h, a.ino, 0, rbuf.as_mut_ptr(), rbuf.len(), &mut nread, &mut a), 0);
+                    assert_eq!(&rbuf[..nread], payload);
+                    // Dirty file has no immutable sha256 xattr -> ENOATTR (93).
+                    let mut dig = [0u8; 32];
+                    assert_eq!(devfs_get_digest_xattr(h, a.ino, dig.as_mut_ptr()), 93);
+                }
+            }
+
+            // Stage an immutable blob and verify O(1) devfs.sha256 xattr via C-ABI!
+            let blob = devfs::tcb::cas::BlobId::from_bytes(b"immutable_xattr");
+            let imm_ino = (&*h).core.stage_file_tracked(vid, b"staged.bin", blob, true).unwrap().ino;
+            let mut dig = [0u8; 32];
+            assert_eq!(devfs_get_digest_xattr(h, imm_ino, dig.as_mut_ptr()), 0);
+            assert_eq!(dig, blob.sha256);
+
+            let (mut cookie, mut seen) = (0u64, 0usize);
+            let mut buf: Vec<DevFsDirEntry> = (0..128).map(|_| std::mem::zeroed()).collect();
+            loop {
+                let (mut count, mut eof) = (0usize, false);
+                assert_eq!(devfs_readdir(h, vattr.ino, cookie, buf.as_mut_ptr(), 128, &mut count, &mut eof), 0);
+                for e in &buf[..count] {
+                    assert!(e.attr.ino > 0 && e.name_len > 0);
+                    cookie = e.cookie;
+                    seen += 1;
+                }
+                if eof || count == 0 { break; }
+            }
+            assert_eq!(seen, 501, "paginated C-ABI readdir must return all 500 created + 1 staged files");
+            devfs_close(h);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

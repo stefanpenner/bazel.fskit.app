@@ -83,9 +83,26 @@ struct ReDirectory {
 }
 
 #[derive(Clone, PartialEq, Message)]
-struct ReTree {
+struct ReTreeRaw {
     #[prost(message, optional, tag = "1")] root: Option<ReDirectory>,
-    #[prost(message, repeated, tag = "2")] children: Vec<ReDirectory>,
+    #[prost(bytes = "vec", repeated, tag = "2")] children: Vec<Vec<u8>>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct BustHit {
+    #[prost(uint64, tag = "1")] seq: u64,
+    #[prost(bytes = "vec", tag = "2")] rel_path: Vec<u8>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct TakeBustBatchRequest {
+    #[prost(uint64, tag = "1")] ticket_id: u64,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct TakeBustBatchResponse {
+    #[prost(message, repeated, tag = "1")] neg_hits: Vec<BustHit>,
+    #[prost(uint64, repeated, tag = "2")] wait_seqs: Vec<u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -210,6 +227,8 @@ pub struct BazelRosService {
     builds: Arc<Mutex<HashMap<String, ViewId>>>,
     ext_metrics: Arc<Mutex<Option<Arc<ExtensionMetrics>>>>,
     on_revoke: Arc<Mutex<Option<RevokeHook>>>,
+    bust_ticket_seq: Arc<AtomicU64>,
+    pending_busts: Arc<Mutex<HashMap<u64, TakeBustBatchResponse>>>,
 }
 
 fn current_mount_epoch() -> u64 {
@@ -226,6 +245,8 @@ impl BazelRosService {
             builds: Arc::new(Mutex::new(HashMap::new())),
             ext_metrics: Arc::new(Mutex::new(None)),
             on_revoke: Arc::new(Mutex::new(None)),
+            bust_ticket_seq: Arc::new(AtomicU64::new(1)),
+            pending_busts: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
@@ -272,10 +293,10 @@ impl BazelRosService {
                 }
             }
         }
-        let (view_id, view_name) = {
+        let (view_id, view_name, is_existing) = {
             let mut bases = self.bases.lock().unwrap();
             if let Some(existing) = bases.get(&req.output_base_id) {
-                (existing.view_id, existing.view_name.clone())
+                (existing.view_id, existing.view_name.clone(), true)
             } else {
                 // Unique monotonic suffix per mount epoch + Clean cycle prevents stale XNU dir handle reuse.
                 let view_num = self.view_gen.fetch_add(1, Ordering::SeqCst);
@@ -283,16 +304,31 @@ impl BazelRosService {
                 let vid = self.core.create_view(vname.as_bytes())
                     .map_err(|e| Status::internal(format!("create_view failed: {e:?}")))?;
                 bases.insert(req.output_base_id.clone(), OutputBaseState { view_id: vid, view_name: vname.clone() });
-                (vid, vname)
+                (vid, vname, false)
             }
         };
-        self.builds.lock().unwrap().insert(req.build_id, view_id);
+        // If zero external VFS mutations happened since the prior build finalized cleanly,
+        // tell Bazel so it can skip scanning unchanged outputs across the entire tree!
+        let initial_output_path_contents = if is_existing {
+            self.core.begin_build_on_view(view_id).map(|prev_build_id| InitialOutputPathContents {
+                build_id: prev_build_id,
+                modified_path_prefixes: Vec::new(),
+            })
+        } else {
+            None
+        };
+        // Per Bazel proto: starting a new build on output_base_id supersedes any unfinalized build on that view.
+        {
+            let mut builds = self.builds.lock().unwrap();
+            builds.retain(|_, &mut v| v != view_id);
+            builds.insert(req.build_id, view_id);
+        }
         let output_path_suffix = if req.output_path_prefix.is_empty() {
             self.mount_root.join(&view_name).to_string_lossy().into_owned()
         } else {
             view_name
         };
-        Ok(StartBuildResponse { initial_output_path_contents: None, output_path_suffix })
+        Ok(StartBuildResponse { initial_output_path_contents, output_path_suffix })
     }
 
     fn handle_stage_artifacts(
@@ -334,7 +370,10 @@ impl BazelRosService {
         Ok(FinalizeArtifactsResponse {})
     }
 
-    fn handle_finalize_build(&self, _req: FinalizeBuildRequest) -> Result<FinalizeBuildResponse, Status> {
+    fn handle_finalize_build(&self, req: FinalizeBuildRequest) -> Result<FinalizeBuildResponse, Status> {
+        if let Some(view_id) = self.builds.lock().unwrap().remove(&req.build_id) {
+            self.core.finalize_build_on_view(view_id, req.build_id, req.build_successful);
+        }
         Ok(FinalizeBuildResponse {})
     }
 
@@ -354,6 +393,11 @@ impl BazelRosService {
             }),
         }).collect();
         Ok(BatchStatResponse { responses })
+    }
+
+    fn handle_take_bust_batch(&self, req: TakeBustBatchRequest) -> Result<TakeBustBatchResponse, Status> {
+        self.pending_busts.lock().unwrap().remove(&req.ticket_id)
+            .ok_or_else(|| Status::not_found(format!("unknown bust ticket {}", req.ticket_id)))
     }
 }
 
@@ -402,13 +446,19 @@ fn stage_one(
         let tree_blob = parse_re_digest(loc.tree_digest.as_ref().ok_or_else(|| (3, "missing tree_digest".into()))?)?;
         let raw = cas.read_slice(tree_blob, 0, tree_blob.size as usize, fetcher)
             .map_err(|e| (5, format!("fetch Tree blob failed: {e:?}")))?;
-        let tree = ReTree::decode(raw.as_slice()).map_err(|e| (3, format!("decode Tree proto failed: {e}")))?;
-        let children: HashMap<BlobId, ReDirectory> = tree.children.into_iter()
-            .map(|ch| (BlobId::from_bytes(&ch.encode_to_vec()), ch))
-            .collect();
+        let tree = ReTreeRaw::decode(raw.as_slice()).map_err(|e| (3, format!("decode Tree proto failed: {e}")))?;
+        let mut children = HashMap::with_capacity(tree.children.len());
+        for raw_ch in tree.children {
+            let bid = BlobId::from_bytes(&raw_ch);
+            let dir = ReDirectory::decode(raw_ch.as_slice())
+                .map_err(|e| (3, format!("decode Tree child Directory failed: {e}")))?;
+            children.insert(bid, dir);
+        }
         let out = core.stage_dir_tracked(view_id, clean_path.as_bytes())
             .map_err(|e| (13, format!("stage_dir({clean_path}): {e:?}")))?;
+        let root_ino = out.ino;
         collect_outcome(out, replaced_inos, neg_hits, wait_seqs, seen_waits);
+        let _ = core.ensure_stage_dir_writable(root_ino);
         let mut bytes = 0u64;
         if let Some(root) = &tree.root {
             bytes = stage_re_dir(core, view_id, clean_path, root, &children, replaced_inos, neg_hits, wait_seqs, seen_waits)?;
@@ -455,6 +505,8 @@ fn stage_re_dir(
             let b = parse_re_digest(d)?;
             if let Some(sub_dir) = children.get(&b) {
                 bytes = bytes.saturating_add(stage_re_dir(core, view_id, &rel, sub_dir, children, replaced_inos, neg_hits, wait_seqs, seen_waits)?);
+            } else if b.size > 0 {
+                return Err((3, format!("missing Tree child directory {} ({}:{})", rel, b.hex(), b.size)));
             }
         }
     }
@@ -490,6 +542,9 @@ pub fn blob_to_locator_any(blob: BlobId) -> prost_types::Any {
 const HDR_BUST_EPOCH: &str = "x-bazelfs-bust-epoch";
 const HDR_INVAL: &str = "x-bazelfs-inval";
 const HDR_WAIT_SEQS: &str = "x-bazelfs-wait-seqs";
+const HDR_BUST_TICKET: &str = "x-bazelfs-bust-ticket";
+const INLINE_BUST_HDR_LIMIT: usize = 4096;
+const TAKE_BUST_BATCH_PATH: &str = "/bazel_output_service.BazelOutputService/__TakeBustBatch";
 
 fn encode_inval(hits: &[(u64, Vec<u8>)]) -> String {
     use std::fmt::Write;
@@ -555,6 +610,7 @@ blocking_svc!(StartBuildSvc, StartBuildRequest, StartBuildResponse, handle_start
 blocking_svc!(FinalizeArtifactsSvc, FinalizeArtifactsRequest, FinalizeArtifactsResponse, handle_finalize_artifacts);
 blocking_svc!(FinalizeBuildSvc, FinalizeBuildRequest, FinalizeBuildResponse, handle_finalize_build);
 blocking_svc!(BatchStatSvc, BatchStatRequest, BatchStatResponse, handle_batch_stat);
+blocking_svc!(TakeBustBatchSvc, TakeBustBatchRequest, TakeBustBatchResponse, handle_take_bust_batch);
 
 struct StageArtifactsSvc(BazelRosService);
 impl UnaryService<StageArtifactsRequest> for StageArtifactsSvc {
@@ -565,7 +621,8 @@ impl UnaryService<StageArtifactsRequest> for StageArtifactsSvc {
         Box::pin(async move {
             let epoch = svc.mount_epoch;
             let req = request.into_inner();
-            let (body, neg_hits, wait_seqs) = tokio::task::spawn_blocking(move || svc.handle_stage_artifacts(req))
+            let svc_run = svc.clone();
+            let (body, neg_hits, wait_seqs) = tokio::task::spawn_blocking(move || svc_run.handle_stage_artifacts(req))
                 .await
                 .map_err(|e| Status::internal(format!("stage task panicked: {e}")))??;
             let mut resp = tonic::Response::new(body);
@@ -573,15 +630,36 @@ impl UnaryService<StageArtifactsRequest> for StageArtifactsSvc {
                 if let Ok(v) = tonic::metadata::MetadataValue::try_from(epoch.to_string().as_str()) {
                     resp.metadata_mut().insert(HDR_BUST_EPOCH, v);
                 }
-            }
-            if !neg_hits.is_empty() {
-                if let Ok(v) = tonic::metadata::MetadataValue::try_from(encode_inval(&neg_hits).as_str()) {
-                    resp.metadata_mut().insert(HDR_INVAL, v);
-                }
-            }
-            if !wait_seqs.is_empty() {
-                if let Ok(v) = tonic::metadata::MetadataValue::try_from(encode_u64s(&wait_seqs).as_str()) {
-                    resp.metadata_mut().insert(HDR_WAIT_SEQS, v);
+                let inval_s = if neg_hits.is_empty() { String::new() } else { encode_inval(&neg_hits) };
+                let waits_s = if wait_seqs.is_empty() { String::new() } else { encode_u64s(&wait_seqs) };
+                if inval_s.len() + waits_s.len() <= INLINE_BUST_HDR_LIMIT {
+                    if !inval_s.is_empty() {
+                        if let Ok(v) = tonic::metadata::MetadataValue::try_from(inval_s.as_str()) {
+                            resp.metadata_mut().insert(HDR_INVAL, v);
+                        }
+                    }
+                    if !waits_s.is_empty() {
+                        if let Ok(v) = tonic::metadata::MetadataValue::try_from(waits_s.as_str()) {
+                            resp.metadata_mut().insert(HDR_WAIT_SEQS, v);
+                        }
+                    }
+                } else {
+                    let ticket = svc.bust_ticket_seq.fetch_add(1, Ordering::Relaxed);
+                    let payload = TakeBustBatchResponse {
+                        neg_hits: neg_hits.into_iter().map(|(seq, rel_path)| BustHit { seq, rel_path }).collect(),
+                        wait_seqs,
+                    };
+                    {
+                        let mut map = svc.pending_busts.lock().unwrap();
+                        if map.len() > 4096 {
+                            let cutoff = ticket.saturating_sub(4096);
+                            map.retain(|&k, _| k >= cutoff);
+                        }
+                        map.insert(ticket, payload);
+                    }
+                    if let Ok(v) = tonic::metadata::MetadataValue::try_from(ticket.to_string().as_str()) {
+                        resp.metadata_mut().insert(HDR_BUST_TICKET, v);
+                    }
                 }
             }
             Ok(resp)
@@ -609,6 +687,7 @@ impl tonic::codegen::Service<Request<BoxBody>> for BazelRosService {
             "/bazel_output_service.BazelOutputService/FinalizeArtifacts" => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(FinalizeArtifactsSvc(svc), req).await) }),
             "/bazel_output_service.BazelOutputService/FinalizeBuild" => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(FinalizeBuildSvc(svc), req).await) }),
             "/bazel_output_service.BazelOutputService/BatchStat" => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(BatchStatSvc(svc), req).await) }),
+            TAKE_BUST_BATCH_PATH => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(TakeBustBatchSvc(svc), req).await) }),
             _ => Box::pin(async move { Ok(Status::unimplemented("unknown BazelOutputService method").into_http()) }),
         }
     }
@@ -770,10 +849,23 @@ impl RosVfsProxy {
 
 fn bust_neg_entry(view_root: &Path, rel_path: &Path) -> i32 {
     let full = view_root.join(rel_path);
-    match std::fs::OpenOptions::new().write(true).create_new(true).open(&full) {
+    let rc = match std::fs::OpenOptions::new().write(true).create_new(true).open(&full) {
         Ok(f) => { drop(f); let _ = std::fs::remove_file(&full); 0 }
         Err(e) => e.raw_os_error().unwrap_or(-1),
+    };
+    // Verify & populate XNU's positive namecache after purging the negative dentry;
+    // if lstat still hits ENOENT (e.g. directory negative dentry surviving file create EEXIST),
+    // force a directory-create lookup and re-stat.
+    if let Err(e) = std::fs::symlink_metadata(&full) {
+        if e.raw_os_error() == Some(2) {
+            if std::fs::create_dir(&full).is_ok() {
+                let _ = std::fs::remove_dir(&full);
+            } else {
+                let _ = std::fs::symlink_metadata(&full);
+            }
+        }
     }
+    rc
 }
 
 static LAST_SLOW_BUST_SEC: AtomicU64 = AtomicU64::new(0);
@@ -849,20 +941,39 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
                     .await?;
                 let md = upstream_resp.metadata();
                 let epoch = md.get(HDR_BUST_EPOCH).and_then(|v| v.to_str().ok()).and_then(|s| s.parse().ok()).unwrap_or(0);
-                let inval = md.get(HDR_INVAL).and_then(|v| v.to_str().ok()).map(decode_inval).unwrap_or_default();
-                let wait_seqs = md.get(HDR_WAIT_SEQS).and_then(|v| v.to_str().ok()).map(decode_u64s).unwrap_or_default();
+                let ticket = md.get(HDR_BUST_TICKET).and_then(|v| v.to_str().ok()).and_then(|s| s.parse::<u64>().ok());
+                let (inval, wait_seqs) = if let Some(ticket_id) = ticket {
+                    let batch: TakeBustBatchResponse = p_task
+                        .forward_unary(TAKE_BUST_BATCH_PATH, TakeBustBatchRequest { ticket_id })
+                        .await?;
+                    let hits = batch.neg_hits.into_iter()
+                        .filter_map(|h| String::from_utf8(h.rel_path).ok().map(|s| (h.seq, PathBuf::from(s))))
+                        .collect();
+                    (hits, batch.wait_seqs)
+                } else {
+                    let hits = md.get(HDR_INVAL).and_then(|v| v.to_str().ok()).map(decode_inval).unwrap_or_default();
+                    let waits = md.get(HDR_WAIT_SEQS).and_then(|v| v.to_str().ok()).map(decode_u64s).unwrap_or_default();
+                    (hits, waits)
+                };
 
                 let assigned_seqs: Vec<u64> = inval.iter().map(|(s, _)| *s).collect();
+                let assigned_set: HashSet<u64> = assigned_seqs.iter().copied().collect();
+                let external_waits: Vec<u64> = wait_seqs.iter().copied().filter(|s| !assigned_set.contains(s)).collect();
+
+                // Wait for any external ancestor/entry busts BEFORE busting our own children so a child's
+                // `open(O_CREAT|O_EXCL)` never hits an unbusted negative dentry on its newly-staged parent.
+                p_task.bust_tracker.wait_for(epoch, &external_waits).await;
+
                 if !inval.is_empty() {
                     let view_root = { p_task.build_views.lock().unwrap().get(&build_id).cloned() };
                     if let Some(view_root) = view_root {
                         let _permit = p_task.bust_sem.acquire().await;
                         let metrics = Arc::clone(&p_task.metrics);
                         let _ = tokio::task::spawn_blocking(move || {
-                            for (_seq, rel_path) in inval {
+                            let run_one = |rel_path: &Path| {
                                 let inflight = metrics.inflight_neg_busts.fetch_add(1, Ordering::Relaxed) + 1;
                                 let tb = std::time::Instant::now();
-                                let err_no = bust_neg_entry(&view_root, &rel_path);
+                                let err_no = bust_neg_entry(&view_root, rel_path);
                                 let elapsed = tb.elapsed();
                                 metrics.neg_bust_latency.observe(elapsed);
                                 metrics.neg_bust_paths_total.fetch_add(1, Ordering::Relaxed);
@@ -877,6 +988,29 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
                                             "bazel.fskit: slow neg-bust {}ms errno={} inflight={} path={}",
                                             elapsed.as_millis(), err_no, inflight, rel_path.display()
                                         );
+                                    }
+                                }
+                            };
+                            if inval.len() < 4 {
+                                for (_, rel_path) in &inval { run_one(rel_path); }
+                            } else {
+                                // Bust level-by-level (shallowest ancestors first), parallelizing sibling paths!
+                                let mut by_depth: std::collections::BTreeMap<usize, Vec<&Path>> = std::collections::BTreeMap::new();
+                                for (_, p) in &inval {
+                                    by_depth.entry(p.components().count()).or_default().push(p.as_path());
+                                }
+                                for (_, level) in by_depth {
+                                    if level.len() == 1 {
+                                        run_one(level[0]);
+                                    } else {
+                                        let workers = level.len().min(4);
+                                        let chunk = (level.len() + workers - 1) / workers;
+                                        std::thread::scope(|s| {
+                                            for part in level.chunks(chunk) {
+                                                let r = &run_one;
+                                                s.spawn(move || { for &p in part { r(p); } });
+                                            }
+                                        });
                                     }
                                 }
                             }
@@ -964,6 +1098,60 @@ impl tonic::codegen::Service<Request<BoxBody>> for RosVfsProxy {
     }
 }
 
+pub struct RosProxyServer {
+    addr: SocketAddr,
+    shutdown_tx: Option<oneshot::Sender<()>>,
+    rt: Option<tokio::runtime::Runtime>,
+}
+
+impl RosProxyServer {
+    pub fn start(upstream_port: u16, mount_root: PathBuf) -> std::io::Result<Self> {
+        let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
+        let (addr, shutdown_tx) = rt.block_on(async move {
+            let ep = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{upstream_port}"))
+                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
+                .tcp_nodelay(true);
+            let proxy = RosVfsProxy {
+                upstream: ep.connect_lazy(),
+                mount_root,
+                build_views: Arc::new(Mutex::new(HashMap::new())),
+                metrics: Arc::new(ProxyMetrics::new()),
+                bust_tracker: Arc::new(BustTracker::new()),
+                bust_sem: Arc::new(Semaphore::new(64)),
+            };
+            let listener = TcpListener::bind("127.0.0.1:0").await?;
+            let addr = listener.local_addr()?;
+            let (tx, rx) = oneshot::channel::<()>();
+            tokio::spawn(async move {
+                let _ = Server::builder()
+                    .tcp_nodelay(true)
+                    .concurrency_limit_per_connection(512)
+                    .initial_connection_window_size(Some(16 * 1024 * 1024))
+                    .initial_stream_window_size(Some(4 * 1024 * 1024))
+                    .add_service(proxy)
+                    .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async { let _ = rx.await; })
+                    .await;
+            });
+            Ok::<_, std::io::Error>((addr, tx))
+        })?;
+        Ok(Self { addr, shutdown_tx: Some(shutdown_tx), rt: Some(rt) })
+    }
+
+    pub fn addr(&self) -> SocketAddr { self.addr }
+
+    pub fn shutdown(mut self) {
+        if let Some(tx) = self.shutdown_tx.take() { let _ = tx.send(()); }
+        if let Some(rt) = self.rt.take() { rt.shutdown_timeout(Duration::from_secs(2)); }
+    }
+}
+
+impl Drop for RosProxyServer {
+    fn drop(&mut self) {
+        if let Some(tx) = self.shutdown_tx.take() { let _ = tx.send(()); }
+        if let Some(rt) = self.rt.take() { rt.shutdown_timeout(Duration::from_secs(2)); }
+    }
+}
+
 /// Runs the VFS-coherent host ROS proxy on `127.0.0.1:<listen_port>` -> `127.0.0.1:<upstream_port>`
 /// and serves unified SRE Golden-4 Prometheus metrics on `127.0.0.1:<metrics_port>/metrics` & `/healthz`.
 pub fn run_ros_vfs_proxy(
@@ -1003,7 +1191,7 @@ pub fn run_ros_vfs_proxy(
             build_views: Arc::new(Mutex::new(HashMap::new())),
             metrics,
             bust_tracker: Arc::new(BustTracker::new()),
-            bust_sem: Arc::new(Semaphore::new(16)),
+            bust_sem: Arc::new(Semaphore::new(64)),
         };
         let listener = TcpListener::bind(format!("127.0.0.1:{listen_port}")).await?;
         Server::builder()

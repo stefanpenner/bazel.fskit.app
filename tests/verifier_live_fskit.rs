@@ -1,0 +1,194 @@
+//! Live integration verifier against running `bazel.fskit.app` (`127.0.0.1:8980` + `~/devfs/mnt`).
+//! Run with: `cargo test --release --test verifier_live_fskit -- --ignored --nocapture`
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::PathBuf;
+
+use tonic::client::Grpc;
+use tonic::codec::ProstCodec;
+use tonic::codegen::http::uri::PathAndQuery;
+use tonic::transport::Endpoint;
+
+use devfs::ros::{
+    blob_to_locator_any, CleanRequest, CleanResponse, FinalizeBuildRequest, FinalizeBuildResponse,
+    StageArtifact, StageArtifactsRequest, StageArtifactsResponse, StartBuildRequest,
+    StartBuildResponse,
+};
+use devfs::tcb::cas::BlobId;
+
+#[test]
+#[ignore]
+fn live_fskit_tree_neg_dentry_0555_large_batch_and_readdir_delete() {
+    let home = std::env::var("HOME").unwrap();
+    let mnt = PathBuf::from(&home).join("devfs/mnt");
+    assert!(mnt.exists(), "mnt missing");
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let ob_id = format!("live_probe_{}", std::process::id());
+    let blob1 = BlobId::from_bytes(b"hello_live_1");
+    let blob2 = BlobId::from_bytes(b"hello_live_2");
+
+    rt.block_on(async {
+        let ch = Endpoint::from_shared("http://127.0.0.1:8980").unwrap().connect().await.unwrap();
+        let mut grpc = Grpc::new(ch);
+
+        grpc.ready().await.unwrap();
+        let start_resp: StartBuildResponse = grpc
+            .unary(
+                tonic::Request::new(StartBuildRequest {
+                    version: 1,
+                    output_base_id: ob_id.clone(),
+                    build_id: format!("{ob_id}-b1"),
+                    args: None,
+                    output_path_prefix: mnt.to_string_lossy().into_owned(),
+                    output_path_aliases: Default::default(),
+                }),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StartBuild"),
+                ProstCodec::<StartBuildRequest, StartBuildResponse>::default(),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        let view_root = mnt.join(&start_resp.output_path_suffix);
+
+        // 1. Negative lookup on parent directory before StageArtifacts creates nested tree
+        let tree_dir = view_root.join("a/b/tree_dir");
+        fs::create_dir_all(view_root.join("a/b")).unwrap();
+        assert!(fs::metadata(&tree_dir).is_err());
+
+        grpc.ready().await.unwrap();
+        let stage_resp: StageArtifactsResponse = grpc
+            .unary(
+                tonic::Request::new(StageArtifactsRequest {
+                    build_id: format!("{ob_id}-b1"),
+                    artifacts: vec![StageArtifact {
+                        path: "a/b/tree_dir/nested/file.txt".into(),
+                        locator: Some(blob_to_locator_any(blob1)),
+                    }],
+                }),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StageArtifacts"),
+                ProstCodec::<StageArtifactsRequest, StageArtifactsResponse>::default(),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(stage_resp.responses[0].status.as_ref().unwrap().code, 0);
+        assert!(fs::metadata(&tree_dir).is_ok(), "tree_dir missing after StageArtifacts");
+        assert!(fs::metadata(tree_dir.join("nested/file.txt")).is_ok(), "nested/file.txt missing");
+
+        // 2. Negative lookup inside a 0555 directory before StageArtifacts
+        let ro_dir = view_root.join("ro_dir");
+        fs::create_dir_all(&ro_dir).unwrap();
+        fs::write(ro_dir.join("existing.txt"), b"old").unwrap();
+        let ro_new = ro_dir.join("new_staged.txt");
+        assert!(fs::metadata(&ro_new).is_err());
+        fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o555)).unwrap();
+
+        grpc.ready().await.unwrap();
+        let stage_resp2: StageArtifactsResponse = grpc
+            .unary(
+                tonic::Request::new(StageArtifactsRequest {
+                    build_id: format!("{ob_id}-b1"),
+                    artifacts: vec![StageArtifact {
+                        path: "ro_dir/new_staged.txt".into(),
+                        locator: Some(blob_to_locator_any(blob2)),
+                    }],
+                }),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StageArtifacts"),
+                ProstCodec::<StageArtifactsRequest, StageArtifactsResponse>::default(),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(stage_resp2.responses[0].status.as_ref().unwrap().code, 0);
+        assert!(fs::metadata(&ro_new).is_ok(), "ro_new missing after StageArtifacts in 0555 dir");
+
+        // 3. Large >250 neg-dentry batch (>60 KiB header equivalent) must succeed without h2 error
+        let batch_dir = view_root.join("big_batch");
+        fs::create_dir_all(&batch_dir).unwrap();
+        let mut arts = Vec::new();
+        for i in 0..250 {
+            let rel = format!("big_batch/very_long_crate_artifact_name_padding_to_test_header_limits_{i:04}.rlib");
+            assert!(fs::metadata(view_root.join(&rel)).is_err());
+            arts.push(StageArtifact {
+                path: rel,
+                locator: Some(blob_to_locator_any(blob1)),
+            });
+        }
+        grpc.ready().await.unwrap();
+        let batch_resp: StageArtifactsResponse = grpc
+            .unary(
+                tonic::Request::new(StageArtifactsRequest {
+                    build_id: format!("{ob_id}-b1"),
+                    artifacts: arts,
+                }),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StageArtifacts"),
+                ProstCodec::<StageArtifactsRequest, StageArtifactsResponse>::default(),
+            )
+            .await
+            .expect("large neg-bust batch must not fail with h2 protocol error")
+            .into_inner();
+        assert_eq!(batch_resp.responses.len(), 250);
+        let missing = (0..250)
+            .filter(|i| {
+                fs::metadata(view_root.join(format!(
+                    "big_batch/very_long_crate_artifact_name_padding_to_test_header_limits_{i:04}.rlib"
+                )))
+                .is_err()
+            })
+            .count();
+        assert_eq!(missing, 0, "all 250 staged artifacts must be visible via VFS");
+
+        // 4. Replace an existing positive-cached file via StageArtifacts
+        let repl_path = view_root.join("repl_dir/target.bin");
+        fs::create_dir_all(view_root.join("repl_dir")).unwrap();
+        fs::write(&repl_path, b"old_local_contents_12345").unwrap();
+        assert_eq!(fs::read(&repl_path).unwrap(), b"old_local_contents_12345");
+        grpc.ready().await.unwrap();
+        let stage_repl: StageArtifactsResponse = grpc
+            .unary(
+                tonic::Request::new(StageArtifactsRequest {
+                    build_id: format!("{ob_id}-b1"),
+                    artifacts: vec![StageArtifact {
+                        path: "repl_dir/target.bin".into(),
+                        locator: Some(blob_to_locator_any(blob1)),
+                    }],
+                }),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StageArtifacts"),
+                ProstCodec::<StageArtifactsRequest, StageArtifactsResponse>::default(),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(stage_repl.responses[0].status.as_ref().unwrap().code, 0);
+        assert_eq!(fs::metadata(&repl_path).unwrap().len(), blob1.size);
+
+        // 5. Cleanup via VFS + FinalizeBuild + Clean
+        let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
+        fs::remove_dir_all(&batch_dir).unwrap();
+        grpc.ready().await.unwrap();
+        let _: FinalizeBuildResponse = grpc
+            .unary(
+                tonic::Request::new(FinalizeBuildRequest {
+                    build_id: format!("{ob_id}-b1"),
+                    build_successful: true,
+                }),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/FinalizeBuild"),
+                ProstCodec::<FinalizeBuildRequest, FinalizeBuildResponse>::default(),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        grpc.ready().await.unwrap();
+        let _: CleanResponse = grpc
+            .unary(
+                tonic::Request::new(CleanRequest { output_base_id: ob_id }),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/Clean"),
+                ProstCodec::<CleanRequest, CleanResponse>::default(),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+    });
+}

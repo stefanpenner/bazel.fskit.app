@@ -312,6 +312,18 @@ impl ExtensionMetrics {
         let _ = writeln!(out, "# TYPE bazelfs_cas_verified_blobs gauge");
         let _ = writeln!(out, "bazelfs_cas_verified_blobs {}", snap.cas_verified_blobs);
 
+        let _ = writeln!(out, "# HELP bazelfs_cas_max_disk_bytes Configured LRU disk cap for shared CAS blobs.");
+        let _ = writeln!(out, "# TYPE bazelfs_cas_max_disk_bytes gauge");
+        let _ = writeln!(out, "bazelfs_cas_max_disk_bytes {}", snap.cas_max_disk_bytes);
+
+        let _ = writeln!(out, "# HELP bazelfs_cas_evicted_blobs_total Total CAS blobs evicted by LRU GC.");
+        let _ = writeln!(out, "# TYPE bazelfs_cas_evicted_blobs_total counter");
+        let _ = writeln!(out, "bazelfs_cas_evicted_blobs_total {}", snap.cas_evicted_blobs);
+
+        let _ = writeln!(out, "# HELP bazelfs_cas_evicted_bytes_total Total CAS bytes freed by LRU GC.");
+        let _ = writeln!(out, "# TYPE bazelfs_cas_evicted_bytes_total counter");
+        let _ = writeln!(out, "bazelfs_cas_evicted_bytes_total {}", snap.cas_evicted_bytes);
+
         let _ = writeln!(out, "# HELP bazelfs_dirty_mem_bytes In-RAM small dirty file bytes currently held (auto-spills to APFS above cap).");
         let _ = writeln!(out, "# TYPE bazelfs_dirty_mem_bytes gauge");
         let _ = writeln!(out, "bazelfs_dirty_mem_bytes {}", snap.dirty_mem_bytes);

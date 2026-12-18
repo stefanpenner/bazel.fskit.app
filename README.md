@@ -47,7 +47,8 @@ If you run Bazel on macOS with a remote cache or RBE—especially with multiple 
 - **Cold clean builds are currently ~5.8s slower than APFS on 1,264 actions** (`15.9s` vs `10.1s`). FSKit V3 does not yet expose a kernel directory-entry invalidation call for out-of-band gRPC mutations, so the host proxy invalidates XNU's negative namecache with `open(O_CREAT|O_EXCL)` on paths Bazel previously probed as `ENOENT`.
 - **Requires a remote cache or RBE endpoint.** Bazel rejects `--experimental_remote_output_service` if both `--remote_cache` and `--remote_executor` are empty—repos without a remote cache (or `--config=offline`) must pass `--config=apfs` (or clear the flag in their repo `.bazelrc`).
 - **Single remote-cache config per mount (`devfs.json`).** Works out of the box with any REv2 `ByteStream/Read` server—**BuildBuddy**, **NativeLink**, **Buildbarn**, **EngFlow**, `bazel-remote`—including custom auth headers and mTLS (`tls_client_cert`/`tls_client_key`). If a single machine switches between multiple *different* remote caches (e.g., BuildBuddy Cloud + a separate LAN mTLS RBE cluster), per-endpoint dynamic routing isn't implemented yet; opt those configs out via `--experimental_remote_output_service=`.
-- **No automatic CAS disk LRU eviction yet.** `~/devfs/cas/blobs/` grows monotonically as unique blobs are hydrated (in practice tens/hundreds of MB, far smaller than APFS `bazel-out/`, and safe to prune when unmounted). A size-capped LRU GC is next on the roadmap.
+- **Automatic CAS disk LRU GC cap (default 10 GiB, configurable via `BAZELFS_CAS_MAX_BYTES`)**: `~/devfs/cas/blobs/` automatically evicts the coldest blobs down to 85% hysteresis while keeping recently read blobs hot; re-reading an evicted blob seamlessly re-fetches and SHA-256-verifies from the remote cache.
+- **Fast incremental builds (`InitialOutputPathContents`)**: if no external process mutates `bazel-out/` between `FinalizeBuild` and the next `StartBuild`, `bazel.fskit.app` reports the prior clean `build_id` so Bazel skips scanning unchanged outputs.
 - **No hardlinks (`ENOTSUP`)** and **ephemeral mount views**: unmounting/rebooting drops in-memory view trees cleanly (`ESTALE`), while `~/devfs/cas/blobs/` persists on disk.
 
 ### Memory & disk behavior (APFS vs `bazel.fskit.app`)
@@ -101,9 +102,9 @@ xcodebuild -project BazelFSKit.xcodeproj -scheme bazel.fskit -configuration Rele
   DEVELOPMENT_TEAM=<YOUR_TEAM_ID> \
   DEVFS_FFI_LIB="$LIB_A" build
 
-# Install into /Applications and remove the build copy so LaunchServices only sees one appex
-rm -rf /Applications/bazel.fskit.app
-cp -R build/DerivedData/Build/Products/Release/bazel.fskit.app /Applications/
+# Install into /Applications cleanly (use ditto / verify source exists first so fskitd keeps the module enabled)
+test -d build/DerivedData/Build/Products/Release/bazel.fskit.app
+ditto build/DerivedData/Build/Products/Release/bazel.fskit.app /Applications/bazel.fskit.app
 rm -rf build/DerivedData/Build/Products/Release/bazel.fskit.app
 open /Applications/bazel.fskit.app
 ```

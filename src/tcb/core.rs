@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::ops::Bound;
@@ -9,6 +9,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::tcb::cas::{io_err, BlobId, CasStore, Fetcher, MAX_FILE_SIZE};
+pub use crate::tcb::neg::NEG_ENTRIES_CAP;
+use crate::tcb::neg::NegTracker;
 
 pub type InodeId = u64;
 pub type ViewId = u64;
@@ -60,53 +62,6 @@ pub enum PathStat {
 
 const INLINE_DIRTY_LIMIT: u64 = 256 * 1024; // Per-file RAM threshold (<=256 KiB); larger spills to APFS.
 const MAX_TOTAL_DIRTY_MEM: u64 = 256 * 1024 * 1024; // Global in-RAM dirty cap (256 MiB); excess spills to APFS.
-pub const NEG_ENTRIES_CAP: usize = 262_144; // > kern.maxvnodes; FIFO-evicting so fresh ENOENTs are never dropped.
-
-/// Bounded O(1)-amortized FIFO negative-lookup tracker.
-/// Strictly dominates XNU's negative namecache so recent ENOENTs are never silently dropped when full.
-struct NegTracker {
-    set: HashSet<(InodeId, Vec<u8>)>,
-    order: VecDeque<(InodeId, Vec<u8>)>,
-    cap: usize,
-    evicted: u64,
-}
-
-impl NegTracker {
-    fn new(cap: usize) -> Self {
-        Self { set: HashSet::new(), order: VecDeque::new(), cap: cap.max(1), evicted: 0 }
-    }
-
-    fn len(&self) -> usize { self.set.len() }
-
-    fn insert(&mut self, key: (InodeId, Vec<u8>)) {
-        if self.set.contains(&key) { return; }
-        while self.set.len() >= self.cap {
-            if let Some(old) = self.order.pop_front() {
-                if self.set.remove(&old) { self.evicted += 1; }
-            } else {
-                break;
-            }
-        }
-        self.set.insert(key.clone());
-        self.order.push_back(key);
-        if self.order.len() > self.cap.saturating_mul(2) {
-            let set = &self.set;
-            self.order.retain(|k| set.contains(k));
-        }
-    }
-
-    fn remove(&mut self, key: &(InodeId, Vec<u8>)) -> bool { self.set.remove(key) }
-
-    fn remove_dir(&mut self, dir_ino: InodeId) {
-        self.set.retain(|(d, _)| *d != dir_ino);
-        self.order.retain(|(d, _)| *d != dir_ino);
-    }
-
-    fn retain_not_in(&mut self, dropped: &HashSet<InodeId>) {
-        self.set.retain(|(d, _)| !dropped.contains(d));
-        self.order.retain(|(d, _)| !dropped.contains(d));
-    }
-}
 
 #[derive(Default)]
 struct DirtyBudget {
@@ -335,7 +290,13 @@ impl Inode {
     fn touch_data(&mut self, now: TimeSpec) { self.mtime = now; self.ctime = now; self.rev += 1; }
 }
 
-struct ViewMeta { name: Vec<u8>, root_ino: InodeId, retired: bool }
+struct ViewMeta {
+    name: Vec<u8>,
+    root_ino: InodeId,
+    retired: bool,
+    last_ok_build_id: Option<String>,
+    dirty_between_builds: bool,
+}
 
 struct State {
     next_ino: InodeId,
@@ -372,6 +333,12 @@ impl State {
         match &dir.kind { InodeKind::Dir(d) => Ok((dir.view_id, d)), _ => Err(FsError::NotDir) }
     }
 
+    fn mark_view_mutated(&mut self, view_id: ViewId) {
+        if let Some(v) = self.views.get_mut(&view_id) {
+            v.dirty_between_builds = true;
+        }
+    }
+
     fn attach_child(&mut self, dir_ino: InodeId, name: Vec<u8>, child: Inode, is_dir: bool, now: TimeSpec) -> (InodeId, Attr) {
         let cid = child.ino;
         let attr = child.attr();
@@ -405,6 +372,9 @@ pub struct CoreSnapshot {
     pub neg_entries_cap: usize,
     pub neg_entries_evicted: u64,
     pub cas_verified_blobs: usize,
+    pub cas_evicted_blobs: u64,
+    pub cas_evicted_bytes: u64,
+    pub cas_max_disk_bytes: u64,
     pub dirty_mem_bytes: u64,
     pub dirty_mem_cap_bytes: u64,
     pub dirty_disk_files: u64,
@@ -461,6 +431,7 @@ impl FsCore {
 
     pub fn telemetry_snapshot(&self) -> CoreSnapshot {
         let st = self.state.lock().unwrap();
+        let (cas_evicted_blobs, cas_evicted_bytes) = self.cas.evicted_stats();
         CoreSnapshot {
             active_views: st.views.values().filter(|v| !v.retired).count(),
             inodes_total: st.inodes.len(),
@@ -468,6 +439,9 @@ impl FsCore {
             neg_entries_cap: st.neg_entries.cap,
             neg_entries_evicted: st.neg_entries.evicted,
             cas_verified_blobs: self.cas.verified_count(),
+            cas_evicted_blobs,
+            cas_evicted_bytes,
+            cas_max_disk_bytes: self.cas.max_disk_bytes(),
             dirty_mem_bytes: self.dirty_budget.mem_bytes(),
             dirty_mem_cap_bytes: MAX_TOTAL_DIRTY_MEM,
             dirty_disk_files: self.dirty_budget.disk_files.load(Ordering::Relaxed),
@@ -475,7 +449,33 @@ impl FsCore {
         }
     }
 
-    // ---- View Lifecycle (Bazel StartBuild / Clean) ----
+    // ---- View Lifecycle (Bazel StartBuild / FinalizeBuild / Clean) ----
+
+    /// Returns the prior finalized `build_id` iff ZERO external VFS mutations occurred since it finalized.
+    /// Clears `last_ok_build_id` for the duration of the new build so aborted builds never falsely match.
+    pub fn begin_build_on_view(&self, view_id: ViewId) -> Option<String> {
+        let mut st = self.state.lock().unwrap();
+        let v = st.views.get_mut(&view_id)?;
+        if v.retired { return None; }
+        let prev = v.last_ok_build_id.take();
+        let clean = !v.dirty_between_builds;
+        v.dirty_between_builds = false;
+        if clean { prev } else { None }
+    }
+
+    /// Marks `view_id` clean after a successful `FinalizeBuild` so the next incremental `StartBuild`
+    /// can return `InitialOutputPathContents` and let Bazel skip full output-tree rescans.
+    pub fn finalize_build_on_view(&self, view_id: ViewId, build_id: String, ok: bool) {
+        let mut st = self.state.lock().unwrap();
+        if let Some(v) = st.views.get_mut(&view_id) {
+            if !v.retired && ok {
+                v.last_ok_build_id = Some(build_id);
+                v.dirty_between_builds = false;
+            } else {
+                v.last_ok_build_id = None;
+            }
+        }
+    }
 
     /// Creates an empty writable view directory under mount root (one per Bazel output base).
     pub fn create_view(&self, name: &[u8]) -> Result<ViewId, FsError> {
@@ -490,7 +490,10 @@ impl FsCore {
         let view_root = st.alloc_ino();
         let node = Inode::new(view_root, view_id, 0o755, 2, self.uid, self.gid, now, InodeKind::Dir(DirData::new(ROOT_INO)));
         st.attach_child(ROOT_INO, name.to_vec(), node, true, now);
-        st.views.insert(view_id, ViewMeta { name: name.to_vec(), root_ino: view_root, retired: false });
+        st.views.insert(view_id, ViewMeta {
+            name: name.to_vec(), root_ino: view_root, retired: false,
+            last_ok_build_id: None, dirty_between_builds: false,
+        });
         Ok(view_id)
     }
 
@@ -581,6 +584,20 @@ impl FsCore {
         }
         st.attach_child(parent, comp.to_vec(), dir, true, now);
         Ok(sub)
+    }
+
+    /// Ensures a directory staged directly by `TreeArtifactLocator` is writable (`0o755`).
+    pub fn ensure_stage_dir_writable(&self, ino: InodeId) -> Result<(), FsError> {
+        let mut st = self.state.lock().unwrap();
+        let vid = st.require_live(ino)?.view_id;
+        st.require_writable_view(vid)?;
+        if let Some(node) = st.inodes.get_mut(&ino) {
+            if matches!(node.kind, InodeKind::Dir(_)) && (node.mode & 0o200) == 0 {
+                node.mode = 0o755;
+                node.touch_meta(TimeSpec::now());
+            }
+        }
+        Ok(())
     }
 
     fn stage_entry(
@@ -802,6 +819,8 @@ impl FsCore {
 
         let (new_size, res) = f(&backing, old_size)?;
         let mut st = self.state.lock().unwrap();
+        let view_id = st.inodes.get(&ino).ok_or(FsError::Stale)?.view_id;
+        st.mark_view_mutated(view_id);
         let node = st.inodes.get_mut(&ino).ok_or(FsError::Stale)?;
         if let InodeKind::File { state, .. } = &mut node.kind {
             if installed_backing { *state = FileState::Dirty { backing, size: new_size }; }
@@ -827,17 +846,21 @@ impl FsCore {
     pub fn setattr(&self, ino: InodeId, set: SetAttr) -> Result<Attr, FsError> {
         if let Some(new_size) = set.size {
             if new_size > MAX_FILE_SIZE { return Err(FsError::InvalidInput); }
-            // Fast path: truncate(0) passes copy_prefix_limit = Some(0) -> ZERO upstream fetch!
-            let ((), attr) = self.with_dirty_file(
-                ino, new_size, Some(new_size),
-                |backing, _| { backing.set_len(new_size)?; Ok((new_size, ())) },
-                |node| apply_meta_attrs(node, &set, true),
-            )?;
-            return Ok(attr);
+            let is_file = matches!(self.state.lock().unwrap().require_live(ino)?.kind, InodeKind::File { .. });
+            if is_file {
+                // Fast path: truncate(0) passes copy_prefix_limit = Some(0) -> ZERO upstream fetch!
+                let ((), attr) = self.with_dirty_file(
+                    ino, new_size, Some(new_size),
+                    |backing, _| { backing.set_len(new_size)?; Ok((new_size, ())) },
+                    |node| apply_meta_attrs(node, &set, true),
+                )?;
+                return Ok(attr);
+            }
         }
         let mut st = self.state.lock().unwrap();
         let view_id = st.require_live(ino)?.view_id;
         st.require_writable_view(view_id)?;
+        st.mark_view_mutated(view_id);
         let node = st.inodes.get_mut(&ino).ok_or(FsError::Stale)?;
         apply_meta_attrs(node, &set, false);
         Ok(node.attr())
@@ -855,6 +878,7 @@ impl FsCore {
             state: FileState::Dirty { backing, size: 0 },
             write_lock: Arc::new(Mutex::new(())),
         });
+        st.mark_view_mutated(view_id);
         Ok(st.attach_child(dir_ino, name.to_vec(), child, false, now))
     }
 
@@ -866,6 +890,7 @@ impl FsCore {
         let sub = st.alloc_ino();
         let now = TimeSpec::now();
         let child = Inode::new(sub, view_id, mode, 2, self.uid, self.gid, now, InodeKind::Dir(DirData::new(dir_ino)));
+        st.mark_view_mutated(view_id);
         Ok(st.attach_child(dir_ino, name.to_vec(), child, true, now))
     }
 
@@ -878,6 +903,7 @@ impl FsCore {
         let sino = st.alloc_ino();
         let now = TimeSpec::now();
         let child = Inode::new(sino, view_id, 0o777, 1, self.uid, self.gid, now, InodeKind::Symlink { target: target.to_vec() });
+        st.mark_view_mutated(view_id);
         Ok(st.attach_child(dir_ino, name.to_vec(), child, false, now))
     }
 
@@ -885,12 +911,14 @@ impl FsCore {
         validate_component(name)?;
         let (removed, attr) = {
             let mut st = self.state.lock().unwrap();
-            let cino = st.require_writable_dir(dir_ino)?.1.entries.get(name).ok_or(FsError::NotFound)?.0;
+            let (view_id, d) = st.require_writable_dir(dir_ino)?;
+            let cino = d.entries.get(name).ok_or(FsError::NotFound)?.0;
             if matches!(st.require_live(cino)?.kind, InodeKind::Dir(_)) { return Err(FsError::IsDir); }
             let parent = st.inodes.get_mut(&dir_ino).unwrap();
             if let InodeKind::Dir(d) = &mut parent.kind { d.remove(name); }
             parent.touch_data(TimeSpec::now());
             let a = parent.attr();
+            st.mark_view_mutated(view_id);
             st.neg_entries.insert((dir_ino, name.to_vec()));
             (st.inodes.remove(&cino), a)
         };
@@ -901,7 +929,8 @@ impl FsCore {
     pub fn rmdir(&self, dir_ino: InodeId, name: &[u8]) -> Result<Attr, FsError> {
         validate_component(name)?;
         let mut st = self.state.lock().unwrap();
-        let cino = st.require_writable_dir(dir_ino)?.1.entries.get(name).ok_or(FsError::NotFound)?.0;
+        let (view_id, d) = st.require_writable_dir(dir_ino)?;
+        let cino = d.entries.get(name).ok_or(FsError::NotFound)?.0;
         match &st.require_live(cino)?.kind {
             InodeKind::Dir(cd) if !cd.entries.is_empty() => return Err(FsError::NotEmpty),
             InodeKind::Dir(_) => {}
@@ -912,6 +941,7 @@ impl FsCore {
         parent.nlink = parent.nlink.saturating_sub(1);
         parent.touch_data(TimeSpec::now());
         let a = parent.attr();
+        st.mark_view_mutated(view_id);
         st.neg_entries.remove_dir(cino);
         st.neg_entries.insert((dir_ino, name.to_vec()));
         st.inodes.remove(&cino);
@@ -965,6 +995,7 @@ impl FsCore {
             if dst_is_dir {
                 if let Some(dst_ino) = dst_opt { st.neg_entries.remove_dir(dst_ino); }
             }
+            st.mark_view_mutated(fvid);
             st.neg_entries.insert((from_dir, from_name.to_vec()));
             st.neg_entries.remove(&(to_dir, to_name.to_vec()));
             removed_dst
