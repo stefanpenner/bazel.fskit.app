@@ -280,6 +280,10 @@ struct State {
     next_view: ViewId,
     views: HashMap<ViewId, ViewMeta>,
     inodes: HashMap<InodeId, Inode>,
+    /// Exact `(dir_ino, name)` pairs for which VFS `lookup` returned `ENOENT`
+    /// and which have not yet been created via VFS. Allows `StageArtifacts`
+    /// to bust XNU's negative namecache ONLY on the ~1% of dirs that need it!
+    neg_entries: HashSet<(InodeId, Vec<u8>)>,
 }
 
 impl State {
@@ -312,6 +316,7 @@ impl State {
     fn attach_child(&mut self, dir_ino: InodeId, name: Vec<u8>, child: Inode, is_dir: bool, now: TimeSpec) -> (InodeId, Attr) {
         let cid = child.ino;
         let attr = child.attr();
+        self.neg_entries.remove(&(dir_ino, name.clone()));
         self.inodes.insert(cid, child);
         let parent = self.inodes.get_mut(&dir_ino).unwrap();
         if let InodeKind::Dir(d) = &mut parent.kind { d.insert(name, cid); }
@@ -330,6 +335,26 @@ impl State {
             }
         }
     }
+}
+
+/// Result of an out-of-band staging operation (e.g. Bazel ROS `StageArtifacts`),
+/// carrying the directories and any replaced inode whose kernel caches must be invalidated.
+/// Read-only saturation snapshot for SRE observability (zero mutation, O(1)).
+#[derive(Debug, Clone, Copy)]
+pub struct CoreSnapshot {
+    pub active_views: usize,
+    pub inodes_total: usize,
+    pub neg_entries_tracked: usize,
+    pub cas_verified_blobs: usize,
+}
+
+#[derive(Debug, Clone)]
+pub struct StageOutcome {
+    pub ino: InodeId,
+    pub mutated_dirs: Vec<InodeId>,
+    pub replaced_ino: Option<InodeId>,
+    /// Exact view-relative entry paths (shallowest-first) where XNU may hold a stale negative dentry.
+    pub neg_hit_rel_paths: Vec<Vec<u8>>,
 }
 
 pub struct FsCore {
@@ -361,12 +386,33 @@ impl FsCore {
         inodes.insert(ROOT_INO, Inode::new(ROOT_INO, ROOT_VIEW, 0o555, 2, uid, gid, now, InodeKind::Dir(DirData::new(ROOT_INO))));
         Self {
             cas, fetcher, uid, gid, backing_seq: AtomicU64::new(1),
-            state: Mutex::new(State { next_ino: ROOT_INO + 1, next_view: 1, views: HashMap::new(), inodes }),
+            state: Mutex::new(State {
+                next_ino: ROOT_INO + 1,
+                next_view: 1,
+                views: HashMap::new(),
+                inodes,
+                neg_entries: HashSet::new(),
+            }),
             quiesce_cv: Condvar::new(),
         }
     }
 
     pub fn root_ino(&self) -> InodeId { ROOT_INO }
+
+    pub fn telemetry_snapshot(&self) -> CoreSnapshot {
+        let st = self.state.lock().unwrap();
+        let active_views = st
+            .views
+            .values()
+            .filter(|v| !matches!(v.state, ViewState::Retired))
+            .count();
+        CoreSnapshot {
+            active_views,
+            inodes_total: st.inodes.len(),
+            neg_entries_tracked: st.neg_entries.len(),
+            cas_verified_blobs: self.cas.verified_count(),
+        }
+    }
 
     fn begin_mutation(&self, ino: InodeId) -> Result<(ViewId, MutationGuard<'_>), FsError> {
         let mut st = self.state.lock().unwrap();
@@ -549,6 +595,8 @@ impl FsCore {
                 if d.remove(&name).is_some() { root.nlink = root.nlink.saturating_sub(1); root.touch_data(now); }
             }
             let ids: Vec<InodeId> = st.inodes.iter().filter_map(|(&i, n)| (n.view_id == view_id).then_some(i)).collect();
+            let dropped: HashSet<InodeId> = ids.iter().copied().collect();
+            st.neg_entries.retain(|(d, _)| !dropped.contains(d));
             ids.into_iter().filter_map(|i| st.inodes.remove(&i)).collect()
         };
         drop(detached); // B08: reclaim backings outside lock once final Arc drops
@@ -568,6 +616,16 @@ impl FsCore {
         blob: BlobId,
         executable: bool,
     ) -> Result<InodeId, FsError> {
+        Ok(self.stage_file_tracked(view_id, rel_path, blob, executable)?.ino)
+    }
+
+    pub fn stage_file_tracked(
+        &self,
+        view_id: ViewId,
+        rel_path: &[u8],
+        blob: BlobId,
+        executable: bool,
+    ) -> Result<StageOutcome, FsError> {
         if blob.size > MAX_FILE_SIZE {
             return Err(FsError::InvalidInput);
         }
@@ -588,6 +646,15 @@ impl FsCore {
         rel_path: &[u8],
         target: Vec<u8>,
     ) -> Result<InodeId, FsError> {
+        Ok(self.stage_symlink_tracked(view_id, rel_path, target)?.ino)
+    }
+
+    pub fn stage_symlink_tracked(
+        &self,
+        view_id: ViewId,
+        rel_path: &[u8],
+        target: Vec<u8>,
+    ) -> Result<StageOutcome, FsError> {
         if target.is_empty() || target.contains(&0) {
             return Err(FsError::InvalidInput);
         }
@@ -598,6 +665,10 @@ impl FsCore {
 
     /// Ensure an empty or parent directory exists at `rel_path` inside an Active writable view.
     pub fn stage_dir(&self, view_id: ViewId, rel_path: &[u8]) -> Result<InodeId, FsError> {
+        Ok(self.stage_dir_tracked(view_id, rel_path)?.ino)
+    }
+
+    pub fn stage_dir_tracked(&self, view_id: ViewId, rel_path: &[u8]) -> Result<StageOutcome, FsError> {
         let comps = split_rel_path(rel_path)?;
         let root_ino = {
             let st = self.state.lock().unwrap();
@@ -609,7 +680,12 @@ impl FsCore {
         st.require_writable_view(view_id)?;
         let now = TimeSpec::now();
         let mut cur = st.views.get(&view_id).ok_or(FsError::Stale)?.root_ino;
+        let mut mutated_dirs = Vec::new();
+        let mut neg_hit_rel_paths = Vec::new();
+        let mut cur_rel = Vec::new();
         for comp in &comps {
+            if !cur_rel.is_empty() { cur_rel.push(b'/'); }
+            cur_rel.extend_from_slice(comp);
             let next = match &st.require_live(cur)?.kind {
                 InodeKind::Dir(d) => d.entries.get(comp).map(|&(i, _)| i),
                 _ => return Err(FsError::NotDir),
@@ -620,13 +696,17 @@ impl FsCore {
                 }
                 cur = child;
             } else {
+                mutated_dirs.push(cur);
+                if st.neg_entries.remove(&(cur, comp.clone())) {
+                    neg_hit_rel_paths.push(cur_rel.clone());
+                }
                 let sub = st.alloc_ino();
                 let dir = Inode::new(sub, view_id, 0o755, 2, self.uid, self.gid, now, InodeKind::Dir(DirData::new(cur)));
                 st.attach_child(cur, comp.clone(), dir, true, now);
                 cur = sub;
             }
         }
-        Ok(cur)
+        Ok(StageOutcome { ino: cur, mutated_dirs, replaced_ino: None, neg_hit_rel_paths })
     }
 
     fn stage_entry(
@@ -635,7 +715,7 @@ impl FsCore {
         rel_path: &[u8],
         _mode: u32,
         build: impl FnOnce(InodeId, ViewId, TimeSpec, u32, u32) -> Inode,
-    ) -> Result<InodeId, FsError> {
+    ) -> Result<StageOutcome, FsError> {
         let comps = split_rel_path(rel_path)?;
         let root_ino = {
             let st = self.state.lock().unwrap();
@@ -643,12 +723,17 @@ impl FsCore {
             st.views.get(&view_id).ok_or(FsError::Stale)?.root_ino
         };
         let (_vid, _guard) = self.begin_mutation(root_ino)?;
-        let (fino, replaced) = {
+        let (outcome, replaced) = {
             let mut st = self.state.lock().unwrap();
             st.require_writable_view(view_id)?;
             let now = TimeSpec::now();
             let mut cur = st.views.get(&view_id).ok_or(FsError::Stale)?.root_ino;
+            let mut mutated_dirs = Vec::new();
+            let mut neg_hit_rel_paths = Vec::new();
+            let mut cur_rel = Vec::new();
             for comp in &comps[..comps.len() - 1] {
+                if !cur_rel.is_empty() { cur_rel.push(b'/'); }
+                cur_rel.extend_from_slice(comp);
                 let next = match &st.require_live(cur)?.kind {
                     InodeKind::Dir(d) => d.entries.get(comp).map(|&(i, _)| i),
                     _ => return Err(FsError::NotDir),
@@ -659,6 +744,10 @@ impl FsCore {
                     }
                     cur = child;
                 } else {
+                    mutated_dirs.push(cur);
+                    if st.neg_entries.remove(&(cur, comp.clone())) {
+                        neg_hit_rel_paths.push(cur_rel.clone());
+                    }
                     let sub = st.alloc_ino();
                     let dir = Inode::new(sub, view_id, 0o755, 2, self.uid, self.gid, now, InodeKind::Dir(DirData::new(cur)));
                     st.attach_child(cur, comp.clone(), dir, true, now);
@@ -666,6 +755,8 @@ impl FsCore {
                 }
             }
             let leaf = comps.last().unwrap();
+            if !cur_rel.is_empty() { cur_rel.push(b'/'); }
+            cur_rel.extend_from_slice(leaf);
             let existing = match &st.require_live(cur)?.kind {
                 InodeKind::Dir(d) => d.entries.get(leaf).map(|&(i, _)| i),
                 _ => return Err(FsError::NotDir),
@@ -681,13 +772,18 @@ impl FsCore {
             } else {
                 None
             };
+            let replaced_ino = removed.as_ref().map(|n| n.ino);
+            mutated_dirs.push(cur);
+            if st.neg_entries.remove(&(cur, leaf.clone())) {
+                neg_hit_rel_paths.push(cur_rel);
+            }
             let fino = st.alloc_ino();
             let node = build(fino, view_id, now, self.uid, self.gid);
             st.attach_child(cur, leaf.clone(), node, false, now);
-            (fino, removed)
+            (StageOutcome { ino: fino, mutated_dirs, replaced_ino, neg_hit_rel_paths }, removed)
         };
         drop(replaced);
-        Ok(fino)
+        Ok(outcome)
     }
 
     /// Lstat-style path lookup inside a view returning known CAS digest without hashing (Bazel `BatchStat`).
@@ -725,6 +821,21 @@ impl FsCore {
         Ok(self.state.lock().unwrap().require_live(ino)?.attr())
     }
 
+    /// Returns true if `ino` can be read without a remote network CAS fetch (dirty or already in local CAS).
+    pub fn is_read_local(&self, ino: InodeId) -> bool {
+        let blob = {
+            let st = self.state.lock().unwrap();
+            match st.require_live(ino).ok().map(|n| &n.kind) {
+                Some(InodeKind::File { state: FileState::Immutable(b), .. }) => Some(*b),
+                _ => None,
+            }
+        };
+        match blob {
+            Some(b) => self.cas.is_verified_in_mem(b),
+            None => true,
+        }
+    }
+
     /// Returns the verified CAS `BlobId` if `ino` is an `Immutable` regular file (O(1), zero reads).
     /// Enables native `devfs.sha256` xattr support for Bazel `--unix_digest_hash_attribute_name`.
     pub fn immutable_blob_id(&self, ino: InodeId) -> Result<Option<BlobId>, FsError> {
@@ -736,13 +847,19 @@ impl FsCore {
     }
 
     pub fn lookup(&self, dir_ino: InodeId, name: &[u8]) -> Result<(InodeId, Attr), FsError> {
-        let st = self.state.lock().unwrap();
+        let mut st = self.state.lock().unwrap();
         let dir = st.require_live(dir_ino)?;
         let InodeKind::Dir(d) = &dir.kind else { return Err(FsError::NotDir); };
         if name == b"." { return Ok((dir_ino, dir.attr())); }
         if name == b".." { let p = st.require_live(d.parent)?; return Ok((p.ino, p.attr())); }
-        let &(cino, _) = d.entries.get(name).ok_or(FsError::NotFound)?;
-        Ok((cino, st.require_live(cino)?.attr()))
+        if let Some(&(cino, _)) = d.entries.get(name) {
+            return Ok((cino, st.require_live(cino)?.attr()));
+        }
+        // Record exact negative lookup so out-of-band ROS StageArtifacts only busts dirs with actual ENOENT hits.
+        if st.neg_entries.len() < 131_072 {
+            st.neg_entries.insert((dir_ino, name.to_vec()));
+        }
+        Err(FsError::NotFound)
     }
 
     pub fn access(&self, ino: InodeId, r: bool, w: bool, x: bool) -> Result<(bool, bool, bool), FsError> {

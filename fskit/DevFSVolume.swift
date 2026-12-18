@@ -1,5 +1,8 @@
 import Foundation
 import FSKit
+import OSLog
+
+private let devfsLog = Logger(subsystem: "app.fskit.bazel", category: "volume")
 
 /// FSKit V3 item wrapper mapping directly to a monotonic `devfs::tcb::core::InodeId`.
 @available(macOS 27.0, *)
@@ -30,6 +33,11 @@ public final class DevFSVolume: FSVolume,
     public let rosPort: UInt16
     private let itemLock = NSLock()
     private var items: [UInt64: DevFSItem] = [:]
+    private let remoteReadQueue = DispatchQueue(
+        label: "app.fskit.bazel.remote-read",
+        qos: .userInitiated,
+        attributes: .concurrent
+    )
 
     public struct RosConfig {
         public var mountRoot: String = ""
@@ -69,10 +77,38 @@ public final class DevFSVolume: FSVolume,
         self.handle = h
         self.rosPort = boundPort
         super.init(volumeID: volumeID, volumeName: volumeName)
+        let rawSelf = Unmanaged.passUnretained(self).toOpaque()
+        devfs_set_mutation_hook(h, { ctx, dirIno, replacedIno in
+            guard let ctx else { return }
+            let vol = Unmanaged<DevFSVolume>.fromOpaque(ctx).takeUnretainedValue()
+            vol.handleOutOfBandMutation(dirIno: dirIno, replacedIno: replacedIno)
+        }, rawSelf)
     }
 
     deinit {
+        devfs_set_mutation_hook(handle, nil, nil)
         devfs_close(handle)
+    }
+
+    private func cachedItem(for ino: UInt64) -> DevFSItem? {
+        itemLock.lock()
+        defer { itemLock.unlock() }
+        return items[ino]
+    }
+
+    private func handleOutOfBandMutation(dirIno: UInt64, replacedIno: UInt64) {
+        // FSKit V3 `setCacheState` supports regular files (revoking stale vnodes/page-caches on replacement);
+        // directory negative-dentry invalidation is handled synchronously by `bazel.fskit.app`'s host ROS proxy.
+        if replacedIno != 0, let oldItem = cachedItem(for: replacedIno) {
+            if let err = self.setCacheState(
+                for: oldItem,
+                cacheMode: .none,
+                coherencyType: .noCache,
+                action: .revoke
+            ) {
+                devfsLog.warning("setCacheState(.revoke) on replaced ino=\(replacedIno) failed: \(err.localizedDescription, privacy: .public)")
+            }
+        }
     }
 
     private func item(for ino: UInt64) -> DevFSItem {
@@ -131,12 +167,14 @@ public final class DevFSVolume: FSVolume,
         caps.supportsHardLinks = false
         caps.supportsFastStatFS = true
         caps.supportsHiddenFiles = true
+        caps.supports64BitObjectIDs = true
+        caps.supports2TBFiles = true
         caps.caseFormat = .sensitive
         return caps
     }
 
     public var volumeStatistics: FSStatFSResult {
-        let s = FSStatFSResult(fileSystemTypeName: "devfs")
+        let s = FSStatFSResult(fileSystemTypeName: "bazelfs")
         let cap: UInt64 = 64 * 1024 * 1024 * 1024
         s.blockSize = 4096
         s.ioSize = 65536
@@ -265,8 +303,8 @@ public final class DevFSVolume: FSVolume,
             setMode, setMode ? newAttributes.mode : 0,
             setSize, setSize ? newAttributes.size : 0,
             setMtime,
-            setMtime ? UInt32(newAttributes.modifyTime.tv_sec) : 0,
-            setMtime ? UInt32(newAttributes.modifyTime.tv_nsec) : 0,
+            setMtime ? UInt32(max(0, newAttributes.modifyTime.tv_sec)) : 0,
+            setMtime ? UInt32(max(0, newAttributes.modifyTime.tv_nsec)) : 0,
             &attr
         )
         if rc != 0 {
@@ -530,18 +568,26 @@ public final class DevFSVolume: FSVolume,
             reply(nil, Self.posixError(EINVAL))
             return
         }
-        var actuallyRead = 0
-        var attr = DevFsAttr()
-        let rc: Int32 = buffer.withUnsafeMutableBytes { raw in
-            let cap = min(length, raw.count)
-            let ptr = raw.bindMemory(to: UInt8.self).baseAddress
-            return devfs_read(handle, di.ino, UInt64(offset), ptr, cap, &actuallyRead, &attr)
+        let execRead = {
+            var actuallyRead = 0
+            var attr = DevFsAttr()
+            let rc: Int32 = buffer.withUnsafeMutableBytes { raw in
+                let cap = min(length, raw.count)
+                let ptr = raw.bindMemory(to: UInt8.self).baseAddress
+                return devfs_read(self.handle, di.ino, UInt64(offset), ptr, cap, &actuallyRead, &attr)
+            }
+            if rc != 0 {
+                reply(nil, Self.posixError(rc))
+                return
+            }
+            reply(FSReadFileResult(bytesRead: actuallyRead, itemAttributes: Self.toFSAttributes(attr)), nil)
         }
-        if rc != 0 {
-            reply(nil, Self.posixError(rc))
-            return
+        if devfs_is_read_local(handle, di.ino) {
+            execRead()
+        } else {
+            // Never block FSKit's XPC queue on remote TLS BuildBuddy fetches; run concurrently!
+            remoteReadQueue.async(execute: execRead)
         }
-        reply(FSReadFileResult(bytesRead: actuallyRead, itemAttributes: Self.toFSAttributes(attr)), nil)
     }
 
     public func write(
@@ -648,7 +694,18 @@ public final class DevFSVolume: FSVolume,
         context: FSContext,
         replyHandler reply: @escaping (FSSetXattrResult?, (any Error)?) -> Void
     ) {
-        reply(nil, Self.posixError(ENOTSUP))
+        let s = name.string ?? ""
+        if s == "devfs.sha256" {
+            // Read-only computed digest xattr; never return ENOTSUP (which triggers XNU `._*` AppleDouble fallback).
+            reply(nil, Self.posixError(EACCES))
+            return
+        }
+        if s.hasPrefix("com.apple.") {
+            // Accept macOS provenance/quarantine/Finder metadata as a no-op so XNU never creates `._*` AppleDouble files!
+            reply(FSSetXattrResult(freeSpace: .noUpdate), nil)
+            return
+        }
+        reply(nil, Self.posixError(EPERM))
     }
 
     public func listXattrs(

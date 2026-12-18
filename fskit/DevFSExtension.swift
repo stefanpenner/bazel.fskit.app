@@ -14,6 +14,7 @@ private struct DevFSJsonConfig: Decodable {
 @available(macOS 27.0, *)
 public final class DevFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, @unchecked Sendable {
     private var volume: DevFSVolume?
+    private var scopedURL: URL?
 
     public func probeResource(
         resource: FSResource,
@@ -24,7 +25,7 @@ public final class DevFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
             return
         }
         let cid = FSContainerIdentifier(uuid: UUID())
-        let name = pathRes.url.lastPathComponent.isEmpty ? "devfs" : pathRes.url.lastPathComponent
+        let name = pathRes.url.lastPathComponent.isEmpty ? "bazelfs" : pathRes.url.lastPathComponent
         reply(FSProbeResult.usable(name: name, containerID: cid), nil)
     }
 
@@ -36,6 +37,10 @@ public final class DevFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
         guard let pathRes = resource as? FSPathURLResource else {
             reply(nil, NSError(domain: NSPOSIXErrorDomain, code: Int(EINVAL)))
             return
+        }
+        let accessed = pathRes.url.startAccessingSecurityScopedResource()
+        if accessed {
+            self.scopedURL = pathRes.url
         }
         do {
             let vid = FSVolume.Identifier(uuid: UUID())
@@ -54,7 +59,7 @@ public final class DevFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
             }
             let vol = try DevFSVolume(
                 volumeID: vid,
-                volumeName: FSFileName(string: "devfs"),
+                volumeName: FSFileName(string: "bazelfs"),
                 casRoot: casRoot,
                 ros: rosCfg
             )
@@ -62,6 +67,10 @@ public final class DevFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
             self.containerStatus = .ready
             reply(vol, nil)
         } catch {
+            if accessed {
+                pathRes.url.stopAccessingSecurityScopedResource()
+                self.scopedURL = nil
+            }
             reply(nil, error)
         }
     }
@@ -72,6 +81,10 @@ public final class DevFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
         replyHandler reply: @escaping ((any Error)?) -> Void
     ) {
         self.volume = nil
+        if let u = self.scopedURL {
+            u.stopAccessingSecurityScopedResource()
+            self.scopedURL = nil
+        }
         reply(nil)
     }
 }

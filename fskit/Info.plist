@@ -4,6 +4,8 @@
 <dict>
     <key>CFBundleDevelopmentRegion</key>
     <string>en</string>
+    <key>CFBundleDisplayName</key>
+    <string>bazel.fskit.app</string>
     <key>CFBundleExecutable</key>
     <string>DevFSExtension</string>
     <key>CFBundleIdentifier</key>
@@ -15,24 +17,29 @@
     <key>CFBundlePackageType</key>
     <string>XPC!</string>
     <key>CFBundleShortVersionString</key>
-    <string>0.2</string>
+    <string>0.3</string>
     <key>CFBundleVersion</key>
-    <string>1</string>
+    <string>3</string>
     <key>LSMinimumSystemVersion</key>
     <string>27.0</string>
     <key>EXAppExtensionAttributes</key>
     <dict>
         <key>EXExtensionPointIdentifier</key>
         <string>com.apple.fskit.fsmodule</string>
+        <key>FSActivateOptionSyntax</key>
+        <dict>
+            <key>shortOptions</key>
+            <string>u:g:m:o:</string>
+        </dict>
+        <key>FSRequiresSecurityScopedPathURLResources</key>
+        <true/>
         <key>FSShortName</key>
-        <string>devfs</string>
+        <string>bazelfs</string>
         <key>FSSupportsBlockResources</key>
         <false/>
         <key>FSSupportsPathURLs</key>
         <true/>
         <key>FSSupportsServerURLs</key>
-        <false/>
-        <key>FSRequiresSecurityScopedPathURLResources</key>
         <false/>
     </dict>
 </dict>

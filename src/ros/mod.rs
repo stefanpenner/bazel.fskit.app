@@ -4,14 +4,15 @@
 pub mod bytestream_fetcher;
 pub mod reapi_cache;
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use prost::Message;
 use tokio::net::TcpListener;
@@ -24,8 +25,9 @@ use tonic::transport::Server;
 use tonic::{codec::ProstCodec, Status};
 
 use crate::ros::bytestream_fetcher::RemoteCasFetcher;
+use crate::metrics::{fetch_local_http, spawn_http_metrics_server, ExtensionMetrics, ProxyMetrics};
 use crate::tcb::cas::{BlobId, CasStore, Fetcher};
-use crate::tcb::core::{FsCore, Manifest, PathStat, ViewId};
+use crate::tcb::core::{FsCore, InodeId, Manifest, PathStat, ViewId};
 
 // ============================================================================
 // Wire Messages matching Bazel 9.3.3 `proto/bazel_output_service.proto`
@@ -288,6 +290,8 @@ struct OutputBaseState {
     active_build_id: Option<String>,
 }
 
+pub type MutationHook = Arc<dyn Fn(InodeId, InodeId) + Send + Sync>;
+
 #[derive(Clone)]
 pub struct BazelRosService {
     core: Arc<FsCore>,
@@ -295,10 +299,20 @@ pub struct BazelRosService {
     fetcher: Option<Arc<dyn Fetcher>>,
     remote_fetcher: Option<Arc<RemoteCasFetcher>>,
     mount_root: PathBuf,
+    mount_epoch: u64,
     view_gen: Arc<AtomicU64>,
     bases: Arc<Mutex<HashMap<String, OutputBaseState>>>,
     builds: Arc<Mutex<HashMap<String, ViewId>>>,
     metrics: Arc<RosMetrics>,
+    ext_metrics: Arc<Mutex<Option<Arc<ExtensionMetrics>>>>,
+    on_mutate: Arc<Mutex<Option<MutationHook>>>,
+}
+
+fn current_mount_epoch() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(1)
 }
 
 impl BazelRosService {
@@ -309,10 +323,13 @@ impl BazelRosService {
             fetcher: None,
             remote_fetcher: None,
             mount_root,
+            mount_epoch: current_mount_epoch(),
             view_gen: Arc::new(AtomicU64::new(1)),
             bases: Arc::new(Mutex::new(HashMap::new())),
             builds: Arc::new(Mutex::new(HashMap::new())),
             metrics: Arc::new(RosMetrics::default()),
+            ext_metrics: Arc::new(Mutex::new(None)),
+            on_mutate: Arc::new(Mutex::new(None)),
         }
     }
 
@@ -329,10 +346,28 @@ impl BazelRosService {
             fetcher: Some(fetcher),
             remote_fetcher: Some(remote_fetcher),
             mount_root,
+            mount_epoch: current_mount_epoch(),
             view_gen: Arc::new(AtomicU64::new(1)),
             bases: Arc::new(Mutex::new(HashMap::new())),
             builds: Arc::new(Mutex::new(HashMap::new())),
             metrics: Arc::new(RosMetrics::default()),
+            ext_metrics: Arc::new(Mutex::new(None)),
+            on_mutate: Arc::new(Mutex::new(None)),
+        }
+    }
+
+    pub fn set_extension_metrics(&self, m: Arc<ExtensionMetrics>) {
+        *self.ext_metrics.lock().unwrap() = Some(m);
+    }
+
+    pub fn set_mutation_hook(&self, hook: Option<MutationHook>) {
+        *self.on_mutate.lock().unwrap() = hook;
+    }
+
+    fn notify_mutation(&self, dir_ino: InodeId, replaced_ino: InodeId) {
+        let hook = self.on_mutate.lock().unwrap().clone();
+        if let Some(h) = hook {
+            h(dir_ino, replaced_ino);
         }
     }
 
@@ -346,6 +381,7 @@ impl BazelRosService {
         if let Some(base) = removed {
             let _ = self.core.drop_view(base.view_id);
             self.builds.lock().unwrap().retain(|_, v| *v != base.view_id);
+            self.notify_mutation(self.core.root_ino(), 0);
         }
         Ok(CleanResponse {})
     }
@@ -370,13 +406,14 @@ impl BazelRosService {
         self.metrics.start_builds.fetch_add(1, Ordering::SeqCst);
 
         let mut bases = self.bases.lock().unwrap();
+        let mut created_view = false;
         let (view_id, view_name) = if let Some(existing) = bases.get_mut(&req.output_base_id) {
             existing.active_build_id = Some(req.build_id.clone());
             (existing.view_id, existing.view_name.clone())
         } else {
-            // Unique monotonic suffix per Clean cycle prevents stale XNU dir handle reuse!
+            // Unique monotonic suffix per mount epoch + Clean cycle prevents stale XNU dir handle reuse!
             let view_num = self.view_gen.fetch_add(1, Ordering::SeqCst);
-            let vname = format!("{}_{view_num}", req.output_base_id);
+            let vname = format!("{}_{}_{view_num}", req.output_base_id, self.mount_epoch);
             let vid = self
                 .core
                 .project_view(vname.as_bytes(), &Manifest::default(), true)
@@ -389,9 +426,13 @@ impl BazelRosService {
                     active_build_id: Some(req.build_id.clone()),
                 },
             );
+            created_view = true;
             (vid, vname)
         };
         drop(bases);
+        if created_view {
+            self.notify_mutation(self.core.root_ino(), 0);
+        }
         self.builds
             .lock()
             .unwrap()
@@ -415,7 +456,7 @@ impl BazelRosService {
     fn handle_stage_artifacts(
         &self,
         req: StageArtifactsRequest,
-    ) -> Result<StageArtifactsResponse, Status> {
+    ) -> Result<(StageArtifactsResponse, Vec<Vec<u8>>), Status> {
         let view_id = *self
             .builds
             .lock()
@@ -424,6 +465,10 @@ impl BazelRosService {
             .ok_or_else(|| Status::failed_precondition("unknown build_id"))?;
 
         let mut responses = Vec::with_capacity(req.artifacts.len());
+        let mut mutated_dirs: HashSet<InodeId> = HashSet::new();
+        let mut replaced_inos: Vec<InodeId> = Vec::new();
+        let mut neg_hit_paths: Vec<Vec<u8>> = Vec::new();
+        let mut seen_neg: HashSet<Vec<u8>> = HashSet::new();
         for art in req.artifacts {
             let st = match stage_one(
                 &self.core,
@@ -431,9 +476,16 @@ impl BazelRosService {
                 self.fetcher.as_deref(),
                 view_id,
                 &art,
+                &mut mutated_dirs,
+                &mut replaced_inos,
+                &mut neg_hit_paths,
+                &mut seen_neg,
             ) {
                 Ok(()) => {
                     self.metrics.staged_artifacts.fetch_add(1, Ordering::SeqCst);
+                    if let Some(em) = self.ext_metrics.lock().unwrap().as_ref() {
+                        em.ros_staged_artifacts.fetch_add(1, Ordering::Relaxed);
+                    }
                     RpcStatus {
                         code: 0,
                         message: String::new(),
@@ -448,7 +500,10 @@ impl BazelRosService {
             };
             responses.push(StageArtifactResponse { status: Some(st) });
         }
-        Ok(StageArtifactsResponse { responses })
+        for r in replaced_inos {
+            self.notify_mutation(0, r);
+        }
+        Ok((StageArtifactsResponse { responses }, neg_hit_paths))
     }
 
     fn handle_finalize_artifacts(
@@ -511,12 +566,24 @@ impl BazelRosService {
     }
 }
 
+fn push_unique_paths(dst: &mut Vec<Vec<u8>>, seen: &mut HashSet<Vec<u8>>, src: Vec<Vec<u8>>) {
+    for p in src {
+        if seen.insert(p.clone()) {
+            dst.push(p);
+        }
+    }
+}
+
 fn stage_one(
     core: &FsCore,
     cas: Option<&CasStore>,
     fetcher: Option<&dyn Fetcher>,
     view_id: ViewId,
     art: &StageArtifact,
+    mutated_dirs: &mut HashSet<InodeId>,
+    replaced_inos: &mut Vec<InodeId>,
+    neg_hit_paths: &mut Vec<Vec<u8>>,
+    seen_neg: &mut HashSet<Vec<u8>>,
 ) -> Result<(), (i32, String)> {
     let clean_path = art.path.trim_start_matches('/');
     let any = art
@@ -530,9 +597,15 @@ fn stage_one(
             .digest
             .ok_or_else(|| (3, "missing digest in FileArtifactLocator".to_string()))?;
         let blob = parse_re_digest(&digest)?;
-        core.stage_file(view_id, clean_path.as_bytes(), blob, true)
-            .map(|_| ())
-            .map_err(|e| (13, format!("stage_file failed: {e:?}")))
+        let out = core
+            .stage_file_tracked(view_id, clean_path.as_bytes(), blob, true)
+            .map_err(|e| (13, format!("stage_file failed: {e:?}")))?;
+        mutated_dirs.extend(out.mutated_dirs);
+        push_unique_paths(neg_hit_paths, seen_neg, out.neg_hit_rel_paths);
+        if let Some(r) = out.replaced_ino {
+            replaced_inos.push(r);
+        }
+        Ok(())
     } else if any.type_url.ends_with("TreeArtifactLocator") {
         let loc = TreeArtifactLocator::decode(any.value.as_slice())
             .map_err(|e| (3, format!("invalid TreeArtifactLocator: {e}")))?;
@@ -553,10 +626,13 @@ fn stage_one(
             let enc = ch.encode_to_vec();
             child_map.insert(BlobId::from_bytes(&enc), ch.clone());
         }
-        core.stage_dir(view_id, clean_path.as_bytes())
+        let d_out = core
+            .stage_dir_tracked(view_id, clean_path.as_bytes())
             .map_err(|e| (13, format!("stage_dir failed: {e:?}")))?;
+        mutated_dirs.extend(d_out.mutated_dirs);
+        push_unique_paths(neg_hit_paths, seen_neg, d_out.neg_hit_rel_paths);
         if let Some(root_dir) = &tree.root {
-            stage_re_dir(core, view_id, clean_path, root_dir, &child_map)?;
+            stage_re_dir(core, view_id, clean_path, root_dir, &child_map, mutated_dirs, replaced_inos, neg_hit_paths, seen_neg)?;
         }
         Ok(())
     } else {
@@ -570,27 +646,46 @@ fn stage_re_dir(
     prefix: &str,
     dir: &ReDirectory,
     children: &HashMap<BlobId, ReDirectory>,
+    mutated_dirs: &mut HashSet<InodeId>,
+    replaced_inos: &mut Vec<InodeId>,
+    neg_hit_paths: &mut Vec<Vec<u8>>,
+    seen_neg: &mut HashSet<Vec<u8>>,
 ) -> Result<(), (i32, String)> {
     for f in &dir.files {
         let d = f.digest.as_ref().ok_or_else(|| (3, "missing file digest".into()))?;
         let blob = parse_re_digest(d)?;
         let rel = format!("{prefix}/{}", f.name);
-        core.stage_file(view_id, rel.as_bytes(), blob, f.is_executable)
+        let out = core
+            .stage_file_tracked(view_id, rel.as_bytes(), blob, f.is_executable)
             .map_err(|e| (13, format!("stage_file({rel}): {e:?}")))?;
+        mutated_dirs.extend(out.mutated_dirs);
+        push_unique_paths(neg_hit_paths, seen_neg, out.neg_hit_rel_paths);
+        if let Some(r) = out.replaced_ino {
+            replaced_inos.push(r);
+        }
     }
     for s in &dir.symlinks {
         let rel = format!("{prefix}/{}", s.name);
-        core.stage_symlink(view_id, rel.as_bytes(), s.target.as_bytes().to_vec())
+        let out = core
+            .stage_symlink_tracked(view_id, rel.as_bytes(), s.target.as_bytes().to_vec())
             .map_err(|e| (13, format!("stage_symlink({rel}): {e:?}")))?;
+        mutated_dirs.extend(out.mutated_dirs);
+        push_unique_paths(neg_hit_paths, seen_neg, out.neg_hit_rel_paths);
+        if let Some(r) = out.replaced_ino {
+            replaced_inos.push(r);
+        }
     }
     for sub in &dir.directories {
         let rel = format!("{prefix}/{}", sub.name);
-        core.stage_dir(view_id, rel.as_bytes())
+        let out = core
+            .stage_dir_tracked(view_id, rel.as_bytes())
             .map_err(|e| (13, format!("stage_dir({rel}): {e:?}")))?;
+        mutated_dirs.extend(out.mutated_dirs);
+        push_unique_paths(neg_hit_paths, seen_neg, out.neg_hit_rel_paths);
         if let Some(d) = &sub.digest {
             let b = parse_re_digest(d)?;
             if let Some(sub_dir) = children.get(&b) {
-                stage_re_dir(core, view_id, &rel, sub_dir, children)?;
+                stage_re_dir(core, view_id, &rel, sub_dir, children, mutated_dirs, replaced_inos, neg_hit_paths, seen_neg)?;
             }
         }
     }
@@ -647,12 +742,83 @@ macro_rules! unary_svc {
     };
 }
 
+const INVAL_DIRS_HEADER: &str = "x-bazelfs-inval-dirs";
+
+fn encode_hex_paths(paths: &[Vec<u8>]) -> String {
+    let mut out = String::new();
+    for (i, d) in paths.iter().enumerate() {
+        if i > 0 {
+            out.push(',');
+        }
+        for &b in d {
+            use std::fmt::Write;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+    }
+    out
+}
+
+fn decode_hex_paths(s: &str) -> Vec<PathBuf> {
+    if s.is_empty() {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    for part in s.split(',') {
+        let bytes = part.as_bytes();
+        if bytes.len() % 2 != 0 {
+            continue;
+        }
+        let mut buf = Vec::with_capacity(bytes.len() / 2);
+        let mut ok = true;
+        for pair in bytes.chunks_exact(2) {
+            if let Ok(hex) = std::str::from_utf8(pair) {
+                if let Ok(v) = u8::from_str_radix(hex, 16) {
+                    buf.push(v);
+                    continue;
+                }
+            }
+            ok = false;
+            break;
+        }
+        if ok {
+            if let Ok(p) = String::from_utf8(buf) {
+                out.push(PathBuf::from(p));
+            }
+        }
+    }
+    out
+}
+
 unary_svc!(CleanSvc, CleanRequest, CleanResponse, handle_clean);
 unary_svc!(StartBuildSvc, StartBuildRequest, StartBuildResponse, handle_start_build);
-unary_svc!(StageArtifactsSvc, StageArtifactsRequest, StageArtifactsResponse, handle_stage_artifacts);
 unary_svc!(FinalizeArtifactsSvc, FinalizeArtifactsRequest, FinalizeArtifactsResponse, handle_finalize_artifacts);
 unary_svc!(FinalizeBuildSvc, FinalizeBuildRequest, FinalizeBuildResponse, handle_finalize_build);
 unary_svc!(BatchStatSvc, BatchStatRequest, BatchStatResponse, handle_batch_stat);
+
+struct StageArtifactsSvc(BazelRosService);
+impl UnaryService<StageArtifactsRequest> for StageArtifactsSvc {
+    type Response = StageArtifactsResponse;
+    type Future = Pin<Box<dyn Future<Output = Result<tonic::Response<Self::Response>, Status>> + Send>>;
+    fn call(&mut self, request: tonic::Request<StageArtifactsRequest>) -> Self::Future {
+        let svc = self.0.clone();
+        Box::pin(async move {
+            let req = request.into_inner();
+            let (resp_body, neg_hit_dirs) = tokio::task::spawn_blocking(move || {
+                svc.handle_stage_artifacts(req)
+            })
+            .await
+            .map_err(|e| Status::internal(format!("stage task panicked: {e}")))??;
+            let mut resp = tonic::Response::new(resp_body);
+            if !neg_hit_dirs.is_empty() {
+                let encoded = encode_hex_paths(&neg_hit_dirs);
+                if let Ok(val) = tonic::metadata::MetadataValue::try_from(encoded.as_str()) {
+                    resp.metadata_mut().insert(INVAL_DIRS_HEADER, val);
+                }
+            }
+            Ok(resp)
+        })
+    }
+}
 
 impl tonic::codegen::Service<Request<BoxBody>> for BazelRosService {
     type Response = Response<BoxBody>;
@@ -712,7 +878,7 @@ impl RosServer {
 
     pub fn start_service(bind_addr: &str, svc: BazelRosService) -> std::io::Result<Self> {
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(8)
             .enable_all()
             .build()?;
         let metrics = svc.metrics();
@@ -724,6 +890,10 @@ impl RosServer {
             let (tx, rx) = oneshot::channel::<()>();
             tokio::spawn(async move {
                 let _ = Server::builder()
+                    .tcp_nodelay(true)
+                    .concurrency_limit_per_connection(512)
+                    .initial_connection_window_size(Some(16 * 1024 * 1024))
+                    .initial_stream_window_size(Some(4 * 1024 * 1024))
                     .add_service(svc)
                     .serve_with_incoming_shutdown(incoming, async {
                         let _ = rx.await;
@@ -767,4 +937,327 @@ impl Drop for RosServer {
             rt.shutdown_timeout(std::time::Duration::from_secs(2));
         }
     }
+}
+
+// ============================================================================
+// Unsandboxed Host ROS Proxy (Synchronous XNU VFS Negative-Dentry Cache Bust)
+// ============================================================================
+//
+// FSKit V3 (`lifs`) caches negative lookup dentries in XNU's VFS namecache and
+// only exposes `setCacheState` for regular files (not directories). When Bazel
+// does a pre-action `stat()` (caching ENOENT) and then calls `StageArtifacts`
+// out-of-band over gRPC, the unsandboxed host app (`bazel.fskit.app`) forwards
+// the RPC to the sandboxed FSKit extension and synchronously performs a fast
+// `open(O_CREAT|O_EXCL)+unlink` sentinel on each staged parent directory under
+// `mount_root` BEFORE replying to Bazel (~40 us/dir). That triggers XNU's
+// `VNOP_CREATE` -> `cache_purge_negatives(dvp)` with 100% POSIX semantics.
+
+#[derive(Clone)]
+struct RosVfsProxy {
+    upstream: tonic::transport::Channel,
+    mount_root: PathBuf,
+    build_views: Arc<Mutex<HashMap<String, PathBuf>>>,
+    metrics: Arc<ProxyMetrics>,
+}
+
+impl RosVfsProxy {
+    async fn forward_unary_raw<Req, Resp>(
+        &self,
+        path: &'static str,
+        req: Req,
+    ) -> Result<tonic::Response<Resp>, Status>
+    where
+        Req: prost::Message + Default + 'static,
+        Resp: prost::Message + Default + 'static,
+    {
+        let mut client = tonic::client::Grpc::new(self.upstream.clone());
+        client
+            .ready()
+            .await
+            .map_err(|e| Status::unavailable(format!("upstream FSKit ROS unavailable: {e}")))?;
+        let codec: ProstCodec<Req, Resp> = ProstCodec::default();
+        let p = tonic::codegen::http::uri::PathAndQuery::from_static(path);
+        client.unary(tonic::Request::new(req), p, codec).await
+    }
+
+    async fn forward_unary<Req, Resp>(&self, path: &'static str, req: Req) -> Result<Resp, Status>
+    where
+        Req: prost::Message + Default + 'static,
+        Resp: prost::Message + Default + 'static,
+    {
+        Ok(self.forward_unary_raw(path, req).await?.into_inner())
+    }
+}
+
+fn bust_neg_entry(view_root: &Path, rel_path: &Path) {
+    // 1 single `open(O_CREAT|O_EXCL)` on the already-staged path triggers XNU `namei` CREATE intent,
+    // purging the cached negative dentry and returning EEXIST in ~0.33 ms (12x faster than sentinel create+unlink,
+    // zero sentinel files, zero setXattr/close/remove XPC hops!).
+    let full = view_root.join(rel_path);
+    if let Ok(f) = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&full)
+    {
+        drop(f);
+        let _ = std::fs::remove_file(&full);
+    }
+}
+
+impl NamedService for RosVfsProxy {
+    const NAME: &'static str = "bazel_output_service.BazelOutputService";
+}
+
+struct ProxyCleanSvc(RosVfsProxy);
+impl UnaryService<CleanRequest> for ProxyCleanSvc {
+    type Response = CleanResponse;
+    type Future = Pin<Box<dyn Future<Output = Result<tonic::Response<Self::Response>, Status>> + Send>>;
+    fn call(&mut self, request: tonic::Request<CleanRequest>) -> Self::Future {
+        let p = self.0.clone();
+        Box::pin(async move {
+            let t0 = p.metrics.begin_rpc();
+            let res: Result<CleanResponse, Status> = p
+                .forward_unary("/bazel_output_service.BazelOutputService/Clean", request.into_inner())
+                .await;
+            p.metrics.end_rpc(0, t0, res.is_err());
+            Ok(tonic::Response::new(res?))
+        })
+    }
+}
+
+struct ProxyStartBuildSvc(RosVfsProxy);
+impl UnaryService<StartBuildRequest> for ProxyStartBuildSvc {
+    type Response = StartBuildResponse;
+    type Future = Pin<Box<dyn Future<Output = Result<tonic::Response<Self::Response>, Status>> + Send>>;
+    fn call(&mut self, request: tonic::Request<StartBuildRequest>) -> Self::Future {
+        let p = self.0.clone();
+        Box::pin(async move {
+            let t0 = p.metrics.begin_rpc();
+            let req = request.into_inner();
+            let build_id = req.build_id.clone();
+            let prefix = req.output_path_prefix.clone();
+            let res: Result<StartBuildResponse, Status> = p
+                .forward_unary("/bazel_output_service.BazelOutputService/StartBuild", req)
+                .await;
+            p.metrics.end_rpc(1, t0, res.is_err());
+            let resp = res?;
+            let view_root = if !prefix.is_empty() {
+                PathBuf::from(&prefix).join(&resp.output_path_suffix)
+            } else if resp.output_path_suffix.starts_with('/') {
+                PathBuf::from(&resp.output_path_suffix)
+            } else {
+                p.mount_root.join(&resp.output_path_suffix)
+            };
+            p.build_views.lock().unwrap().insert(build_id, view_root);
+            Ok(tonic::Response::new(resp))
+        })
+    }
+}
+
+struct ProxyStageArtifactsSvc(RosVfsProxy);
+impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
+    type Response = StageArtifactsResponse;
+    type Future = Pin<Box<dyn Future<Output = Result<tonic::Response<Self::Response>, Status>> + Send>>;
+    fn call(&mut self, request: tonic::Request<StageArtifactsRequest>) -> Self::Future {
+        let p = self.0.clone();
+        Box::pin(async move {
+            let t0 = p.metrics.begin_rpc();
+            let req = request.into_inner();
+            let build_id = req.build_id.clone();
+            let upstream_res: Result<tonic::Response<StageArtifactsResponse>, Status> = p
+                .forward_unary_raw("/bazel_output_service.BazelOutputService/StageArtifacts", req)
+                .await;
+            let upstream_resp = match upstream_res {
+                Ok(r) => r,
+                Err(e) => {
+                    p.metrics.end_rpc(2, t0, true);
+                    return Err(e);
+                }
+            };
+            let inval_paths: Vec<PathBuf> = upstream_resp
+                .metadata()
+                .get(INVAL_DIRS_HEADER)
+                .and_then(|v| v.to_str().ok())
+                .map(decode_hex_paths)
+                .unwrap_or_default();
+            if !inval_paths.is_empty() {
+                let view_root = { p.build_views.lock().unwrap().get(&build_id).cloned() };
+                if let Some(view_root) = view_root {
+                    let metrics = Arc::clone(&p.metrics);
+                    let _ = tokio::task::spawn_blocking(move || {
+                        for rel_path in inval_paths {
+                            metrics.inflight_neg_busts.fetch_add(1, Ordering::Relaxed);
+                            let tb = std::time::Instant::now();
+                            bust_neg_entry(&view_root, &rel_path);
+                            metrics.neg_bust_latency.observe(tb.elapsed());
+                            metrics.neg_bust_paths_total.fetch_add(1, Ordering::Relaxed);
+                            metrics.inflight_neg_busts.fetch_sub(1, Ordering::Relaxed);
+                        }
+                    })
+                    .await;
+                }
+            }
+            p.metrics.end_rpc(2, t0, false);
+            Ok(tonic::Response::new(upstream_resp.into_inner()))
+        })
+    }
+}
+
+struct ProxyFinalizeArtifactsSvc(RosVfsProxy);
+impl UnaryService<FinalizeArtifactsRequest> for ProxyFinalizeArtifactsSvc {
+    type Response = FinalizeArtifactsResponse;
+    type Future = Pin<Box<dyn Future<Output = Result<tonic::Response<Self::Response>, Status>> + Send>>;
+    fn call(&mut self, _request: tonic::Request<FinalizeArtifactsRequest>) -> Self::Future {
+        let p = self.0.clone();
+        // FinalizeArtifacts is a no-op in BazelRosService; reply immediately without an extra TCP hop!
+        Box::pin(async move {
+            let t0 = p.metrics.begin_rpc();
+            p.metrics.end_rpc(3, t0, false);
+            Ok(tonic::Response::new(FinalizeArtifactsResponse {}))
+        })
+    }
+}
+
+struct ProxyFinalizeBuildSvc(RosVfsProxy);
+impl UnaryService<FinalizeBuildRequest> for ProxyFinalizeBuildSvc {
+    type Response = FinalizeBuildResponse;
+    type Future = Pin<Box<dyn Future<Output = Result<tonic::Response<Self::Response>, Status>> + Send>>;
+    fn call(&mut self, request: tonic::Request<FinalizeBuildRequest>) -> Self::Future {
+        let p = self.0.clone();
+        Box::pin(async move {
+            let t0 = p.metrics.begin_rpc();
+            let req = request.into_inner();
+            let build_id = req.build_id.clone();
+            let res: Result<FinalizeBuildResponse, Status> = p
+                .forward_unary("/bazel_output_service.BazelOutputService/FinalizeBuild", req)
+                .await;
+            p.metrics.end_rpc(4, t0, res.is_err());
+            let resp = res?;
+            p.build_views.lock().unwrap().remove(&build_id);
+            Ok(tonic::Response::new(resp))
+        })
+    }
+}
+
+struct ProxyBatchStatSvc(RosVfsProxy);
+impl UnaryService<BatchStatRequest> for ProxyBatchStatSvc {
+    type Response = BatchStatResponse;
+    type Future = Pin<Box<dyn Future<Output = Result<tonic::Response<Self::Response>, Status>> + Send>>;
+    fn call(&mut self, request: tonic::Request<BatchStatRequest>) -> Self::Future {
+        let p = self.0.clone();
+        Box::pin(async move {
+            let t0 = p.metrics.begin_rpc();
+            let res: Result<BatchStatResponse, Status> = p
+                .forward_unary("/bazel_output_service.BazelOutputService/BatchStat", request.into_inner())
+                .await;
+            p.metrics.end_rpc(5, t0, res.is_err());
+            Ok(tonic::Response::new(res?))
+        })
+    }
+}
+
+impl tonic::codegen::Service<Request<BoxBody>> for RosVfsProxy {
+    type Response = Response<BoxBody>;
+    type Error = std::convert::Infallible;
+    type Future = Pin<Box<dyn Future<Output = Result<Self::Response, Self::Error>> + Send>>;
+
+    fn poll_ready(&mut self, _cx: &mut Context<'_>) -> Poll<Result<(), Self::Error>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn call(&mut self, req: Request<BoxBody>) -> Self::Future {
+        let svc = self.clone();
+        match req.uri().path() {
+            "/bazel_output_service.BazelOutputService/Clean" => Box::pin(async move {
+                let mut g = Grpc::new(ProstCodec::default());
+                Ok(g.unary(ProxyCleanSvc(svc), req).await)
+            }),
+            "/bazel_output_service.BazelOutputService/StartBuild" => Box::pin(async move {
+                let mut g = Grpc::new(ProstCodec::default());
+                Ok(g.unary(ProxyStartBuildSvc(svc), req).await)
+            }),
+            "/bazel_output_service.BazelOutputService/StageArtifacts" => Box::pin(async move {
+                let mut g = Grpc::new(ProstCodec::default());
+                Ok(g.unary(ProxyStageArtifactsSvc(svc), req).await)
+            }),
+            "/bazel_output_service.BazelOutputService/FinalizeArtifacts" => Box::pin(async move {
+                let mut g = Grpc::new(ProstCodec::default());
+                Ok(g.unary(ProxyFinalizeArtifactsSvc(svc), req).await)
+            }),
+            "/bazel_output_service.BazelOutputService/FinalizeBuild" => Box::pin(async move {
+                let mut g = Grpc::new(ProstCodec::default());
+                Ok(g.unary(ProxyFinalizeBuildSvc(svc), req).await)
+            }),
+            "/bazel_output_service.BazelOutputService/BatchStat" => Box::pin(async move {
+                let mut g = Grpc::new(ProstCodec::default());
+                Ok(g.unary(ProxyBatchStatSvc(svc), req).await)
+            }),
+            _ => Box::pin(async move {
+                let status = Status::unimplemented("unknown BazelOutputService method");
+                Ok(status.into_http())
+            }),
+        }
+    }
+}
+
+/// Runs the blocking VFS-coherent ROS proxy on `127.0.0.1:<listen_port>` forwarding to
+/// the FSKit extension's in-process ROS server on `127.0.0.1:<upstream_port>`,
+/// and serves unified SRE Golden-4 Prometheus metrics on `127.0.0.1:9108/metrics` & `/healthz`.
+pub fn run_ros_vfs_proxy(
+    listen_port: u16,
+    upstream_port: u16,
+    mount_root: PathBuf,
+    cas_root: Option<PathBuf>,
+    metrics_port: u16,
+    ext_metrics_port: u16,
+) -> std::io::Result<()> {
+    let metrics = Arc::new(ProxyMetrics::new());
+    if metrics_port != 0 {
+        let m_clone = Arc::clone(&metrics);
+        let cas_clone = cas_root.clone();
+        let _ = spawn_http_metrics_server(metrics_port, move |path| match path {
+            "/healthz" => {
+                if fetch_local_http(ext_metrics_port, "/healthz").is_some() {
+                    (200, "text/plain; charset=utf-8", "ok\n".to_string())
+                } else {
+                    (503, "text/plain; charset=utf-8", "fskit extension unreachable\n".to_string())
+                }
+            }
+            "/metrics" | "/" => {
+                let mut body = m_clone.render_prometheus(cas_clone.as_ref());
+                if let Some(ext) = fetch_local_http(ext_metrics_port, "/metrics") {
+                    body.push_str(&ext);
+                }
+                (200, "text/plain; version=0.0.4; charset=utf-8", body)
+            }
+            _ => (404, "text/plain; charset=utf-8", "not found\n".to_string()),
+        });
+    }
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(8)
+        .enable_all()
+        .build()?;
+    rt.block_on(async move {
+        let ep = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{upstream_port}"))
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
+            .tcp_nodelay(true);
+        let upstream = ep.connect_lazy();
+        let proxy = RosVfsProxy {
+            upstream,
+            mount_root,
+            build_views: Arc::new(Mutex::new(HashMap::new())),
+            metrics,
+        };
+        let listener = TcpListener::bind(format!("127.0.0.1:{listen_port}")).await?;
+        let incoming = TcpListenerStream::new(listener);
+        Server::builder()
+            .tcp_nodelay(true)
+            .concurrency_limit_per_connection(512)
+            .initial_connection_window_size(Some(16 * 1024 * 1024))
+            .initial_stream_window_size(Some(4 * 1024 * 1024))
+            .add_service(proxy)
+            .serve_with_incoming(incoming)
+            .await
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+    })
 }

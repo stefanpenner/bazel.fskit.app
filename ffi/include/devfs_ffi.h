@@ -48,6 +48,9 @@ DevFsHandle *devfs_open_with_ros(const char *cas_root,
                                  uint32_t uid,
                                  uint32_t gid,
                                  uint16_t *out_ros_port);
+typedef void (*DevFsMutationHook)(void *ctx, uint64_t dir_ino, uint64_t replaced_ino);
+void devfs_set_mutation_hook(DevFsHandle *h, DevFsMutationHook hook, void *ctx);
+
 void devfs_close(DevFsHandle *h);
 uint64_t devfs_root_ino(const DevFsHandle *h);
 
@@ -73,8 +76,19 @@ int32_t devfs_read(const DevFsHandle *h, uint64_t ino, uint64_t offset, uint8_t 
 int32_t devfs_write(const DevFsHandle *h, uint64_t ino, uint64_t offset, const uint8_t *buf, size_t len, size_t *out_written, DevFsAttr *out_attr);
 int32_t devfs_readdir(const DevFsHandle *h, uint64_t dir_ino, uint64_t cookie, DevFsDirEntry *out_entries, size_t max_entries, size_t *out_count, bool *out_eof);
 
+/* Returns true if reading `ino` will NOT block on a remote network fetch (dirty or cached locally). */
+bool devfs_is_read_local(const DevFsHandle *h, uint64_t ino);
+
 /* Native xattr digest lookup for Bazel `--unix_digest_hash_attribute_name=devfs.sha256` (O(1), zero reads!) */
 int32_t devfs_get_digest_xattr(const DevFsHandle *h, uint64_t ino, uint8_t out_sha256[32]);
+
+/* Unsandboxed host VFS-coherent ROS proxy + Prometheus Golden-4 metrics HTTP server on `metrics_port`. */
+int32_t devfs_run_ros_proxy(uint16_t listen_port,
+                            uint16_t upstream_port,
+                            const char *mount_root,
+                            const char *cas_root,
+                            uint16_t metrics_port,
+                            uint16_t ext_metrics_port);
 
 #ifdef __cplusplus
 }

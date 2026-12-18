@@ -5,7 +5,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use prost::Message;
 use tokio::runtime::Runtime;
@@ -16,6 +16,7 @@ use tonic::codegen::http::uri::PathAndQuery;
 use tonic::metadata::{MetadataKey, MetadataValue};
 use tonic::transport::{Certificate, Channel, ClientTlsConfig, Endpoint, Identity};
 
+use crate::metrics::ExtensionMetrics;
 use crate::tcb::cas::{BlobId, Fetcher};
 use crate::tcb::core::FsError;
 
@@ -57,12 +58,13 @@ pub struct RemoteCasFetcher {
     fetches: AtomicU64,
     bytes_fetched: AtomicU64,
     errors: AtomicU64,
+    metrics: Mutex<Option<Arc<ExtensionMetrics>>>,
 }
 
 impl RemoteCasFetcher {
     pub fn new(config: RemoteCasConfig) -> std::io::Result<Arc<Self>> {
         let rt = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(4)
             .enable_all()
             .build()?;
         Ok(Arc::new(Self {
@@ -74,7 +76,12 @@ impl RemoteCasFetcher {
             fetches: AtomicU64::new(0),
             bytes_fetched: AtomicU64::new(0),
             errors: AtomicU64::new(0),
+            metrics: Mutex::new(None),
         }))
+    }
+
+    pub fn set_metrics(&self, m: Arc<ExtensionMetrics>) {
+        *self.metrics.lock().unwrap() = Some(m);
     }
 
     /// Updates endpoint/instance_name from Bazel `StartBuildArgs` if not overridden by CLI.
@@ -156,9 +163,23 @@ impl Fetcher for RemoteCasFetcher {
         if blob.size == 0 {
             return Ok(Vec::new());
         }
-        let (channel, instance, headers) = self.get_or_connect().inspect_err(|_| {
-            self.errors.fetch_add(1, Ordering::SeqCst);
-        })?;
+        let metrics = self.metrics.lock().unwrap().clone();
+        if let Some(m) = &metrics {
+            m.inflight_cas_fetches.fetch_add(1, Ordering::Relaxed);
+        }
+        let t0 = Instant::now();
+        let (channel, instance, headers) = match self.get_or_connect() {
+            Ok(v) => v,
+            Err(e) => {
+                self.errors.fetch_add(1, Ordering::SeqCst);
+                if let Some(m) = &metrics {
+                    m.inflight_cas_fetches.fetch_sub(1, Ordering::Relaxed);
+                    m.cas_fetch_errors.fetch_add(1, Ordering::Relaxed);
+                    m.cas_fetch_latency.observe(t0.elapsed());
+                }
+                return Err(e);
+            }
+        };
         let resource_name = if instance.is_empty() {
             format!("blobs/{}/{}", blob.hex(), blob.size)
         } else {
@@ -209,15 +230,27 @@ impl Fetcher for RemoteCasFetcher {
             Ok::<Vec<u8>, FsError>(out)
         });
 
+        if let Some(m) = &metrics {
+            m.inflight_cas_fetches.fetch_sub(1, Ordering::Relaxed);
+            m.cas_fetch_latency.observe(t0.elapsed());
+        }
         match res {
             Ok(bytes) => {
                 self.fetches.fetch_add(1, Ordering::SeqCst);
                 self.bytes_fetched
                     .fetch_add(bytes.len() as u64, Ordering::SeqCst);
+                if let Some(m) = &metrics {
+                    m.cas_reads_remote.fetch_add(1, Ordering::Relaxed);
+                    m.cas_bytes_fetched
+                        .fetch_add(bytes.len() as u64, Ordering::Relaxed);
+                }
                 Ok(bytes)
             }
             Err(e) => {
                 self.errors.fetch_add(1, Ordering::SeqCst);
+                if let Some(m) = &metrics {
+                    m.cas_fetch_errors.fetch_add(1, Ordering::Relaxed);
+                }
                 Err(e)
             }
         }

@@ -172,6 +172,16 @@ impl CasStore {
         Ok(id)
     }
 
+    /// O(1) count of blobs currently verified in memory.
+    pub fn verified_count(&self) -> usize {
+        self.verified.read().unwrap().len()
+    }
+
+    /// O(1) lock-only check whether `blob` is already verified in local CAS (no disk/network I/O).
+    pub fn is_verified_in_mem(&self, blob: BlobId) -> bool {
+        self.verified.read().unwrap().contains(&blob)
+    }
+
     pub fn contains_verified(&self, blob: BlobId) -> Result<bool, FsError> {
         if self.verified.read().unwrap().contains(&blob) {
             return Ok(true);

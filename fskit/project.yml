@@ -1,0 +1,66 @@
+name: BazelFSKit
+options:
+  bundleIdPrefix: app.fskit
+  deploymentTarget:
+    macOS: "27.0"
+settings:
+  base:
+    MACOSX_DEPLOYMENT_TARGET: "27.0"
+    SWIFT_VERSION: "5.0"
+    CODE_SIGN_STYLE: Automatic
+    ENABLE_HARDENED_RUNTIME: YES
+targets:
+  bazel.fskit:
+    type: application
+    platform: macOS
+    sources:
+      - path: HostAppMain.swift
+    settings:
+      base:
+        INFOPLIST_FILE: HostInfo.plist
+        PRODUCT_NAME: "bazel.fskit"
+        PRODUCT_BUNDLE_IDENTIFIER: app.fskit.bazel
+        SWIFT_OBJC_BRIDGING_HEADER: DevFS-Bridging-Header.h
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "$(DEVFS_FFI_LIB)"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "CoreFoundation"
+    dependencies:
+      - target: DevFSExtension
+        embed: true
+        copy:
+          destination: productsDirectory
+          subpath: "$(CONTENTS_FOLDER_PATH)/Extensions"
+  DevFSExtension:
+    type: app-extension
+    platform: macOS
+    sources:
+      - path: DevFSVolume.swift
+      - path: DevFSExtension.swift
+    entitlements:
+      path: DevFSExtension.entitlements
+      properties:
+        com.apple.developer.fskit.fsmodule: true
+        com.apple.security.app-sandbox: true
+        com.apple.security.network.client: true
+        com.apple.security.network.server: true
+    settings:
+      base:
+        INFOPLIST_FILE: Info.plist
+        PRODUCT_NAME: DevFSExtension
+        PRODUCT_BUNDLE_IDENTIFIER: app.fskit.bazel.extension
+        SWIFT_OBJC_BRIDGING_HEADER: DevFS-Bridging-Header.h
+        OTHER_LDFLAGS:
+          - "$(inherited)"
+          - "$(DEVFS_FFI_LIB)"
+          - "-framework"
+          - "FSKit"
+          - "-framework"
+          - "ExtensionFoundation"
+          - "-framework"
+          - "Security"
+          - "-framework"
+          - "CoreFoundation"

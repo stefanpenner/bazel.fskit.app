@@ -1,5 +1,6 @@
 target/
 fskit/build/
+fskit/BazelFSKit.xcodeproj/
 .DS_Store
 *.provisionprofile
 *.mobileprovision

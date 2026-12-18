@@ -3,7 +3,225 @@ import Foundation
 @main
 struct DevFSHostApp {
     static func main() {
-        print("DevFS FSKit Host App (extension bundle container).")
-        RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+        let args = CommandLine.arguments
+        let home = FileManager.default.homeDirectoryForCurrentUser.path
+        let casRoot = ProcessInfo.processInfo.environment["BAZELFS_CAS"] ?? "\(home)/devfs/cas"
+        let mountRoot = ProcessInfo.processInfo.environment["BAZELFS_MNT"] ?? "\(home)/devfs/mnt"
+        let listenPort = UInt16(ProcessInfo.processInfo.environment["BAZELFS_PORT"] ?? "8980") ?? 8980
+        let upstreamPort = UInt16(ProcessInfo.processInfo.environment["BAZELFS_UPSTREAM_PORT"] ?? "8981") ?? 8981
+        let metricsPort = UInt16(ProcessInfo.processInfo.environment["BAZELFS_METRICS_PORT"] ?? "9108") ?? 9108
+        let extMetricsPort = UInt16(ProcessInfo.processInfo.environment["BAZELFS_EXT_METRICS_PORT"] ?? "9109") ?? 9109
+
+        if args.contains("--metrics") {
+            guard let body = fetchMetrics(port: metricsPort, path: "/metrics") else {
+                fputs("error: bazel.fskit.app metrics endpoint unreachable on 127.0.0.1:\(metricsPort)\n", stderr)
+                exit(1)
+            }
+            print(body, terminator: "")
+            return
+        }
+
+        if args.contains("--status") {
+            printGolden4Status(metricsPort: metricsPort, mountRoot: mountRoot, casRoot: casRoot)
+            return
+        }
+
+        guard args.contains("--serve") || ProcessInfo.processInfo.environment["BAZELFS_SERVE"] == "1" else {
+            print("bazel.fskit.app — FSKit V3 Bazel Remote Output Service")
+            print("  --serve    Mount ~/devfs/mnt, run ROS proxy (:8980) & Prometheus metrics (:9108)")
+            print("  --status   Show live SRE Golden-4 dashboard (Latency, Traffic, Errors, Saturation)")
+            print("  --metrics  Dump raw Prometheus metrics from http://127.0.0.1:9108/metrics")
+            RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
+            return
+        }
+
+        try? FileManager.default.createDirectory(atPath: casRoot, withIntermediateDirectories: true)
+        try? FileManager.default.createDirectory(atPath: mountRoot, withIntermediateDirectories: true)
+
+        // Mount bazelfs via FSKit V3 if not already mounted at mountRoot.
+        let check = Process()
+        check.executableURL = URL(fileURLWithPath: "/sbin/mount")
+        let pipe = Pipe()
+        check.standardOutput = pipe
+        try? check.run()
+        check.waitUntilExit()
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        if !out.contains(" on \(mountRoot) (bazelfs,") {
+            let mnt = Process()
+            mnt.executableURL = URL(fileURLWithPath: "/sbin/mount")
+            mnt.arguments = ["-F", "-t", "bazelfs", casRoot, mountRoot]
+            try? mnt.run()
+            mnt.waitUntilExit()
+            if mnt.terminationStatus != 0 {
+                fputs("bazel.fskit.app: mount -F -t bazelfs failed (rc=\(mnt.terminationStatus))\n", stderr)
+                exit(mnt.terminationStatus)
+            }
+        }
+
+        fputs("bazel.fskit.app: serving ROS on 127.0.0.1:\(listenPort) -> 127.0.0.1:\(upstreamPort), Prometheus on http://127.0.0.1:\(metricsPort)/metrics (mnt=\(mountRoot))\n", stderr)
+        let rc = devfs_run_ros_proxy(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort)
+        exit(rc)
+    }
+
+    private static func fetchMetrics(port: UInt16, path: String) -> String? {
+        guard let url = URL(string: "http://127.0.0.1:\(port)\(path)") else { return nil }
+        let sem = DispatchSemaphore(value: 0)
+        var result: String?
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 2
+        let task = URLSession(configuration: cfg).dataTask(with: url) { data, _, _ in
+            if let data { result = String(data: data, encoding: .utf8) }
+            sem.signal()
+        }
+        task.resume()
+        _ = sem.wait(timeout: .now() + 2.5)
+        return result
+    }
+
+    private static func parseMetricValue(_ lines: [String], name: String, labelMatch: String? = nil) -> Double {
+        for line in lines where !line.hasPrefix("#") && !line.isEmpty {
+            if let lm = labelMatch {
+                if line.hasPrefix("\(name){") && line.contains(lm) {
+                    if let valStr = line.split(separator: " ").last, let v = Double(valStr) {
+                        return v
+                    }
+                }
+            } else if line.hasPrefix("\(name) ") {
+                if let valStr = line.split(separator: " ").last, let v = Double(valStr) {
+                    return v
+                }
+            }
+        }
+        return 0
+    }
+
+    private static func sumMetric(_ lines: [String], name: String) -> Double {
+        var total = 0.0
+        for line in lines where !line.hasPrefix("#") {
+            if line.hasPrefix("\(name){") || line.hasPrefix("\(name) ") {
+                if let valStr = line.split(separator: " ").last, let v = Double(valStr) {
+                    total += v
+                }
+            }
+        }
+        return total
+    }
+
+    private static func histQuantilesMs(_ lines: [String], metric: String, labelMatch: String? = nil) -> (Double, Double, Double, UInt64)? {
+        let bucketPrefix = "\(metric)_bucket{"
+        var buckets: [(Double, Double)] = []
+        var totalCount: Double = 0
+        for line in lines where line.hasPrefix(bucketPrefix) {
+            if let lm = labelMatch, !line.contains(lm) { continue }
+            guard let leRange = line.range(of: "le=\"") else { continue }
+            let after = line[leRange.upperBound...]
+            guard let endQuote = after.firstIndex(of: "\"") else { continue }
+            let leStr = String(after[..<endQuote])
+            guard let valStr = line.split(separator: " ").last, let cnt = Double(valStr) else { continue }
+            if leStr == "+Inf" {
+                totalCount = cnt
+            } else if let le = Double(leStr) {
+                buckets.append((le, cnt))
+            }
+        }
+        guard totalCount > 0 else { return nil }
+        buckets.sort { $0.0 < $1.0 }
+        func quantile(_ q: Double) -> Double {
+            let target = q * totalCount
+            var prevLe = 0.0
+            var prevCnt = 0.0
+            for (le, cnt) in buckets {
+                if cnt >= target {
+                    let frac = cnt > prevCnt ? (target - prevCnt) / (cnt - prevCnt) : 0.0
+                    return (prevLe + frac * (le - prevLe)) * 1000.0
+                }
+                prevLe = le
+                prevCnt = cnt
+            }
+            return (buckets.last?.0 ?? 0.0) * 1000.0
+        }
+        return (quantile(0.50), quantile(0.90), quantile(0.99), UInt64(totalCount))
+    }
+
+    private static func fmtBytes(_ b: Double) -> String {
+        if b >= 1024 * 1024 * 1024 { return String(format: "%.2f GiB", b / (1024 * 1024 * 1024)) }
+        if b >= 1024 * 1024 { return String(format: "%.1f MiB", b / (1024 * 1024)) }
+        if b >= 1024 { return String(format: "%.1f KiB", b / 1024) }
+        return "\(UInt64(b)) B"
+    }
+
+    private static func printGolden4Status(metricsPort: UInt16, mountRoot: String, casRoot: String) {
+        let health = fetchMetrics(port: metricsPort, path: "/healthz")?.trimmingCharacters(in: .whitespacesAndNewlines) ?? "UNREACHABLE"
+        guard let raw = fetchMetrics(port: metricsPort, path: "/metrics") else {
+            fputs("bazel.fskit.app: OFFLINE (health=\(health), endpoint=http://127.0.0.1:\(metricsPort)/metrics)\n", stderr)
+            exit(1)
+        }
+        let lines = raw.components(separatedBy: .newlines)
+
+        let extUptime = parseMetricValue(lines, name: "bazelfs_extension_uptime_seconds")
+        let vfsOps = UInt64(sumMetric(lines, name: "bazelfs_vfs_ops_total"))
+        let rosRpcs = UInt64(sumMetric(lines, name: "bazelfs_ros_rpcs_total"))
+        let staged = UInt64(parseMetricValue(lines, name: "bazelfs_ros_staged_artifacts_total"))
+        let xattrHits = UInt64(parseMetricValue(lines, name: "bazelfs_xattr_digest_hits_total"))
+        let bytesRead = parseMetricValue(lines, name: "bazelfs_vfs_bytes_total", labelMatch: "direction=\"read\"")
+        let bytesWritten = parseMetricValue(lines, name: "bazelfs_vfs_bytes_total", labelMatch: "direction=\"write\"")
+        let casLocal = UInt64(parseMetricValue(lines, name: "bazelfs_cas_reads_total", labelMatch: "source=\"local\""))
+        let casRemote = UInt64(parseMetricValue(lines, name: "bazelfs_cas_reads_total", labelMatch: "source=\"remote\""))
+        let casNetBytes = parseMetricValue(lines, name: "bazelfs_cas_bytes_fetched_total")
+        let negBusts = UInt64(parseMetricValue(lines, name: "bazelfs_vfs_neg_bust_paths_total"))
+
+        let vfsErr = UInt64(sumMetric(lines, name: "bazelfs_vfs_errors_total"))
+        let rosErr = UInt64(sumMetric(lines, name: "bazelfs_ros_errors_total"))
+        let casErr = UInt64(parseMetricValue(lines, name: "bazelfs_cas_fetch_errors_total"))
+        let integrityErr = UInt64(parseMetricValue(lines, name: "bazelfs_cas_integrity_mismatches_total"))
+
+        let inflightVfs = UInt64(parseMetricValue(lines, name: "bazelfs_inflight_vfs_ops"))
+        let inflightRos = UInt64(parseMetricValue(lines, name: "bazelfs_inflight_ros_rpcs"))
+        let inflightCas = UInt64(parseMetricValue(lines, name: "bazelfs_inflight_cas_fetches"))
+        let views = UInt64(parseMetricValue(lines, name: "bazelfs_active_views"))
+        let inodes = UInt64(parseMetricValue(lines, name: "bazelfs_inodes_total"))
+        let negTracked = UInt64(parseMetricValue(lines, name: "bazelfs_neg_entries_tracked"))
+        let casDiskBlobs = UInt64(parseMetricValue(lines, name: "bazelfs_cas_disk_blobs"))
+        let casDiskBytes = parseMetricValue(lines, name: "bazelfs_cas_disk_bytes")
+
+        let hitRate = (casLocal + casRemote) > 0 ? (Double(casLocal) / Double(casLocal + casRemote) * 100.0) : 100.0
+
+        print("bazel.fskit.app  [\(health.uppercased())]  uptime=\(String(format: "%.0fs", extUptime))")
+        print("  Mount : \(mountRoot)")
+        print("  CAS   : \(casRoot)/blobs  (\(casDiskBlobs) blobs, \(fmtBytes(casDiskBytes)))")
+        print("  Prom  : http://127.0.0.1:\(metricsPort)/metrics  (/healthz)")
+        print("")
+        print("1. LATENCY (p50 / p90 / p99)")
+        for (title, m, lbl) in [
+            ("ROS StageArtifacts ", "bazelfs_ros_rpc_duration_seconds", "method=\"StageArtifacts\""),
+            ("ROS BatchStat      ", "bazelfs_ros_rpc_duration_seconds", "method=\"BatchStat\""),
+            ("ROS FinalizeArt.   ", "bazelfs_ros_rpc_duration_seconds", "method=\"FinalizeArtifacts\""),
+            ("VFS lookup         ", "bazelfs_vfs_op_duration_seconds", "op=\"lookup\""),
+            ("VFS read           ", "bazelfs_vfs_op_duration_seconds", "op=\"read\""),
+            ("VFS xattr(sha256)  ", "bazelfs_vfs_op_duration_seconds", "op=\"xattr\""),
+            ("CAS remote fetch   ", "bazelfs_cas_fetch_duration_seconds", nil),
+            ("XNU neg-dentry bust", "bazelfs_vfs_neg_bust_duration_seconds", nil),
+        ] as [(String, String, String?)] {
+            if let (p50, p90, p99, n) = histQuantilesMs(lines, metric: m, labelMatch: lbl) {
+                print(String(format: "  %@ : %6.2f / %6.2f / %6.2f ms  (n=%llu)", title, p50, p90, p99, n))
+            }
+        }
+        print("")
+        print("2. TRAFFIC")
+        print("  VFS ops            : \(vfsOps)  (read=\(fmtBytes(bytesRead)), write=\(fmtBytes(bytesWritten)))")
+        print("  ROS RPCs           : \(rosRpcs)  (staged_artifacts=\(staged), neg_busts=\(negBusts))")
+        print("  CAS reads          : local=\(casLocal), remote=\(casRemote) (\(String(format: "%.1f%%", hitRate)) local hit) | net_fetched=\(fmtBytes(casNetBytes))")
+        print("  xattr(devfs.sha256): \(xattrHits) zero-read digest hits")
+        print("")
+        print("3. ERRORS")
+        print("  VFS errors         : \(vfsErr)")
+        print("  ROS errors         : \(rosErr)")
+        print("  CAS fetch errors   : \(casErr)")
+        print("  SHA-256 mismatches : \(integrityErr)")
+        print("")
+        print("4. SATURATION")
+        print("  In-flight          : vfs=\(inflightVfs), ros=\(inflightRos), cas_fetch=\(inflightCas)")
+        print("  Active views       : \(views) worktree views  (\(inodes) live inodes)")
+        print("  Neg-dentry table   : \(negTracked) / 131072 (\(String(format: "%.1f%%", Double(negTracked) / 131072.0 * 100.0)))")
     }
 }

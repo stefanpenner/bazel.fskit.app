@@ -57,24 +57,28 @@ cargo test --release
 
 ## Live FSKit Activation (macOS 27.0+)
 
-Apple requires a provisioning profile with the `com.apple.developer.fskit.fsmodule` entitlement to load third-party FSKit extensions:
+Build and sign with Xcode (automatic FSKit provisioning via `fskit/project.yml`):
 
 ```bash
-DEVFS_SIGN_ID="Apple Development: Your Name (TEAMID)" \
-DEVFS_PROVISION_PROFILE=/path/to/bazel_fskit.provisionprofile \
-  ./fskit/build_and_verify.sh
+cargo build --release --manifest-path ffi/Cargo.toml
+cd fskit && xcodegen generate
+xcodebuild -project BazelFSKit.xcodeproj -scheme bazel.fskit -configuration Release \
+  -derivedDataPath build/DerivedData -allowProvisioningUpdates \
+  DEVELOPMENT_TEAM=<YOUR_TEAM_ID> \
+  DEVFS_FFI_LIB="$(find .. -name libdevfs_ffi.a -path '*/release/*' | head -n 1)" build
 
-cp -R fskit/build/bazel.fskit.app /Applications/
+cp -R fskit/build/DerivedData/Build/Products/Release/bazel.fskit.app /Applications/
+open /Applications/bazel.fskit.app
 # Enable once in:
-# System Settings -> General -> Login Items & Extensions -> File System Extensions
+# System Settings -> General -> Login Items & Extensions -> By Category -> File System Extensions -> bazel.fskit.app
 ```
 
-Create a `devfs.json` inside your CAS directory (e.g., `~/devfs/cas/devfs.json`):
+Create a `devfs.json` (`chmod 0600`) inside your CAS directory (e.g., `~/devfs/cas/devfs.json`):
 
 ```json
 {
   "mount_root": "/Users/you/devfs/mnt",
-  "ros_port": 8980,
+  "ros_port": 8981,
   "remote_cache": "grpcs://remote.buildbuddy.io",
   "header_key": "x-buildbuddy-api-key",
   "header_val": "<your-api-key>",
@@ -82,16 +86,33 @@ Create a `devfs.json` inside your CAS directory (e.g., `~/devfs/cas/devfs.json`)
 }
 ```
 
-Then mount and point Bazel at the in-process Remote Output Service:
+Start the host app (auto-mounts `~/devfs/mnt` via `mount -F -t bazelfs`, runs the VFS-coherent ROS proxy on `127.0.0.1:8980`, and exposes Prometheus SRE Golden-4 metrics on `http://127.0.0.1:9108/metrics`):
 
 ```bash
-mount -F -t devfs ~/devfs/cas ~/devfs/mnt
-
-bazel build \
-  --experimental_remote_output_service=grpc://127.0.0.1:8980 \
-  --experimental_remote_output_service_output_path_prefix="$HOME/devfs/mnt" \
-  //...
+/Applications/bazel.fskit.app/Contents/MacOS/bazel.fskit --serve
 ```
+
+Point Bazel (`~/.bazelrc`) at `bazel.fskit.app`:
+
+```bazelrc
+startup --unix_digest_hash_attribute_name=devfs.sha256
+build --experimental_remote_output_service=grpc://127.0.0.1:8980
+build --experimental_remote_output_service_output_path_prefix=/Users/you/devfs/mnt
+build:offline --experimental_remote_output_service=
+build:apfs --experimental_remote_output_service=
+```
+
+## SRE Golden-4 Observability
+
+Built-in lock-free instrumentation for all four Google SRE Golden Signals (**Latency**, **Traffic**, **Errors**, **Saturation**):
+
+- **Prometheus scrape endpoint**: `http://127.0.0.1:9108/metrics` (standard Prometheus `0.0.4` histograms, counters, and gauges covering VFS ops, Bazel ROS RPCs, remote CAS ByteStream fetches, XNU negative-dentry invalidations, and shared CAS disk usage)
+- **Health probe**: `http://127.0.0.1:9108/healthz` (`200 ok` when host proxy + FSKit extension are both healthy, `503` if degraded)
+- **CLI dashboard**:
+  ```bash
+  /Applications/bazel.fskit.app/Contents/MacOS/bazel.fskit --status
+  /Applications/bazel.fskit.app/Contents/MacOS/bazel.fskit --metrics
+  ```
 
 ## License
 

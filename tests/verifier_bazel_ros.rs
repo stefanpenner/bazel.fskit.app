@@ -218,3 +218,98 @@ fn ros_grpc_end_to_end_lazy_staging_bytestream_and_clean() {
     reapi_srv.shutdown();
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+#[ignore]
+fn live_neg_bust_bench() {
+    let mnt = PathBuf::from(std::env::var("HOME").unwrap()).join("devfs/mnt");
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let suffix = rt.block_on(async {
+        let ch = Endpoint::from_shared("http://127.0.0.1:8981").unwrap().connect().await.unwrap();
+        let mut grpc = Grpc::new(ch);
+        grpc.ready().await.unwrap();
+        let r: StartBuildResponse = grpc.unary(
+            tonic::Request::new(StartBuildRequest {
+                version: 1,
+                build_id: "neg-test-1".into(),
+                output_base_id: "neg_test_ob".into(),
+                output_path_prefix: mnt.to_string_lossy().into_owned(),
+                output_path_aliases: Default::default(),
+                args: None,
+            }),
+            PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StartBuild"),
+            ProstCodec::<StartBuildRequest, StartBuildResponse>::default(),
+        ).await.unwrap().into_inner();
+        r.output_path_suffix
+    });
+    let view = mnt.join(&suffix);
+    let dir = view.join("d");
+    fs::create_dir_all(&dir).unwrap();
+
+    let blob = BlobId::from_bytes(b"hello world");
+    let stage = |name: &str| {
+        rt.block_on(async {
+            let ch = Endpoint::from_shared("http://127.0.0.1:8981").unwrap().connect().await.unwrap();
+            let mut grpc = Grpc::new(ch);
+            grpc.ready().await.unwrap();
+            let _: StageArtifactsResponse = grpc.unary(
+                tonic::Request::new(StageArtifactsRequest {
+                    build_id: "neg-test-1".into(),
+                    artifacts: vec![StageArtifact {
+                        path: format!("d/{name}"),
+                        locator: Some(blob_to_locator_any(blob)),
+                    }],
+                }),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StageArtifacts"),
+                ProstCodec::<StageArtifactsRequest, StageArtifactsResponse>::default(),
+            ).await.unwrap().into_inner();
+        });
+    };
+
+    let methods: [(&str, Box<dyn Fn(&std::path::Path, &std::path::Path)>); 6] = [
+        ("none (control)", Box::new(|_, _| {})),
+        ("open(file, O_CREAT|O_EXCL)", Box::new(|_d, f| {
+            let _ = fs::OpenOptions::new().write(true).create_new(true).open(f);
+        })),
+        ("symlink(file) -> EEXIST", Box::new(|_d, f| {
+            let _ = std::os::unix::fs::symlink("x", f);
+        })),
+        ("mkdir(file) -> EEXIST", Box::new(|_d, f| {
+            let _ = fs::create_dir(f);
+        })),
+        ("unlink(nonexistent_sibling)", Box::new(|d, _| {
+            let _ = fs::remove_file(d.join(".__nope"));
+        })),
+        ("chmod(dir, 0755)", Box::new(|d, _| {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(d, fs::Permissions::from_mode(0o755));
+        })),
+    ];
+
+    for (idx, (label, op)) in methods.iter().enumerate() {
+        let fname = format!("f_{idx}.bin");
+        let fpath = dir.join(&fname);
+        // 1. Poison XNU negative cache!
+        assert!(fs::metadata(&fpath).is_err());
+        // 2. Stage out-of-band directly on 8981!
+        stage(&fname);
+        // 3. Apply candidate bust & time it!
+        let t0 = std::time::Instant::now();
+        op(&dir, &fpath);
+        let dt = t0.elapsed();
+        let visible = fs::metadata(&fpath).is_ok();
+        println!("{label:30} -> visible={visible:<5}  bust_time={:.3}ms", dt.as_secs_f64() * 1000.0);
+    }
+
+    // Cleanup test view
+    rt.block_on(async {
+        let ch = Endpoint::from_shared("http://127.0.0.1:8981").unwrap().connect().await.unwrap();
+        let mut grpc = Grpc::new(ch);
+        grpc.ready().await.unwrap();
+        let _: CleanResponse = grpc.unary(
+            tonic::Request::new(CleanRequest { output_base_id: "neg_test_ob".into() }),
+            PathAndQuery::from_static("/bazel_output_service.BazelOutputService/Clean"),
+            ProstCodec::<CleanRequest, CleanResponse>::default(),
+        ).await.unwrap().into_inner();
+    });
+}
