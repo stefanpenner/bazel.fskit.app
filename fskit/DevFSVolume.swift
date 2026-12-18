@@ -49,15 +49,6 @@ public final class DevFSVolume: FSVolume,
         public init() {}
     }
 
-    public init(volumeID: FSVolume.Identifier, volumeName: FSFileName, casRoot: String) throws {
-        guard let h = devfs_open(casRoot, getuid(), getgid()) else {
-            throw Self.posixError(EIO)
-        }
-        self.handle = h
-        self.rosPort = 0
-        super.init(volumeID: volumeID, volumeName: volumeName)
-    }
-
     public init(volumeID: FSVolume.Identifier, volumeName: FSFileName, casRoot: String, ros: RosConfig) throws {
         var boundPort: UInt16 = 0
         guard let h = devfs_open_with_ros(
@@ -78,15 +69,15 @@ public final class DevFSVolume: FSVolume,
         self.rosPort = boundPort
         super.init(volumeID: volumeID, volumeName: volumeName)
         let rawSelf = Unmanaged.passUnretained(self).toOpaque()
-        devfs_set_mutation_hook(h, { ctx, dirIno, replacedIno in
+        devfs_set_revoke_hook(h, { ctx, replacedIno in
             guard let ctx else { return }
             let vol = Unmanaged<DevFSVolume>.fromOpaque(ctx).takeUnretainedValue()
-            vol.handleOutOfBandMutation(dirIno: dirIno, replacedIno: replacedIno)
+            vol.revokeReplacedFile(ino: replacedIno)
         }, rawSelf)
     }
 
     deinit {
-        devfs_set_mutation_hook(handle, nil, nil)
+        devfs_set_revoke_hook(handle, nil, nil)
         devfs_close(handle)
     }
 
@@ -96,9 +87,8 @@ public final class DevFSVolume: FSVolume,
         return items[ino]
     }
 
-    private func handleOutOfBandMutation(dirIno: UInt64, replacedIno: UInt64) {
-        // FSKit V3 `setCacheState` supports regular files (revoking stale vnodes/page-caches on replacement);
-        // directory negative-dentry invalidation is handled synchronously by `bazel.fskit.app`'s host ROS proxy.
+    private func revokeReplacedFile(ino replacedIno: UInt64) {
+        // FSKit V3 `setCacheState` revokes stale regular-file page caches on out-of-band ROS replacement.
         if replacedIno != 0, let oldItem = cachedItem(for: replacedIno) {
             if let err = self.setCacheState(
                 for: oldItem,
@@ -540,17 +530,11 @@ public final class DevFSVolume: FSVolume,
                 var e = rawEntries[i]
                 let nameData = withUnsafeBytes(of: &e.name) { Data($0.prefix(Int(e.name_len))) }
                 let fsName = FSFileName(data: nameData)
-                var entryAttrs: FSItem.Attributes? = nil
-                if attributes != nil {
-                    var a = DevFsAttr()
-                    if devfs_getattr(handle, e.ino, &a) == 0 {
-                        entryAttrs = Self.toFSAttributes(a)
-                    }
-                }
+                let entryAttrs = attributes != nil ? Self.toFSAttributes(e.attr) : nil
                 let fits = packer.packEntry(
                     name: fsName,
-                    itemType: Self.toFSItemType(e.ftype),
-                    itemID: FSItem.Identifier(e.ino),
+                    itemType: Self.toFSItemType(e.attr.ftype),
+                    itemID: FSItem.Identifier(e.attr.ino),
                     nextCookie: FSDirectoryCookie(e.cookie),
                     attributes: entryAttrs
                 )

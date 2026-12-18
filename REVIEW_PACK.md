@@ -1,31 +1,24 @@
-# devfs — Review Pack (v0.3 — FSKit V3+ Only)
+# `bazel.fskit.app` — 10-Minute TCB Review Pack
 
-Loopback NFSv3 has been completely removed. `devfs` targets **Apple FSKit V3 (macOS 27.0+) + Bazel 9.3.3 Remote Output Service** exclusively.
+The entire Trusted Computing Base (`src/tcb/`) is **1,373 LOC** of 100% safe Rust (`#![forbid(unsafe_code)]`, only `std` + `sha2`). Every other file is untrusted plumbing that cannot corrupt CAS integrity or filesystem invariants.
 
-## 1. 10-Minute TCB Reading Order (`#![forbid(unsafe_code)]`, 1 TCB crate: `sha2`)
-The entire Trusted Computing Base is **2 files** in `src/tcb/`:
-1. [`src/tcb/cas.rs`](src/tcb/cas.rs) — Verified immutable CAS (`BlobId { sha256, size }`, `O_CREAT|O_EXCL`, zero writable aliases, bounded 16-FD read cache, verify-on-first-touch recovery).
-2. [`src/tcb/core.rs`](src/tcb/core.rs) — Deterministic namespace & view state machine (`File = Immutable(BlobId) | Dirty(Arc<Backing>)`, `View = Active | Frozen | Retired`, in-memory ≤256 KiB dirty store spilling to APFS, per-inode `write_lock` outside `StateLock`, `MutationGuard` freeze drain, stable cookies, `stage_*`/`stat_path`/`immutable_blob_id`, `check_invariants()`).
+## Reading Order (~10 minutes)
 
-## 2. Out-of-TCB Adapters
-- **Bazel 9.3.3 Remote Output Service + TLS REv2 Fetcher**: [`src/ros/mod.rs`](src/ros/mod.rs), [`src/ros/bytestream_fetcher.rs`](src/ros/bytestream_fetcher.rs), [`src/ros/reapi_cache.rs`](src/ros/reapi_cache.rs)
-- **C-FFI Bridge (quarantined `unsafe`)**: [`ffi/src/lib.rs`](ffi/src/lib.rs), [`ffi/include/devfs_ffi.h`](ffi/include/devfs_ffi.h)
-- **macOS 27.0+ FSKit V3 Extension**: [`fskit/DevFSVolume.swift`](fskit/DevFSVolume.swift), [`fskit/DevFSExtension.swift`](fskit/DevFSExtension.swift), [`fskit/build_and_verify.sh`](fskit/build_and_verify.sh)
+1. **`src/tcb/cas.rs` (332 LOC, ~3 min)**
+   - `BlobId` (`sha256` + `size` always coupled).
+   - `CasStore::open`: startup sweep of orphaned `d_<dead_pid>_*` dirty/tmp files.
+   - `put_verified` / `put_bytes` / `put_reader`: write-temp + atomic rename + `0444` read-only publish.
+   - `contains_verified` / `read_slice`: never trusts disk path existence across restarts without verifying SHA-256 + size; bounded 16-FD read-only cache.
 
-## 3. Running Verification
-```bash
-# Rust TCB (14 tests incl. 1,500-step model checker) + Bazel ROS gRPC + ByteStream E2E
-RUSTC_WRAPPER="" cargo test --release
+2. **`src/tcb/core.rs` (1,041 LOC, ~7 min)**
+   - `NegTracker` (O(1) FIFO-evicting, cap `262,144 > kern.maxvnodes`).
+   - `DirtyBudget` + `Backing` (`Mem` <= 256 KiB / 256 MiB global cap -> APFS `Disk` spill; `Drop` unlinks immediately).
+   - `create_view` / `drop_view` (reclaims dirty backings outside lock).
+   - `stage_entry` / `ensure_stage_dir` (assigns per-inode `bust_seq`, collects exact ancestor/entry `wait_seqs` — zero global head-of-line blocking).
+   - `read` (snapshots `BlobId` or `Arc<Backing>` under lock, never mutates inode) & `with_dirty_file` (per-inode `write_lock` outside `State` lock; `truncate(0)` copies 0 bytes).
+   - `readdir` (monotonic `by_cookie` + embedded `Attr`, eliminating N+1 lock amplification).
+   - `check_invariants` (tree acyclicity, parent pointers, `nlink`, cookie consistency, zero orphans).
 
-# FSKit V3 Swift Mechanical Verifier + signed DevFSApp.app / DevFSExtension.appex
-./fskit/build_and_verify.sh
-```
-
-## 4. Activating Live FSKit Mount on macOS 27.0+
-```bash
-DEVFS_PROVISION_PROFILE=/path/to/devfs_fskit.provisionprofile ./fskit/build_and_verify.sh
-cp -R fskit/build/DevFSApp.app /Applications/
-# Enable once in: System Settings -> General -> Login Items & Extensions -> File System Extensions
-mount -F -t devfs /path/to/devfs-cas /path/to/devfs-mnt
-```
-Place an optional `devfs.json` in `/path/to/devfs-cas/` (`ros_port`, `mount_root`, `remote_cache`, `header_key`, `header_val`, `tls_ca`) to start the in-process Bazel ROS gRPC server automatically on mount.
+## Mechanical Verification (`cargo test --release`)
+- **18 tests in `tests/verifier_tcb.rs`**: CAS integrity/corruption recovery (B32, B34, B35), sparse writes + disk spill (B36), slow-fetch CoW/unlink/rename/truncate races (B01–B04), view reclamation (B08), FD ceiling (B37), cross-view/cycle/permission rules (B25, B26, B28), monotonic readdir cookies (B20), 1,500-step randomized POSIX oracle model checker, FIFO `NegTracker` saturation, causal `BustTracker` zero-HOL verification, and RAII `RpcGuard` cancellation.
+- **1 end-to-end test in `tests/verifier_bazel_ros.rs`**: real Bazel `StartBuild` -> lazy `StageArtifacts` (0 fetches) -> `BatchStat` (0 hashes) -> lazy `ByteStream/Read` of 2/20 files -> `devfs.sha256` xattr -> `FinalizeBuild` -> `Clean`.

@@ -1,50 +1,38 @@
-# devfs — Locked Minimal TCB Spec (v0.3 — FSKit V3+ Only)
+# `bazel.fskit.app` — 1-Page Locked Specification (Compress → Break → Lock)
 
-> **Status**: Locked after Phase 2 Adversarial Break by Codex Astra (`gpt-6.3-astra`) and simplified to **Apple FSKit V3+ (macOS 27.0+) ONLY**. Loopback NFSv3 has been completely removed (eliminating TCP/XDR overhead, AppleDouble `._*` sidecars, NFSv3 DRC, and filehandle epoch machinery).
+## 1. Physics Floor (What Hardware, macOS 27.0, and Bazel 9.3+ Already Guarantee)
+- **Apple Silicon NVMe + APFS + XNU UBC**: atomic POSIX `rename()`, kernel unified buffer cache (`FSVolume.DataCacheHandler`), zero-copy local reads once hydrated.
+- **macOS 27.0 FSKit V3 (`lifs`)**: user-space filesystem extension (`DevFSExtension.appex`) with `Handler`, `ReadWriteHandler`, `DataCacheHandler`, and `XattrHandler` (`devfs.sha256` + `com.apple.*` no-op = zero `._*` AppleDouble).
+  - *Hard OS floor*: FSKit V3 has **no directory negative-cache invalidation API** (`setCacheState` rejects directories with `kIOReturnBadArgument`), and App Sandbox (`com.apple.security.app-sandbox`) blocks `DevFSExtension` from opening paths inside its own mount.
+- **Bazel 9.3+ `BazelOutputService` + REv2 `ByteStream/Read`**: Bazel declares every remote cache artifact by `(sha256, size)` via `StageArtifacts`, reads digests via `--unix_digest_hash_attribute_name=devfs.sha256`, and tears down views cleanly via `Clean`.
+- **Disposable-session scope**: views are ephemeral build outputs (`~/devfs/mnt`); unmounting/rebooting starts a new `mount_epoch` (`ESTALE`). Only verified CAS blobs (`~/devfs/cas/blobs`) persist across restarts.
 
-## 1. Physics Floor (Apple Silicon, macOS 27.0+ FSKit V3, Bazel 9.3.3)
-- **APFS + NVMe + ARMv8 SHA-256**: Atomic `rename(2)`, lock-free `pread(2)`, OS page cache, sparse holes, hardware SHA-256. No custom block allocator, B-tree, or journal.
-- **Native Apple FSKit V3 (`macOS 27.0+`)**:
-  - `FSUnaryFileSystem` + `FSPathURLResource` (non-block virtual/CAS filesystem, zero kexts).
-  - `FSVolume.Handler` + `FSVolume.ReadWriteHandler`: native VFS dispatch without loopback TCP/XDR.
-  - `FSVolume.DataCacheHandler` (`FSKIT_API_AVAILABILITY_V3`): grants kernel UBC `.readCache` / `.writeBack` coherency.
-  - `FSVolume.XattrHandler`: serves native `devfs.sha256` extended attributes directly to Bazel `--unix_digest_hash_attribute_name=devfs.sha256` with **zero AppleDouble `._*` sidecars**.
-- **Bazel 9.3.3 Remote Output Service (`--experimental_remote_output_service`)**:
-  - Hosted **in-process** inside the FSKit extension (`BazelRosService` gRPC server + TLS REv2 `ByteStream.Read` fetcher).
-  - Lazily stages `FileArtifactLocator` & `TreeArtifactLocator` digests into `bazel-out/` with zero eager downloads and shared local CAS deduplication across all git worktrees.
+## 2. Minimal Trusted Computing Base (`src/tcb/`, `#![forbid(unsafe_code)]`, `std` + `sha2` only)
+Total TCB: **~1,373 LOC** across two files:
+1. **`src/tcb/cas.rs` (332 LOC)** — SHA-256 + size verified immutable blob store (`~/devfs/cas/blobs`), atomic write-temp-rename publish, bounded 16-entry read-only FD cache, and startup sweep of orphaned `dirty/`/`tmp/` files from dead PIDs. Never trusts untrusted remote fetchers or pre-existing disk files without verification.
+2. **`src/tcb/core.rs` (1,041 LOC)** — In-memory inode/view tree:
+   - Two file states only: `Immutable(BlobId)` (0 bytes on disk until read) or `Dirty { backing: Arc<Backing>, size }` (`Mem` <= 256 KiB within global 256 MiB cap, auto-spilling to APFS `~/devfs/cas/dirty/`).
+   - Per-inode `write_lock` outside `State` lock for concurrent CoW safety.
+   - Monotonic per-directory cookies (`readdir` never skips entries during unlink).
+   - O(1) FIFO-evicting `NegTracker` (cap `262,144 > kern.maxvnodes`) + per-inode causal `bust_seq` so concurrent `StageArtifacts` RPCs wait only on shared ancestors/entries (zero global head-of-line blocking).
 
----
+## 3. Out-of-TCB Components (Untrusted; Cannot Violate L1–L3)
+- **`src/ros/mod.rs` (1,019 LOC)**: `BazelOutputService` gRPC server (`:8981` in extension) + unsandboxed host VFS-coherent proxy (`:8980` in `bazel.fskit --serve`) with causal `BustTracker` and `open(O_CREAT|O_EXCL)` XNU negative-dentry invalidation.
+- **`src/ros/bytestream_fetcher.rs` (272 LOC)**: TLS REv2 `ByteStream/Read` client (BuildBuddy, NativeLink, Buildbarn, EngFlow, mTLS). Every fetched byte is verified by `cas.rs`.
+- **`src/metrics.rs` (593 LOC)**: Lock-free SRE Golden-4 telemetry (`/metrics`, `/healthz`, RAII `RpcGuard`).
+- **`ffi/src/lib.rs` (405 LOC) + `fskit/`**: Thin C-ABI + Swift FSKit V3 adapter (`DevFSVolume.swift` + `HostAppMain.swift`). All `unsafe` is quarantined in `ffi/`.
 
-## 2. Minimal Trusted Computing Base (`src/tcb/` — 2 Files, Zero `unsafe` Rust, 1 Crate: `sha2`)
-
-```text
-BlobId = { sha256: [u8; 32], size: u64 }
-File   = Immutable(BlobId) | Dirty(Arc<Backing>)     // <=256 KiB in RAM; >256 KiB on APFS
-View   = Active { writable: bool } | Frozen | Retired
-```
-
-### Inside TCB (`src/tcb/`)
-1. **`src/tcb/cas.rs`** — Content-Addressed Immutable Blob Store:
-   - `BlobId { sha256, size }` couples digest + size everywhere (B32).
-   - `put_verified` / `put_reader` write unique `O_CREAT|O_EXCL` temp files (B35), `sync_data`, close all writable descriptors (B33), set `0444`, and atomically `rename`.
-   - `contains_verified` validates recovered disk blobs on first touch per session (B34).
-   - `read_slice` uses lock-free `pread(2)` with a bounded 16-FD cache (B37) and verifies every untrusted `Fetcher` response before publication.
-2. **`src/tcb/core.rs`** — Deterministic Virtual Namespace & View State Machine (`FsCore`):
-   - Strictly monotonic, never-reused `InodeId`s; wall-clock timestamps preserving client `SETATTR` mtimes (B16).
-   - `read()` snapshots `Immutable(BlobId)` or `Arc<Backing>` without mutating inode state (eliminates B01/B03/B04).
-   - `with_dirty_file()` acquires per-inode `write_lock` outside `StateLock` (B02/B09); small dirty files (≤256 KiB) stay in RAM (`DirtyStore::Mem`) with zero APFS syscalls and spill transparently to APFS >256 KiB; `truncate(0)` skips upstream fetch completely.
-   - View lifecycle: `project_view` (atomic manifest pre-validation, B30), `stage_file`/`stage_symlink`/`stage_dir` (for Bazel ROS `StageArtifacts`), `stat_path` (for `BatchStat`), `immutable_blob_id` (O(1) `devfs.sha256` xattr), `freeze_view` (`MutationGuard` drain, B05/B06), `harvest_view` (quiescent `All | Declared`, B11/B31/B33/B36), `drop_view` (`Retired` + `Arc` reclamation, B08).
-   - Stable non-reused directory cookies (`by_cookie`, B20); cross-view `rename` returns `EXDEV` (B25); ancestor cycle returns `EINVAL` (B26); hardlinks unsupported (`ENOTSUP`, B29).
-
-### Outside TCB
-- **`src/ros/`**: Bazel 9.3.3 `BazelOutputService` gRPC server + TLS REv2 `ByteStream.Read` fetcher (untrusted — gated by `CasStore::put_verified`).
-- **`ffi/` (`devfs-ffi`)**: Quarantined C-ABI static library bridging `devfs` to Swift (keeping `devfs` `#![forbid(unsafe_code)]`).
-- **`fskit/`**: Native macOS 27.0+ FSKit V3 Swift `DevFSApp.app` + `DevFSExtension.appex`.
-
----
-
-## 3. Locked Invariants
-- **L1 (Content Integrity)**: Every blob served from `CasStore` satisfies `SHA256(bytes) == blob.sha256 && bytes.len() == blob.size`; zero writable aliases.
-- **L2 (Namespace Well-Formedness)**: Rooted acyclic tree; valid names; consistent `parent` & `nlink`; `EXDEV` cross-view; `EINVAL` cycles; stable `readdir` cookies.
-- **L3 (CoW & Concurrency Linearizability)**: Serialized first-writes; zero-fetch `truncate(0)`; reads never resurrect mutated state; `drop_view` reclaims backings after active I/O completes.
-- **L4 (Quiescent Harvest & ROS Soundness)**: `harvest_view` requires `Frozen`; sparse holes hash full logical stream; `StageArtifacts` & `BatchStat` fetch 0 bytes; `devfs.sha256` xattr serves verified digests in O(1).
+## 4. Proven-Necessary Mechanisms (Adversarial Break Justification)
+| Mechanism | Concrete Counterexample if Removed |
+|---|---|
+| `CasStore` SHA-256 + size check + re-verify on restart | Corrupt remote fetch or torn on-disk blob silently poisons builds (B32, B34) |
+| Per-inode `write_lock` + snapshot-on-read | Concurrent CoW loses writes; slow fetch resurrects `truncate(0)` / unlinked files (B01–B04) |
+| `DirtyStore::Mem` (<=256 KiB, 256 MiB global cap) -> APFS spill + startup orphan sweep | Unbounded RAM OOMs on large/many dirty files; dead mounts leak `dirty/` disk space (B08, B36) |
+| Bounded 16-entry CAS FD cache + on-demand `Backing::Disk` open | 400+ open dirty files exhaust `EMFILE` FD limits (B37) |
+| Monotonic `DirData::by_cookie` | Deleting entries during `readdir` skips remaining entries (B20) |
+| `enumerateDirectory` loop until packer full or EOF | Directories with >128 entries silently truncate in FSKit V3 |
+| Unsandboxed host proxy + `open(O_CREAT\|O_EXCL)` + FIFO `NegTracker` (262k) | Non-evicting 131k cap dropped fresh `ENOENT`s -> `not all outputs were created or valid`; sandbox blocks extension from self-busting |
+| Per-inode causal `bust_seq` + `BustTracker` (vs global barrier) | Global barrier caused 471ms p50 / 2.3s p99 HOL stalls; zero barrier races parallel sibling `StageArtifacts` on shared newly-staged parent dir |
+| Concurrent `remoteReadQueue` for non-local reads | Cold BuildBuddy TLS read stalls FSKit XPC queue for all other VFS ops |
+| `com.apple.*` no-op in `setXattr` (never `ENOTSUP`) | Returning `ENOTSUP` triggers XNU `._*` AppleDouble sidecar file explosion |
+| RAII `RpcGuard` with `Drop` | Cancelled Bazel builds permanently leaked `inflight_ros_rpcs` gauge (`166`) |

@@ -372,9 +372,6 @@ impl ProxyMetrics {
         }
     }
 
-    /// Starts an RAII-guarded ROS RPC measurement. Dropping the guard without calling
-    /// `finish()` (e.g. client cancel / Ctrl+C) still decrements `inflight_ros_rpcs`,
-    /// increments `ros_cancelled`, and trips `cancelled_flag()` so blocking helpers abort.
     #[inline]
     pub fn start_rpc(self: &Arc<Self>, method_idx: usize) -> RpcGuard {
         self.inflight_ros_rpcs.fetch_add(1, Ordering::Relaxed);
@@ -388,13 +385,7 @@ impl ProxyMetrics {
     }
 
     #[inline]
-    pub fn begin_rpc(&self) -> Instant {
-        self.inflight_ros_rpcs.fetch_add(1, Ordering::Relaxed);
-        Instant::now()
-    }
-
-    #[inline]
-    pub fn end_rpc(&self, method_idx: usize, t0: Instant, err: Option<&str>) {
+    fn end_rpc(&self, method_idx: usize, t0: Instant, err: Option<&str>) {
         self.inflight_ros_rpcs.fetch_sub(1, Ordering::Relaxed);
         if method_idx < self.ros_rpcs.len() {
             self.ros_rpcs[method_idx].fetch_add(1, Ordering::Relaxed);
