@@ -1,0 +1,5 @@
+target/
+fskit/build/
+.DS_Store
+*.provisionprofile
+*.mobileprovision

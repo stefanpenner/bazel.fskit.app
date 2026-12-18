@@ -1,0 +1,305 @@
+use std::collections::{HashMap, HashSet, VecDeque};
+use std::fmt;
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
+use std::os::unix::fs::{FileExt, PermissionsExt};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use sha2::{Digest, Sha256};
+
+use crate::tcb::core::FsError;
+
+pub const MAX_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB logical cap (B36)
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub struct BlobId {
+    pub sha256: [u8; 32],
+    pub size: u64,
+}
+
+impl BlobId {
+    pub fn from_bytes(data: &[u8]) -> Self {
+        Self {
+            sha256: Sha256::digest(data).into(),
+            size: data.len() as u64,
+        }
+    }
+
+    pub fn hex(&self) -> String {
+        use std::fmt::Write as _;
+        let mut s = String::with_capacity(64);
+        for b in self.sha256 {
+            let _ = write!(&mut s, "{b:02x}");
+        }
+        s
+    }
+}
+
+impl fmt::Debug for BlobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "BlobId({}..:{})", &self.hex()[..12], self.size)
+    }
+}
+
+impl fmt::Display for BlobId {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{}:{}", self.hex(), self.size)
+    }
+}
+
+pub trait Fetcher: Send + Sync {
+    fn fetch(&self, blob: BlobId) -> Result<Vec<u8>, FsError>;
+}
+
+pub struct NoopFetcher;
+impl Fetcher for NoopFetcher {
+    fn fetch(&self, _blob: BlobId) -> Result<Vec<u8>, FsError> {
+        Err(FsError::NotFound)
+    }
+}
+
+const FD_CACHE_CAP: usize = 16; // Bounded read-only CAS FD cache (B37: never leaks FDs).
+
+struct FdCache {
+    order: VecDeque<BlobId>,
+    map: HashMap<BlobId, Arc<File>>,
+}
+
+pub struct CasStore {
+    blobs_dir: PathBuf,
+    tmp_dir: PathBuf,
+    dirty_dir: PathBuf,
+    tmp_seq: AtomicU64,
+    hash_ops: AtomicU64,
+    /// Blobs verified in this session (B34: never trust pre-existing disk paths without check).
+    verified: RwLock<HashSet<BlobId>>,
+    /// Bounded read-only FD cache for immutable CAS blobs to avoid repeated open/close on sequential reads.
+    fd_cache: Mutex<FdCache>,
+}
+
+impl CasStore {
+    pub fn open(root: impl AsRef<Path>) -> Result<Self, FsError> {
+        let root = root.as_ref();
+        let (blobs_dir, tmp_dir, dirty_dir) =
+            (root.join("blobs"), root.join("tmp"), root.join("dirty"));
+        for d in [&blobs_dir, &tmp_dir, &dirty_dir] {
+            fs::create_dir_all(d).map_err(io_err)?;
+        }
+        Ok(Self {
+            blobs_dir,
+            tmp_dir,
+            dirty_dir,
+            tmp_seq: AtomicU64::new(1),
+            hash_ops: AtomicU64::new(0),
+            verified: RwLock::new(HashSet::new()),
+            fd_cache: Mutex::new(FdCache {
+                order: VecDeque::with_capacity(FD_CACHE_CAP),
+                map: HashMap::with_capacity(FD_CACHE_CAP),
+            }),
+        })
+    }
+
+    pub fn dirty_dir(&self) -> &Path {
+        &self.dirty_dir
+    }
+
+    pub fn hash_ops(&self) -> u64 {
+        self.hash_ops.load(Ordering::SeqCst)
+    }
+
+    pub fn blob_path(&self, blob: BlobId) -> PathBuf {
+        let hex = blob.hex();
+        self.blobs_dir.join(&hex[0..2]).join(hex)
+    }
+
+    pub fn put_bytes(&self, data: &[u8]) -> Result<BlobId, FsError> {
+        if (data.len() as u64) > MAX_FILE_SIZE {
+            return Err(FsError::InvalidInput);
+        }
+        self.hash_ops.fetch_add(1, Ordering::SeqCst);
+        let id = BlobId::from_bytes(data);
+        self.write_and_publish(id, data)?;
+        Ok(id)
+    }
+
+    pub fn put_verified(&self, expected: BlobId, data: &[u8]) -> Result<(), FsError> {
+        // B32: Verify BOTH declared size and SHA-256 digest before accepting untrusted bytes.
+        if (data.len() as u64) != expected.size || expected.size > MAX_FILE_SIZE {
+            return Err(FsError::IntegrityMismatch);
+        }
+        self.hash_ops.fetch_add(1, Ordering::SeqCst);
+        if BlobId::from_bytes(data) != expected {
+            return Err(FsError::IntegrityMismatch);
+        }
+        self.write_and_publish(expected, data)
+    }
+
+    pub fn put_reader(&self, reader: &mut dyn Read) -> Result<BlobId, FsError> {
+        self.hash_ops.fetch_add(1, Ordering::SeqCst);
+        let (tmp_path, mut tmp_file) = self.create_unique_tmp()?;
+        let mut hasher = Sha256::new();
+        let mut total = 0u64;
+        let mut buf = [0u8; 65536];
+        let res = loop {
+            match reader.read(&mut buf) {
+                Ok(0) => break tmp_file.sync_data().map_err(io_err),
+                Ok(n) => {
+                    total = match total.checked_add(n as u64) {
+                        Some(v) if v <= MAX_FILE_SIZE => v,
+                        _ => break Err(FsError::InvalidInput),
+                    };
+                    hasher.update(&buf[..n]);
+                    if let Err(e) = tmp_file.write_all(&buf[..n]) {
+                        break Err(io_err(e));
+                    }
+                }
+                Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
+                Err(e) => break Err(io_err(e)),
+            }
+        };
+        drop(tmp_file); // B33: close all writable descriptors before publish
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(e);
+        }
+        let id = BlobId {
+            sha256: hasher.finalize().into(),
+            size: total,
+        };
+        self.publish_closed_tmp(&tmp_path, id)?;
+        Ok(id)
+    }
+
+    pub fn contains_verified(&self, blob: BlobId) -> Result<bool, FsError> {
+        if self.verified.read().unwrap().contains(&blob) {
+            return Ok(true);
+        }
+        let path = self.blob_path(blob);
+        let Ok(mut f) = File::open(&path) else {
+            return Ok(false);
+        };
+        if f.metadata().map_err(io_err)?.len() != blob.size {
+            let _ = remove_corrupt(&path);
+            return Ok(false);
+        }
+        let mut hasher = Sha256::new();
+        let mut buf = [0u8; 65536];
+        loop {
+            let n = f.read(&mut buf).map_err(io_err)?;
+            if n == 0 {
+                break;
+            }
+            hasher.update(&buf[..n]);
+        }
+        if <[u8; 32]>::from(hasher.finalize()) != blob.sha256 {
+            let _ = remove_corrupt(&path);
+            return Ok(false);
+        }
+        self.verified.write().unwrap().insert(blob);
+        Ok(true)
+    }
+
+    pub fn read_slice(
+        &self,
+        blob: BlobId,
+        offset: u64,
+        len: usize,
+        fetcher: &dyn Fetcher,
+    ) -> Result<Vec<u8>, FsError> {
+        if !self.contains_verified(blob)? {
+            let fetched = fetcher.fetch(blob)?;
+            self.put_verified(blob, &fetched)?;
+        }
+        if offset >= blob.size || len == 0 {
+            return Ok(Vec::new());
+        }
+        let avail = (blob.size - offset).min(len as u64) as usize;
+        let f = self.open_cached_blob(blob)?;
+        let mut out = vec![0u8; avail];
+        let mut done = 0usize;
+        while done < avail {
+            let n = f.read_at(&mut out[done..], offset + done as u64).map_err(io_err)?;
+            if n == 0 {
+                return Err(FsError::IntegrityMismatch);
+            }
+            done += n;
+        }
+        Ok(out)
+    }
+
+    fn open_cached_blob(&self, blob: BlobId) -> Result<Arc<File>, FsError> {
+        if let Some(f) = self.fd_cache.lock().unwrap().map.get(&blob) {
+            return Ok(Arc::clone(f));
+        }
+        let opened = Arc::new(File::open(self.blob_path(blob)).map_err(io_err)?);
+        let mut cache = self.fd_cache.lock().unwrap();
+        if !cache.map.contains_key(&blob) {
+            if cache.order.len() >= FD_CACHE_CAP {
+                if let Some(evict) = cache.order.pop_front() {
+                    cache.map.remove(&evict);
+                }
+            }
+            cache.order.push_back(blob);
+            cache.map.insert(blob, Arc::clone(&opened));
+        }
+        Ok(opened)
+    }
+
+    fn write_and_publish(&self, id: BlobId, data: &[u8]) -> Result<(), FsError> {
+        if self.contains_verified(id)? {
+            return Ok(());
+        }
+        let (tmp_path, mut tmp_file) = self.create_unique_tmp()?;
+        let res = tmp_file.write_all(data).and_then(|()| tmp_file.sync_data());
+        drop(tmp_file); // B33: zero writable aliases
+        if let Err(e) = res {
+            let _ = fs::remove_file(&tmp_path);
+            return Err(io_err(e));
+        }
+        self.publish_closed_tmp(&tmp_path, id)
+    }
+
+    fn create_unique_tmp(&self) -> Result<(PathBuf, File), FsError> {
+        // B35: O_CREAT | O_EXCL with collision retry in private tmp dir.
+        let pid = std::process::id();
+        for _ in 0..128 {
+            let seq = self.tmp_seq.fetch_add(1, Ordering::Relaxed);
+            let path = self.tmp_dir.join(format!("t_{pid}_{seq}"));
+            match OpenOptions::new().write(true).create_new(true).open(&path) {
+                Ok(f) => return Ok((path, f)),
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+                Err(e) => return Err(io_err(e)),
+            }
+        }
+        Err(FsError::Io("failed to allocate unique temp file".into()))
+    }
+
+    fn publish_closed_tmp(&self, tmp_path: &Path, id: BlobId) -> Result<(), FsError> {
+        let dst = self.blob_path(id);
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent).map_err(io_err)?;
+        }
+        let _ = fs::set_permissions(tmp_path, fs::Permissions::from_mode(0o444));
+        if dst.exists() && self.contains_verified(id)? {
+            let _ = fs::remove_file(tmp_path);
+            return Ok(());
+        }
+        fs::rename(tmp_path, &dst).map_err(|e| {
+            let _ = fs::remove_file(tmp_path);
+            io_err(e)
+        })?;
+        self.verified.write().unwrap().insert(id);
+        Ok(())
+    }
+}
+
+fn remove_corrupt(path: &Path) -> io::Result<()> {
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o644));
+    fs::remove_file(path)
+}
+
+pub(crate) fn io_err(e: io::Error) -> FsError {
+    FsError::Io(e.to_string())
+}

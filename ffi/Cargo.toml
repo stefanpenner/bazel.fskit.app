@@ -1,0 +1,14 @@
+[package]
+name = "devfs-ffi"
+version = "0.1.0"
+edition = "2024"
+description = "Thin C-ABI bridge exposing devfs::tcb to Apple FSKit (Swift)"
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+devfs = { path = ".." }
+
+[profile.release]
+strip = "none"
