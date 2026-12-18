@@ -3,6 +3,11 @@ startup --unix_digest_hash_attribute_name=devfs.sha256
 build --experimental_remote_output_service=grpc://127.0.0.1:8980
 build --experimental_remote_output_service_output_path_prefix=/Users/<YOUR_USER>/.bazel/mnt
 
+# Recommended for large repos / multi-worktree fleets: avoids materializing 20k+ symlink
+# runfiles trees on `bazel build` (and keeps macOS kern.num_vnodes well below 263,168).
+# `bazel run` and `bazel test` still materialize runfiles on demand.
+build --nobuild_runfile_links
+
 # Single-flag opt-outs (for offline builds or repos without a remote cache)
 build:offline --experimental_remote_output_service=
 build:apfs --experimental_remote_output_service=

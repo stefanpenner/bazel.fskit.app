@@ -488,6 +488,15 @@ struct DevFSHostApp {
         return nil
     }
 
+    private static func sysctlInt32(_ name: String) -> Int32? {
+        var val: Int32 = 0
+        var size = MemoryLayout<Int32>.size
+        if sysctlbyname(name, &val, &size, nil, 0) == 0 {
+            return val
+        }
+        return nil
+    }
+
     private static func liveProcessRSSBytes() -> (ext: Double, host: Double) {
         let p = Process()
         p.executableURL = URL(fileURLWithPath: "/bin/ps")
@@ -616,5 +625,10 @@ struct DevFSHostApp {
         print("  Dirty RAM buffer   : \(fmtBytes(dirtyMem)) / \(fmtBytes(dirtyCap)) (\(String(format: "%.1f%%", dirtyMem / dirtyCap * 100.0))) | spilled_files=\(dirtyDiskFiles) (spills=\(dirtySpills))")
         print("  Process RSS        : extension=\(fmtBytes(rss.ext)), host_proxy=\(fmtBytes(rss.host))")
         print("  Neg-dentry table   : \(negTracked) / \(UInt64(negCap)) (\(String(format: "%.1f%%", Double(negTracked) / negCap * 100.0))) | fifo_evicted=\(negEvicted)")
+        if let numV = sysctlInt32("kern.num_vnodes"), let maxV = sysctlInt32("kern.maxvnodes"), maxV > 0 {
+            let pct = Double(numV) / Double(maxV) * 100.0
+            let warn = pct >= 95.0 ? "  [FULL: slows FSKit 6x; use --nobuild_runfile_links or raise kern.maxvnodes]" : ""
+            print(String(format: "  XNU vnodes (OS)    : %d / %d (%.1f%%)%@", numV, maxV, pct, warn))
+        }
     }
 }

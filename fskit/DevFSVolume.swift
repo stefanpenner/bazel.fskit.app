@@ -154,6 +154,8 @@ public final class DevFSVolume: FSVolume,
         attrs.modifyTime = timespec(tv_sec: Int(a.mtime_sec), tv_nsec: Int(a.mtime_nsec))
         attrs.changeTime = ct
         attrs.birthTime = ct
+        attrs.addedTime = ct
+        attrs.backupTime = timespec(tv_sec: 0, tv_nsec: 0)
         return attrs
     }
 

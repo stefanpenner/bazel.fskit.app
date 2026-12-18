@@ -863,29 +863,37 @@ fn bust_neg_entry(view_root: &Path, rel_path: &Path) -> i32 {
     let is_dir = raw.ends_with('/');
     let trimmed = raw.trim_end_matches('/');
     let full = view_root.join(trimmed);
-    let rc = if is_dir {
-        match std::fs::create_dir(&full) {
+    if is_dir {
+        let rc = match std::fs::create_dir(&full) {
             Ok(()) => { let _ = std::fs::remove_dir(&full); 0 }
             Err(e) => e.raw_os_error().unwrap_or(-1),
-        }
-    } else {
-        match std::fs::OpenOptions::new().write(true).create_new(true).open(&full) {
-            Ok(f) => { drop(f); let _ = std::fs::remove_file(&full); 0 }
-            Err(e) => e.raw_os_error().unwrap_or(-1),
-        }
-    };
-    // ALWAYS verify & populate XNU's positive namecache after EEXIST: on macOS 27 FSKit V3,
-    // mkdir/open(O_CREAT|O_EXCL) returning EEXIST can leave a stale negative dentry on rebuilt
-    // tree-artifact directories until lstat (or the alternate create primitive) confirms it.
-    if let Err(e) = std::fs::symlink_metadata(&full)
-        && e.raw_os_error() == Some(2)
-    {
-        if is_dir {
+        };
+        // ALWAYS verify & populate XNU's positive namecache on directories: on macOS 27 FSKit V3,
+        // mkdir returning EEXIST can leave a stale negative dentry on rebuilt declare_directory
+        // tree artifacts until lstat (or open+lstat) confirms it.
+        if let Err(e) = std::fs::symlink_metadata(&full)
+            && e.raw_os_error() == Some(2)
+        {
             if let Ok(f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&full) {
                 drop(f);
                 let _ = std::fs::remove_file(&full);
             }
-        } else if std::fs::create_dir(&full).is_ok() {
+            let _ = std::fs::symlink_metadata(&full);
+        }
+        return rc;
+    }
+    // 1-syscall regular-file bust: O_CREAT|O_EXCL returning EEXIST (17) purges XNU's negative
+    // dentry in one round-trip; only fall back to lstat+mkdir on unexpected errno.
+    let rc = match std::fs::OpenOptions::new().write(true).create_new(true).open(&full) {
+        Ok(f) => { drop(f); let _ = std::fs::remove_file(&full); 0 }
+        Err(e) => e.raw_os_error().unwrap_or(-1),
+    };
+    if rc != 17
+        && rc != 0
+        && let Err(e) = std::fs::symlink_metadata(&full)
+        && e.raw_os_error() == Some(2)
+    {
+        if std::fs::create_dir(&full).is_ok() {
             let _ = std::fs::remove_dir(&full);
         }
         let _ = std::fs::symlink_metadata(&full);

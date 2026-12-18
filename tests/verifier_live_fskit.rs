@@ -206,6 +206,36 @@ fn live_fskit_tree_neg_dentry_0555_large_batch_and_readdir_delete() {
             assert_eq!(sub_entries, 2, "iter {iter}: rebuilt tree_out/sub missing entries");
         }
 
+        // 4c. 20x forced regular-file delete -> ENOENT -> re-stage (verifies 1-syscall O_CREAT|O_EXCL file bust).
+        let rebuilt_file = view_root.join("rebuild_parent/rebuilt.rlib");
+        for iter in 0..20 {
+            if rebuilt_file.exists() {
+                fs::remove_file(&rebuilt_file).unwrap();
+            }
+            assert!(fs::symlink_metadata(&rebuilt_file).is_err(), "iter {iter}: expected ENOENT after unlink");
+            let expected_blob = if iter % 2 == 0 { blob1 } else { blob2 };
+            grpc.ready().await.unwrap();
+            let r: StageArtifactsResponse = grpc
+                .unary(
+                    tonic::Request::new(StageArtifactsRequest {
+                        build_id: format!("{ob_id}-b1"),
+                        artifacts: vec![StageArtifact {
+                            path: "rebuild_parent/rebuilt.rlib".into(),
+                            locator: Some(blob_to_locator_any(expected_blob)),
+                        }],
+                    }),
+                    PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StageArtifacts"),
+                    ProstCodec::<StageArtifactsRequest, StageArtifactsResponse>::default(),
+                )
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(r.responses[0].status.as_ref().unwrap().code, 0);
+            let meta = fs::symlink_metadata(&rebuilt_file)
+                .unwrap_or_else(|e| panic!("iter {iter}: rebuilt regular file hit stale ENOENT: {e}"));
+            assert_eq!(meta.len(), expected_blob.size);
+        }
+
         // 5. Cleanup via VFS + FinalizeBuild + Clean
         let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
         fs::remove_dir_all(&batch_dir).unwrap();
