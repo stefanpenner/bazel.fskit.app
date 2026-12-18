@@ -15,7 +15,7 @@ Total TCB: **~1,373 LOC** across two files:
    - Per-inode `write_lock` outside `State` lock for concurrent CoW safety.
    - Monotonic per-directory cookies (`readdir` embeds `Attr` directly, eliminating N+1 lock amplification).
    - 1-bit `dirty_between_builds` tracker powering `StartBuildResponse.initial_output_path_contents` (sound incremental scan skip).
-3. **`src/tcb/neg.rs` (52 LOC)** — Isolated O(1) FIFO-evicting `NegTracker` (cap `262,144 > kern.maxvnodes`) + per-inode causal `bust_seq` so concurrent `StageArtifacts` RPCs wait only on shared ancestors/entries (zero global head-of-line blocking).
+3. **`src/tcb/neg.rs` (52 LOC)** — Isolated O(1) FIFO-evicting `NegTracker` (cap `524,288 > kern.maxvnodes` across multi-worktree fleets) + per-inode causal `bust_seq` so concurrent `StageArtifacts` RPCs wait only on shared ancestors/entries (zero global head-of-line blocking), tagging directory hits with trailing `/` for 1-syscall `mkdir` busting.
 
 ## 3. Out-of-TCB Components (Untrusted; Cannot Violate L1–L3)
 - **`src/ros/mod.rs` (1,207 LOC)**: `BazelOutputService` gRPC server (`:8981`, incl. `InitialOutputPathContents`, raw-bytes `ReTreeRaw` hashing, and `__TakeBustBatch` ticket RPC for >4 KB bust batches) + unsandboxed host proxy (`:8980`) with causal `BustTracker`, level-parallelized neg-busts, and `bust_sem = 64`.
@@ -32,7 +32,7 @@ Total TCB: **~1,373 LOC** across two files:
 | Bounded 16-entry CAS FD cache + on-demand `Backing::Disk` open | 400+ open dirty files exhaust `EMFILE` FD limits (B37) |
 | Monotonic `DirData::by_cookie` | Deleting entries during `readdir` skips remaining entries (B20) |
 | `enumerateDirectory` loop until packer full or EOF | Directories with >128 entries silently truncate in FSKit V3 |
-| Unsandboxed host proxy + `open(O_CREAT\|O_EXCL)` + FIFO `NegTracker` (262k) | Non-evicting 131k cap dropped fresh `ENOENT`s -> `not all outputs were created or valid`; sandbox blocks extension from self-busting |
+| Unsandboxed host proxy + 1-syscall `mkdir`/`open(O_CREAT\|O_EXCL)` + FIFO `NegTracker` (524k) | Non-evicting 131k cap dropped fresh `ENOENT`s -> `not all outputs were created or valid`; sandbox blocks extension from self-busting |
 | Per-inode causal `bust_seq` + `BustTracker` (vs global barrier) | Global barrier caused 471ms p50 / 2.3s p99 HOL stalls; zero barrier races parallel sibling `StageArtifacts` on shared newly-staged parent dir |
 | Concurrent `remoteReadQueue` for non-local reads | Cold BuildBuddy TLS read stalls FSKit XPC queue for all other VFS ops |
 | `com.apple.*` no-op in `setXattr` (never `ENOTSUP`) | Returning `ENOTSUP` triggers XNU `._*` AppleDouble sidecar file explosion |

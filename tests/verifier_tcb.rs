@@ -574,7 +574,7 @@ fn causal_bust_deps_linearize_shared_ancestors_without_global_hol() {
     core.mkdir(vdir, b"sub", 0o755).unwrap();
     core.rmdir(vdir, b"sub").unwrap();
     let out4 = core.stage_file_tracked(vid, b"sub/a.o", b1, false).unwrap();
-    assert_eq!(out4.neg_hits, vec![(3, b"sub".to_vec())]);
+    assert_eq!(out4.neg_hits, vec![(3, b"sub/".to_vec())]);
     let out5 = core.stage_file_tracked(vid, b"sub/b.o", b2, false).unwrap();
     assert!(out5.neg_hits.is_empty());
     assert_eq!(out5.wait_seqs, vec![3]);

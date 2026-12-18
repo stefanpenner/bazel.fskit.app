@@ -5,7 +5,7 @@ use std::collections::{HashSet, VecDeque};
 
 use crate::tcb::core::InodeId;
 
-pub const NEG_ENTRIES_CAP: usize = 262_144; // > kern.maxvnodes; FIFO-evicting so fresh ENOENTs are never dropped.
+pub const NEG_ENTRIES_CAP: usize = 524_288; // > kern.maxvnodes across multi-worktree fleets; FIFO-evicting so fresh ENOENTs are never dropped.
 
 pub(crate) struct NegTracker {
     set: HashSet<(InodeId, Vec<u8>)>,

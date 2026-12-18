@@ -103,12 +103,20 @@ rm -rf "$STAGE_APP"
 echo "==> Restarting LaunchAgent gui/$(id -u)/app.fskit.bazel..."
 launchctl kickstart -k "gui/$(id -u)/app.fskit.bazel" || open "$APP_DST"
 
-sleep 2
-if mount | grep -q "bazelfs"; then
-  echo "OK: bazelfs mounted and healthy."
-  mount | grep "bazelfs"
-else
-  echo "WARNING: bazelfs is not mounted yet. Check $HOME/.bazel/logs/host.stderr.log" >&2
-  echo "If macOS disabled the extension, re-enable in: System Settings -> General -> Login Items & Extensions -> By Category -> File System Extensions -> (i)" >&2
-  exit 2
-fi
+# When DevFSExtension.appex is replaced in place while mounted, fskitd briefly recycles
+# the old extension (returning Resource busy for ~1s). Retry kickstart once if needed.
+for attempt in 1 2; do
+  sleep 2
+  if mount | grep -q "bazelfs" && curl -fsS http://127.0.0.1:9108/healthz >/dev/null 2>&1; then
+    echo "OK: bazelfs mounted and healthy."
+    mount | grep "bazelfs"
+    exit 0
+  fi
+  if [[ "$attempt" == "1" ]]; then
+    launchctl kickstart -k "gui/$(id -u)/app.fskit.bazel" 2>/dev/null || true
+  fi
+done
+
+echo "WARNING: bazelfs is not mounted yet. Check $HOME/.bazel/logs/host.stderr.log" >&2
+echo "If macOS disabled the extension, re-enable in: System Settings -> General -> Login Items & Extensions -> By Category -> File System Extensions -> (i)" >&2
+exit 2

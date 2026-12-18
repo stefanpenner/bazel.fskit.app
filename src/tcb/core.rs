@@ -585,7 +585,10 @@ impl FsCore {
         if st.neg_entries.remove(&(parent, comp.to_vec())) {
             let seq = st.alloc_bust_seq();
             dir.bust_seq = seq;
-            neg_hits.push((seq, cur_rel.to_vec()));
+            let mut dir_rel = Vec::with_capacity(cur_rel.len() + 1);
+            dir_rel.extend_from_slice(cur_rel);
+            dir_rel.push(b'/');
+            neg_hits.push((seq, dir_rel));
         }
         st.attach_child(parent, comp.to_vec(), dir, true, now);
         Ok(sub)

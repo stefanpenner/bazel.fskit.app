@@ -859,15 +859,29 @@ impl RosVfsProxy {
 }
 
 fn bust_neg_entry(view_root: &Path, rel_path: &Path) -> i32 {
-    let full = view_root.join(rel_path);
+    let raw = rel_path.to_string_lossy();
+    let is_dir = raw.ends_with('/');
+    let trimmed = raw.trim_end_matches('/');
+    let full = view_root.join(trimmed);
+    if is_dir {
+        // 1-syscall directory negative-dentry bust: mkdir returning EEXIST purges XNU's negative dentry directly.
+        let rc = match std::fs::create_dir(&full) {
+            Ok(()) => { let _ = std::fs::remove_dir(&full); 0 }
+            Err(e) => e.raw_os_error().unwrap_or(-1),
+        };
+        if rc != 17 && rc != 0 {
+            let _ = std::fs::symlink_metadata(&full);
+        }
+        return rc;
+    }
+    // 1-syscall file negative-dentry bust: O_CREAT|O_EXCL returning EEXIST purges XNU's negative dentry directly.
     let rc = match std::fs::OpenOptions::new().write(true).create_new(true).open(&full) {
         Ok(f) => { drop(f); let _ = std::fs::remove_file(&full); 0 }
         Err(e) => e.raw_os_error().unwrap_or(-1),
     };
-    // Verify & populate XNU's positive namecache after purging the negative dentry;
-    // if lstat still hits ENOENT (e.g. directory negative dentry surviving file create EEXIST),
-    // force a directory-create lookup and re-stat.
-    if let Err(e) = std::fs::symlink_metadata(&full)
+    if rc != 17
+        && rc != 0
+        && let Err(e) = std::fs::symlink_metadata(&full)
         && e.raw_os_error() == Some(2)
     {
         if std::fs::create_dir(&full).is_ok() {
@@ -1005,7 +1019,7 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
                             if inval.len() < 4 {
                                 for (_, rel_path) in &inval { run_one(rel_path); }
                             } else {
-                                // Bust level-by-level (shallowest ancestors first), parallelizing sibling paths!
+                                // Bust level-by-level (shallowest ancestors first), parallelizing sibling paths.
                                 let mut by_depth: std::collections::BTreeMap<usize, Vec<&Path>> = std::collections::BTreeMap::new();
                                 for (_, p) in &inval {
                                     by_depth.entry(p.components().count()).or_default().push(p.as_path());

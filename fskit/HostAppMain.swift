@@ -32,6 +32,148 @@ private final class SparkleDelegate: NSObject, SPUUpdaterDelegate {
     }
 }
 
+@MainActor
+private final class MenuBarController: NSObject, NSMenuDelegate {
+    private let statusItem: NSStatusItem
+    private let menu = NSMenu()
+    private let mountRoot: String
+    private let listenPort: UInt16
+    private let metricsPort: UInt16
+    private let updater: SPUStandardUpdaterController?
+
+    private let headerItem = NSMenuItem(title: "bazel.fskit.app", action: nil, keyEquivalent: "")
+    private let mountInfoItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+    private let netItem = NSMenuItem(title: "Network avoided: —", action: nil, keyEquivalent: "")
+    private let casItem = NSMenuItem(title: "CAS: —", action: nil, keyEquivalent: "")
+    private let healthItem = NSMenuItem(title: "Views: —", action: nil, keyEquivalent: "")
+
+    init(mountRoot: String, listenPort: UInt16, metricsPort: UInt16, updater: SPUStandardUpdaterController?) {
+        self.mountRoot = mountRoot
+        self.listenPort = listenPort
+        self.metricsPort = metricsPort
+        self.updater = updater
+        self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+        super.init()
+
+        if let btn = statusItem.button {
+            let sym = NSImage(systemSymbolName: "externaldrive.connected.to.line.below", accessibilityDescription: "bazel.fskit.app")
+                ?? NSImage(systemSymbolName: "internaldrive", accessibilityDescription: "bazel.fskit.app")
+            sym?.isTemplate = true
+            btn.image = sym
+            btn.toolTip = "bazel.fskit.app — \(mountRoot)"
+        }
+
+        menu.delegate = self
+        headerItem.isEnabled = false
+        mountInfoItem.isEnabled = false
+        mountInfoItem.title = "Mount: \(mountRoot)"
+        netItem.isEnabled = false
+        casItem.isEnabled = false
+        healthItem.isEnabled = false
+
+        menu.addItem(headerItem)
+        menu.addItem(mountInfoItem)
+        menu.addItem(netItem)
+        menu.addItem(casItem)
+        menu.addItem(healthItem)
+        menu.addItem(.separator())
+
+        let openMount = NSMenuItem(title: "Open Mount Folder", action: #selector(openMountFolder), keyEquivalent: "o")
+        openMount.target = self
+        menu.addItem(openMount)
+
+        let openProm = NSMenuItem(title: "Open Prometheus Metrics (:\(metricsPort))", action: #selector(openPrometheus), keyEquivalent: "m")
+        openProm.target = self
+        menu.addItem(openProm)
+
+        let copyRc = NSMenuItem(title: "Copy ~/.bazelrc Snippet", action: #selector(copyBazelrc), keyEquivalent: "c")
+        copyRc.target = self
+        menu.addItem(copyRc)
+
+        menu.addItem(.separator())
+        if updater != nil {
+            let checkUpd = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "u")
+            checkUpd.target = self
+            menu.addItem(checkUpd)
+        }
+
+        let restartItem = NSMenuItem(title: "Restart Proxy", action: #selector(restartProxy), keyEquivalent: "r")
+        restartItem.target = self
+        menu.addItem(restartItem)
+
+        statusItem.menu = menu
+    }
+
+    func menuWillOpen(_ menu: NSMenu) {
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3"
+        guard let body = DevFSHostApp.fetchMetrics(port: metricsPort, path: "/metrics") else {
+            headerItem.title = "bazel.fskit.app v\(ver)  [OFFLINE]"
+            netItem.title = "Metrics unreachable on :\(metricsPort)"
+            casItem.title = ""
+            healthItem.title = ""
+            return
+        }
+        let lines = body.components(separatedBy: .newlines)
+        let stagedBytes = DevFSHostApp.parseMetricValue(lines, name: "bazelfs_ros_staged_bytes_total")
+        let netBytes = DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_network_fetch_bytes_total")
+        let casLocal = DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_reads_total", labelMatch: "source=\"local\"")
+        let casRemote = DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_reads_total", labelMatch: "source=\"remote\"")
+        let casBlobs = UInt64(DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_blobs"))
+        let casBytes = DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_disk_bytes")
+        let casCap = DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_max_bytes")
+        let views = UInt64(DevFSHostApp.parseMetricValue(lines, name: "bazelfs_active_views"))
+        let errs = UInt64(
+            DevFSHostApp.sumMetric(lines, name: "bazelfs_vfs_errors_total")
+                + DevFSHostApp.sumMetric(lines, name: "bazelfs_ros_errors_total")
+                + DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_fetch_errors_total")
+                + DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_integrity_mismatches_total")
+        )
+        let statusTag = errs == 0 ? "OK" : "DEGRADED"
+        headerItem.title = "bazel.fskit.app v\(ver)  [\(statusTag)]"
+        if stagedBytes > 0 {
+            let avoided = max(0.0, stagedBytes - netBytes)
+            let pct = (avoided / stagedBytes) * 100.0
+            netItem.title = String(format: "Network avoided: %.1f%% (%@)", pct, DevFSHostApp.fmtBytes(avoided))
+        } else {
+            netItem.title = "Network avoided: waiting for first build"
+        }
+        let totalReads = casLocal + casRemote
+        let hitPct = totalReads > 0 ? (casLocal / totalReads) * 100.0 : 100.0
+        let capStr = casCap > 0 ? " / \(DevFSHostApp.fmtBytes(casCap))" : ""
+        casItem.title = String(format: "CAS: %llu blobs (%@%@) • %.1f%% local hit", casBlobs, DevFSHostApp.fmtBytes(casBytes), capStr, hitPct)
+        healthItem.title = "Active views: \(views) • Errors: \(errs)"
+    }
+
+    @objc private func openMountFolder() {
+        NSWorkspace.shared.open(URL(fileURLWithPath: mountRoot))
+    }
+
+    @objc private func openPrometheus() {
+        if let url = URL(string: "http://127.0.0.1:\(metricsPort)/metrics") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    @objc private func copyBazelrc() {
+        let snippet = """
+        startup --unix_digest_hash_attribute_name=devfs.sha256
+        build --experimental_remote_output_service=grpc://127.0.0.1:\(listenPort)
+        build --experimental_remote_output_service_output_path_prefix=\(mountRoot)
+        """
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(snippet, forType: .string)
+    }
+
+    @objc private func checkForUpdates() {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        updater?.checkForUpdates(nil)
+    }
+
+    @objc private func restartProxy() {
+        NSApplication.shared.terminate(nil)
+    }
+}
+
 private struct HostJsonConfig: Decodable {
     var mount_root: String?
     var cas_root: String?
@@ -167,15 +309,22 @@ struct DevFSHostApp {
         }
 
         fputs("bazel.fskit.app: serving ROS on 127.0.0.1:\(listenPort) -> 127.0.0.1:\(upstreamPort), Prometheus on http://127.0.0.1:\(metricsPort)/metrics (mnt=\(mountRoot))\n", stderr)
-        if env["BAZELFS_NO_AUTO_UPDATE"] != "1"
+        let enableUpdater = env["BAZELFS_NO_AUTO_UPDATE"] != "1"
             && Bundle.main.object(forInfoDictionaryKey: "SUFeedURL") != nil
-        {
+        let enableMenuBar = env["BAZELFS_NO_MENUBAR"] != "1"
+        if enableUpdater || enableMenuBar {
             Thread.detachNewThread {
                 let rc = devfs_run_ros_proxy(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort)
                 exit(rc)
             }
             MainActor.assumeIsolated {
-                runBackgroundUpdaterLoop()
+                runBackgroundAppLoop(
+                    mountRoot: mountRoot,
+                    listenPort: listenPort,
+                    metricsPort: metricsPort,
+                    enableUpdater: enableUpdater,
+                    enableMenuBar: enableMenuBar
+                )
             }
         } else {
             let rc = devfs_run_ros_proxy(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort)
@@ -203,21 +352,35 @@ struct DevFSHostApp {
     }
 
     @MainActor
-    private static func runBackgroundUpdaterLoop() {
+    private static func runBackgroundAppLoop(
+        mountRoot: String,
+        listenPort: UInt16,
+        metricsPort: UInt16,
+        enableUpdater: Bool,
+        enableMenuBar: Bool
+    ) {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
-        let delegate = SparkleDelegate(exitOnFinish: false, managedByLaunchd: true)
-        let controller = SPUStandardUpdaterController(
-            startingUpdater: true,
-            updaterDelegate: delegate,
-            userDriverDelegate: nil
-        )
-        withExtendedLifetime((delegate, controller)) {
+        var delegate: SparkleDelegate? = nil
+        var controller: SPUStandardUpdaterController? = nil
+        if enableUpdater {
+            let d = SparkleDelegate(exitOnFinish: false, managedByLaunchd: true)
+            delegate = d
+            controller = SPUStandardUpdaterController(
+                startingUpdater: true,
+                updaterDelegate: d,
+                userDriverDelegate: nil
+            )
+        }
+        let menuBar = enableMenuBar
+            ? MenuBarController(mountRoot: mountRoot, listenPort: listenPort, metricsPort: metricsPort, updater: controller)
+            : nil
+        withExtendedLifetime((delegate, controller, menuBar)) {
             app.run()
         }
     }
 
-    private static func fetchMetrics(port: UInt16, path: String) -> String? {
+    fileprivate static func fetchMetrics(port: UInt16, path: String) -> String? {
         guard let url = URL(string: "http://127.0.0.1:\(port)\(path)") else { return nil }
         let sem = DispatchSemaphore(value: 0)
         var result: String?
@@ -232,7 +395,7 @@ struct DevFSHostApp {
         return result
     }
 
-    private static func parseMetricValue(_ lines: [String], name: String, labelMatch: String? = nil) -> Double {
+    fileprivate static func parseMetricValue(_ lines: [String], name: String, labelMatch: String? = nil) -> Double {
         for line in lines where !line.hasPrefix("#") && !line.isEmpty {
             if let lm = labelMatch {
                 if line.hasPrefix("\(name){") && line.contains(lm) {
@@ -249,7 +412,7 @@ struct DevFSHostApp {
         return 0
     }
 
-    private static func sumMetric(_ lines: [String], name: String) -> Double {
+    fileprivate static func sumMetric(_ lines: [String], name: String) -> Double {
         var total = 0.0
         for line in lines where !line.hasPrefix("#") {
             if line.hasPrefix("\(name){") || line.hasPrefix("\(name) ") {
@@ -297,7 +460,7 @@ struct DevFSHostApp {
         return (quantile(0.50), quantile(0.90), quantile(0.99), UInt64(totalCount))
     }
 
-    private static func fmtBytes(_ b: Double) -> String {
+    fileprivate static func fmtBytes(_ b: Double) -> String {
         if b >= 1024 * 1024 * 1024 { return String(format: "%.2f GiB", b / (1024 * 1024 * 1024)) }
         if b >= 1024 * 1024 { return String(format: "%.1f MiB", b / (1024 * 1024)) }
         if b >= 1024 { return String(format: "%.1f KiB", b / 1024) }

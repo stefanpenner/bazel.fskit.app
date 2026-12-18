@@ -12,7 +12,7 @@ The entire Trusted Computing Base (`src/tcb/`) is **1,373 LOC** of 100% safe Rus
    - `contains_verified` / `read_slice`: never trusts disk path existence across restarts without verifying SHA-256 + size; bounded 16-FD read-only cache.
 
 2. **`src/tcb/core.rs` (1,072 LOC) + `src/tcb/neg.rs` (52 LOC, ~7 min)**
-   - `NegTracker` (O(1) FIFO-evicting, cap `262,144 > kern.maxvnodes`).
+   - `NegTracker` (O(1) FIFO-evicting, cap `524,288 > kern.maxvnodes`).
    - `DirtyBudget` + `Backing` (`Mem` <= 256 KiB / 256 MiB global cap -> APFS `Disk` spill; `Drop` unlinks immediately).
    - `create_view` / `drop_view` (reclaims dirty backings outside lock).
    - `stage_entry` / `ensure_stage_dir` (assigns per-inode `bust_seq`, collects exact ancestor/entry `wait_seqs` — zero global head-of-line blocking).

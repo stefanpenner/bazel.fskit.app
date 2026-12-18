@@ -36,15 +36,19 @@ If you run Bazel on macOS with a remote cache or RBE—especially with multiple 
 | Multi-worktree `bazel-out/` disk (~17 worktrees) | **57 GB** (accumulated) | **65–284 MB** shared CAS (~200–650× less) |
 | Multi-crate build (`starlift-cli` + `analysis` + `facts`, 1,980 files / 924 MiB logical) | **142 MB** written per worktree | **15 MB** fetched (65 MB after running the 50 MB CLI binary); **0 B** on other worktrees |
 | Network bytes fetched for untouched outputs | All toplevel outputs downloaded per worktree | **0 B** |
-| Incremental edit → rebuild → test | ~1.6 s | **1.59 s** |
-| Clean 1,264-action remote-cache build (`--disk_cache=`) | **10.1 s** | **15.9 s** |
+| Incremental edit → rebuild → test (`InitialOutputPathContents`) | ~1.6 s | **1.36–1.55 s** |
+| Clean 542-action remote-cache build (`starlift-analysis`, `--disk_cache=`) | **21.4 s** (`CP 2.3 s`) | **30.7 s** (`CP 5.0 s`; **7.3 s** warm analysis) |
+| Clean 1,476-action build with 20,835-symlink `ring` runfiles tree (`--disk_cache=`) | **21.5–26.6 s** (`CP 4.2–5.5 s`) | **39.1–55.6 s** (`CP 22.1–26.6 s`, `13.5 s` in 20k symlinks) |
+| Live multi-worktree fleet (4–9 concurrent worktrees, 158k–799k staged files) | Full APFS copies per worktree | **99.8–100% network avoided** (`61–328 GiB`), **0 errors**, `0.01 ms` p50 lookup |
 | AppleDouble `._*` sidecar files | 0 | **0** |
 
 **Why the disk footprint drops by orders of magnitude (no compression):** blobs in `~/.bazel/cas/blobs/` are stored raw/uncompressed so `pread()` stays zero-copy through macOS's unified buffer cache. The reduction is purely **(1) lazy hydration**—remote outputs that no local process ever reads stay as ~1 KB metadata pointers in RAM (0 bytes on disk)—multiplied by **(2) cross-worktree SHA-256 deduplication** across all ~17 worktrees. *(Note: the 57 GB APFS baseline was accumulated across weeks of building many targets; `~/.bazel/cas/blobs/` starts at ~65–284 MB and grows only as unique blobs are actually read.)*
 
 ### Honest trade-offs & what's still missing
 
-- **Cold clean builds are currently ~5.8s slower than APFS on 1,264 actions** (`15.9s` vs `10.1s`). FSKit V3 does not yet expose a kernel directory-entry invalidation call for out-of-band gRPC mutations, so the host proxy invalidates XNU's negative namecache with `open(O_CREAT|O_EXCL)` on paths Bazel previously probed as `ENOENT`.
+- **Cold clean builds are slower than APFS** for two measured FSKit V3 physics reasons:
+  1. **Massive runfiles symlink trees inside `bazel-out/`**: FSKit V3 incurs ~`360 µs`/op kernel↔XPC round-trip on single-threaded `symlink()` calls (vs ~`75 µs` in-kernel APFS). In `sc-rs`, `crates__ring/_bs_.runfiles` creates **20,835 symlinks** (zig toolchain), accounting for **~13.5 s** on FSKit vs **1.6 s** on APFS (`--nobuild_runfile_links` avoids materializing unused runfiles trees).
+  2. **XNU negative-dentry busting**: FSKit V3 does not yet expose a kernel directory-entry invalidation API for out-of-band gRPC mutations, so the host proxy busts XNU negative dentries with a 1-syscall `mkdir` (dirs) or `open(O_CREAT|O_EXCL)` (files) on paths Bazel probed as `ENOENT` before `StageArtifacts`. On normal builds without 20k-symlink runfiles trees (`542` actions), this adds ~`2.8 s` to the critical path while avoiding **100%** of remote-cache downloads.
 - **Requires a remote cache or RBE endpoint.** Bazel rejects `--experimental_remote_output_service` if both `--remote_cache` and `--remote_executor` are empty—repos without a remote cache (or `--config=offline`) must pass `--config=apfs` (or clear the flag in their repo `.bazelrc`).
 - **Single remote-cache config per mount (`~/.bazel/cas/config.json`).** Works out of the box with any REv2 `ByteStream/Read` server—**BuildBuddy**, **NativeLink**, **Buildbarn**, **EngFlow**, `bazel-remote`—including custom auth headers and mTLS (`tls_client_cert`/`tls_client_key`). If a single machine switches between multiple *different* remote caches (e.g., BuildBuddy Cloud + a separate LAN mTLS RBE cluster), per-endpoint dynamic routing isn't implemented yet; opt those configs out via `--experimental_remote_output_service=`.
 - **Automatic CAS disk LRU GC cap (default 10 GiB, configurable via `BAZELFS_CAS_MAX_BYTES`)**: `~/.bazel/cas/blobs/` automatically evicts the coldest blobs down to 85% hysteresis while keeping recently read blobs hot; re-reading an evicted blob seamlessly re-fetches and SHA-256-verifies from the remote cache.
@@ -153,6 +157,7 @@ readlink -f bazel-out
 
 Built-in lock-free telemetry (`src/metrics.rs`) covering **Latency**, **Traffic & Savings**, **Errors**, and **Saturation & Memory** across VFS ops, Bazel ROS RPCs, remote CAS ByteStream fetches, dirty RAM spills, and XNU negative-dentry invalidations:
 
+- **macOS menu-bar status item** (runs automatically under `--serve`; zero background polling—refreshes on click; disable with `BAZELFS_NO_MENUBAR=1`): shows live `Network avoided %`, CAS disk/hit rate, active worktree views, error count, plus 1-click **Open Mount Folder**, **Open Prometheus Metrics**, **Copy `~/.bazelrc` Snippet**, and **Check for Updates…**.
 - **Terminal dashboard** (best way to check in days later):
   ```bash
   /Applications/bazel.fskit.app/Contents/MacOS/bazel.fskit --status
