@@ -61,6 +61,12 @@ pub struct RemoteCasFetcher {
     metrics: Mutex<Option<Arc<ExtensionMetrics>>>,
 }
 
+struct ConnectedEndpoint {
+    channel: Channel,
+    instance: String,
+    headers: Vec<(String, String)>,
+}
+
 impl RemoteCasFetcher {
     pub fn new(config: RemoteCasConfig) -> std::io::Result<Arc<Self>> {
         let rt = tokio::runtime::Builder::new_multi_thread()
@@ -108,12 +114,12 @@ impl RemoteCasFetcher {
         self.errors.load(Ordering::SeqCst)
     }
 
-    fn get_or_connect(&self) -> Result<(Channel, String, Vec<(String, String)>), FsError> {
+    fn get_or_connect(&self) -> Result<ConnectedEndpoint, FsError> {
         let mut st = self.state.lock().unwrap();
         let instance = st.config.instance_name.clone();
         let headers = st.config.headers.clone();
-        if let Some(ch) = st.channel.clone() {
-            return Ok((ch, instance, headers));
+        if let Some(channel) = st.channel.clone() {
+            return Ok(ConnectedEndpoint { channel, instance, headers });
         }
         let raw_uri = st
             .config
@@ -154,7 +160,7 @@ impl RemoteCasFetcher {
         })?;
 
         st.channel = Some(ch.clone());
-        Ok((ch, instance, headers))
+        Ok(ConnectedEndpoint { channel: ch, instance, headers })
     }
 }
 
@@ -168,7 +174,7 @@ impl Fetcher for RemoteCasFetcher {
             m.inflight_cas_fetches.fetch_add(1, Ordering::Relaxed);
         }
         let t0 = Instant::now();
-        let (channel, instance, headers) = match self.get_or_connect() {
+        let ConnectedEndpoint { channel, instance, headers } = match self.get_or_connect() {
             Ok(v) => v,
             Err(e) => {
                 self.errors.fetch_add(1, Ordering::SeqCst);

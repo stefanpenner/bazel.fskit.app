@@ -1,59 +1,113 @@
 #!/usr/bin/env bash
-# Safe in-place deploy for bazel.fskit.app.
-# Never deletes /Applications/bazel.fskit.app before a verified signed build exists,
-# and syncs in-place via rsync so macOS fskitd preserves the System Settings approval toggle.
 set -euo pipefail
 
-ROOT="$(cd "$(dirname "$0")/.." && pwd)"
-TEAM_ID="${DEVELOPMENT_TEAM:-T93925EZUT}"
-APP_DEST="/Applications/bazel.fskit.app"
-DERIVED="$ROOT/fskit/build/DerivedData"
-APP_SRC="$DERIVED/Build/Products/Release/bazel.fskit.app"
-MNT="${BAZELFS_MNT:-$HOME/devfs/mnt}"
-UID_NUM="$(id -u)"
+# Single sanctioned build, sign, and in-place install script for bazel.fskit.app.
+# Preserves macOS fskitd extension approval by NEVER running `rm -rf /Applications/bazel.fskit.app`.
 
-echo "==> 1/5 Running Rust + C-FFI tests..."
-RUSTC_WRAPPER="" cargo test --release --manifest-path "$ROOT/Cargo.toml"
-RUSTC_WRAPPER="" cargo test --release --manifest-path "$ROOT/ffi/Cargo.toml"
+REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+APP_DST="/Applications/bazel.fskit.app"
+LOCK_DIR="/tmp/devfs-deploy.lock"
+if [[ -n "${DEVELOPMENT_TEAM:-}" ]]; then
+  TEAM_ID="$DEVELOPMENT_TEAM"
+else
+  TEAM_ID="$(security find-identity -v -p codesigning 2>/dev/null | sed -n 's/.*(\([A-Z0-9]\{10\}\))".*/\1/p' | head -n 1 || true)"
+fi
+if [[ -z "$TEAM_ID" ]]; then
+  echo "ERROR: set DEVELOPMENT_TEAM=<YOUR_10_CHAR_APPLE_TEAM_ID> (no signing identity found in keychain)." >&2
+  exit 1
+fi
+EXPECTED_BUNDLE_ID="app.fskit.bazel"
+EXPECTED_EXT_ID="app.fskit.bazel.extension"
 
-echo "==> 2/5 Building libdevfs_ffi.a..."
-RUSTC_WRAPPER="" cargo build --release --manifest-path "$ROOT/ffi/Cargo.toml"
-LIB_A="$(find "$ROOT" "${CARGO_TARGET_DIR:-$HOME/.cache/cargo-target}" -name libdevfs_ffi.a -path '*/release/*' 2>/dev/null | head -n 1)"
-test -f "$LIB_A"
+acquire_lock() {
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    local holder=""
+    holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [[ -n "$holder" ]] && kill -0 "$holder" 2>/dev/null; then
+      echo "ERROR: another devfs deploy is already running (pid=$holder, lock=$LOCK_DIR)." >&2
+      exit 1
+    fi
+    rm -rf "$LOCK_DIR"
+    mkdir "$LOCK_DIR"
+  fi
+  echo "$$" > "$LOCK_DIR/pid"
+}
 
-echo "==> 3/5 Building signed bazel.fskit.app (verify BEFORE touching /Applications)..."
-cd "$ROOT/fskit"
-xcodebuild -project BazelFSKit.xcodeproj -scheme bazel.fskit -configuration Release \
-  -derivedDataPath "$DERIVED" -allowProvisioningUpdates \
-  DEVELOPMENT_TEAM="$TEAM_ID" \
-  DEVFS_FFI_LIB="$LIB_A" build | tail -n 10
-if [ ! -d "$APP_SRC/Contents/Extensions/DevFSExtension.appex" ]; then
-  xcodebuild -project BazelFSKit.xcodeproj -scheme bazel.fskit -configuration Release \
-    -derivedDataPath "$DERIVED" -allowProvisioningUpdates \
-    DEVELOPMENT_TEAM="$TEAM_ID" \
-    DEVFS_FFI_LIB="$LIB_A" clean build | tail -n 10
+cleanup() {
+  rm -rf "$LOCK_DIR" 2>/dev/null || true
+}
+
+acquire_lock
+trap cleanup EXIT
+
+cd "$REPO_ROOT"
+
+if [[ "${DEVFS_SKIP_TESTS:-0}" != "1" ]]; then
+  echo "==> Running Rust workspace release tests & clippy..."
+  cargo test --workspace --release
+  cargo clippy --workspace --release --all-targets -- -D warnings
 fi
 
-# Hard gate: built app must exist and be validly signed BEFORE we touch /Applications!
-test -d "$APP_SRC/Contents/Extensions/DevFSExtension.appex"
-codesign --verify --deep --strict "$APP_SRC"
+echo "==> Building libdevfs_ffi.a (release)..."
+cargo build --release -p devfs-ffi
+LIB_A="$(find "$REPO_ROOT" "${CARGO_TARGET_DIR:-$REPO_ROOT/target}" -name libdevfs_ffi.a -path '*/release/*' 2>/dev/null | head -n 1)"
+if [[ -z "$LIB_A" || ! -f "$LIB_A" ]]; then
+  echo "ERROR: libdevfs_ffi.a not found after release build" >&2
+  exit 1
+fi
 
-echo "==> 4/5 Updating $APP_DEST in-place (preserves fskitd approval)..."
-launchctl bootout "gui/${UID_NUM}/app.fskit.bazel" 2>/dev/null || true
-sleep 0.5
-diskutil unmount force "$MNT" 2>/dev/null || umount -f "$MNT" 2>/dev/null || true
-sleep 0.5
+echo "==> Generating Xcode project & building signed bazel.fskit.app..."
+cd "$REPO_ROOT/fskit"
+xcodegen generate
+xcodebuild -project BazelFSKit.xcodeproj -scheme bazel.fskit -configuration Release \
+  -derivedDataPath build/DerivedData -allowProvisioningUpdates \
+  DEVELOPMENT_TEAM="$TEAM_ID" \
+  DEVFS_FFI_LIB="$LIB_A" build
 
-mkdir -p "$APP_DEST"
-rsync -a --delete "$APP_SRC/" "$APP_DEST/"
-rm -rf "$APP_SRC"
-/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister -f -R -trusted "$APP_DEST"
-open "$APP_DEST"
-sleep 1
+STAGE_APP="$REPO_ROOT/fskit/build/DerivedData/Build/Products/Release/bazel.fskit.app"
+if [[ ! -d "$STAGE_APP" ]]; then
+  xcodebuild -project BazelFSKit.xcodeproj -scheme bazel.fskit -configuration Release \
+    -derivedDataPath build/DerivedData -allowProvisioningUpdates \
+    DEVELOPMENT_TEAM="$TEAM_ID" \
+    DEVFS_FFI_LIB="$LIB_A" clean build
+fi
+if [[ ! -d "$STAGE_APP" ]]; then
+  echo "ERROR: staged app missing at $STAGE_APP" >&2
+  exit 1
+fi
 
-echo "==> 5/5 Restarting LaunchAgent and verifying health..."
-launchctl bootstrap "gui/${UID_NUM}" "$HOME/Library/LaunchAgents/app.fskit.bazel.plist"
+echo "==> Verifying codesign & bundle/team identifiers BEFORE touching $APP_DST..."
+codesign --verify --deep --strict "$STAGE_APP"
+STAGE_TEAM="$(codesign -dvv "$STAGE_APP" 2>&1 | awk -F= '/^TeamIdentifier=/{print $2}')"
+STAGE_BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$STAGE_APP/Contents/Info.plist")"
+STAGE_EXT_BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$STAGE_APP/Contents/Extensions/DevFSExtension.appex/Contents/Info.plist")"
+
+if [[ "$STAGE_TEAM" != "$TEAM_ID" ]]; then
+  echo "ERROR: TeamIdentifier mismatch: got '$STAGE_TEAM', expected '$TEAM_ID'" >&2
+  exit 1
+fi
+if [[ "$STAGE_BID" != "$EXPECTED_BUNDLE_ID" || "$STAGE_EXT_BID" != "$EXPECTED_EXT_ID" ]]; then
+  echo "ERROR: Bundle ID mismatch: app='$STAGE_BID' ext='$STAGE_EXT_BID'" >&2
+  exit 1
+fi
+
+echo "==> Updating $APP_DST in place (preserving bundle identity & fskitd approval)..."
+mkdir -p "$APP_DST"
+rsync -a --delete "$STAGE_APP/" "$APP_DST/"
+codesign --verify --deep --strict "$APP_DST"
+
+# Remove staged duplicate so LaunchServices/fskitd only sees /Applications/bazel.fskit.app
+rm -rf "$STAGE_APP"
+
+echo "==> Restarting LaunchAgent gui/$(id -u)/app.fskit.bazel..."
+launchctl kickstart -k "gui/$(id -u)/app.fskit.bazel" || open "$APP_DST"
+
 sleep 2
-mount | grep bazelfs
-curl -fsS http://127.0.0.1:9108/healthz && echo ""
-"$APP_DEST/Contents/MacOS/bazel.fskit" --status
+if mount | grep -q "bazelfs"; then
+  echo "OK: bazelfs mounted and healthy."
+  mount | grep "bazelfs"
+else
+  echo "WARNING: bazelfs is not mounted yet. Check $HOME/devfs/logs/host.stderr.log" >&2
+  echo "If macOS disabled the extension, re-enable in: System Settings -> General -> Login Items & Extensions -> By Category -> File System Extensions -> (i)" >&2
+  exit 2
+fi

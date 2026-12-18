@@ -87,29 +87,8 @@ If you run Bazel on macOS with a remote cache or RBE—especially with multiple 
 ### 1. Build, sign, and install
 
 ```bash
-# Run TCB + Bazel ROS test suite (15 tests incl. 1,500-step POSIX model checker)
-cargo test --release
-
-# Build C-FFI static library
-cargo build --release --manifest-path ffi/Cargo.toml
-LIB_A=$(find . "${CARGO_TARGET_DIR:-target}" -name libdevfs_ffi.a -path '*/release/*' 2>/dev/null | head -n 1)
-
-# Generate Xcode project and build signed bazel.fskit.app (automatic FSKit provisioning)
-cd fskit
-xcodegen generate
-xcodebuild -project BazelFSKit.xcodeproj -scheme bazel.fskit -configuration Release \
-  -derivedDataPath build/DerivedData -allowProvisioningUpdates \
-  DEVELOPMENT_TEAM=<YOUR_TEAM_ID> \
-  DEVFS_FFI_LIB="$LIB_A" build
-
-# Install/update into /Applications in-place (preserves macOS fskitd approval; never rm -rf before verifying build!)
-test -d build/DerivedData/Build/Products/Release/bazel.fskit.app
-codesign --verify --deep --strict build/DerivedData/Build/Products/Release/bazel.fskit.app
-mkdir -p /Applications/bazel.fskit.app
-rsync -a --delete build/DerivedData/Build/Products/Release/bazel.fskit.app/ /Applications/bazel.fskit.app/
-rm -rf build/DerivedData/Build/Products/Release/bazel.fskit.app
-open /Applications/bazel.fskit.app
-# Or simply run: ./scripts/deploy.sh
+# 1-command test, build, sign, and in-place install (auto-detects your Apple Team ID, or pass DEVELOPMENT_TEAM=<ID>):
+./scripts/deploy.sh
 ```
 
 ### 2. Enable the FSKit extension (once)
@@ -208,7 +187,7 @@ DevFSExtension.appex (sandboxed FSKit V3 module mounted at ~/devfs/mnt)
        └─ TLS REv2 ByteStream.Read client (untrusted; every blob verified by cas.rs)
 ```
 
-See [SPEC.md](SPEC.md) for the locked specification and [REVIEW_PACK.md](REVIEW_PACK.md) for the ~10-minute TCB code review guide.
+See [SPEC.md](SPEC.md) for the locked specification, [REVIEW_PACK.md](REVIEW_PACK.md) for the ~10-minute TCB code review guide, [examples/](examples/) for ready-to-use configs, and [CONTRIBUTING.md](CONTRIBUTING.md) if you want to contribute.
 
 ## License
 

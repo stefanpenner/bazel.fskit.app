@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+    <key>Label</key>
+    <string>app.fskit.bazel</string>
+    <key>ProgramArguments</key>
+    <array>
+        <string>/Applications/bazel.fskit.app/Contents/MacOS/bazel.fskit</string>
+        <string>--serve</string>
+    </array>
+    <key>RunAtLoad</key>
+    <true/>
+    <key>KeepAlive</key>
+    <true/>
+    <key>StandardOutPath</key>
+    <string>/Users/<YOUR_USER>/devfs/logs/host.stdout.log</string>
+    <key>StandardErrorPath</key>
+    <string>/Users/<YOUR_USER>/devfs/logs/host.stderr.log</string>
+</dict>
+</plist>

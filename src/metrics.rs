@@ -6,7 +6,7 @@
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::PathBuf;
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -410,7 +410,7 @@ impl ProxyMetrics {
         }
     }
 
-    pub fn render_prometheus(&self, cas_dir: Option<&PathBuf>) -> String {
+    pub fn render_prometheus(&self, cas_dir: Option<&Path>) -> String {
         let mut out = String::with_capacity(4096);
         let _ = writeln!(out, "# HELP bazelfs_proxy_uptime_seconds Host ROS proxy uptime in seconds.");
         let _ = writeln!(out, "# TYPE bazelfs_proxy_uptime_seconds gauge");
@@ -519,7 +519,7 @@ impl Drop for RpcGuard {
     }
 }
 
-fn scan_cas_disk(cas_root: &PathBuf) -> (u64, u64) {
+fn scan_cas_disk(cas_root: &Path) -> (u64, u64) {
     let blobs_dir = cas_root.join("blobs");
     let Ok(shards) = std::fs::read_dir(&blobs_dir) else {
         return (0, 0);
@@ -529,11 +529,11 @@ fn scan_cas_disk(cas_root: &PathBuf) -> (u64, u64) {
     for shard in shards.flatten() {
         if let Ok(entries) = std::fs::read_dir(shard.path()) {
             for e in entries.flatten() {
-                if let Ok(meta) = e.metadata() {
-                    if meta.is_file() {
-                        count += 1;
-                        bytes += meta.len();
-                    }
+                if let Ok(meta) = e.metadata()
+                    && meta.is_file()
+                {
+                    count += 1;
+                    bytes += meta.len();
                 }
             }
         }

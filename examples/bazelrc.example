@@ -1,0 +1,8 @@
+# Add to ~/.bazelrc to enable bazel.fskit.app across all Bazel 9.3+ worktrees on macOS.
+startup --unix_digest_hash_attribute_name=devfs.sha256
+build --experimental_remote_output_service=grpc://127.0.0.1:8980
+build --experimental_remote_output_service_output_path_prefix=/Users/<YOUR_USER>/devfs/mnt
+
+# Single-flag opt-outs (for offline builds or repos without a remote cache)
+build:offline --experimental_remote_output_service=
+build:apfs --experimental_remote_output_service=

@@ -382,10 +382,10 @@ impl CasStore {
         })?);
         let mut cache = self.fd_cache.lock().unwrap();
         if !cache.map.contains_key(&blob) {
-            if cache.order.len() >= FD_CACHE_CAP {
-                if let Some(evict) = cache.order.pop_front() {
-                    cache.map.remove(&evict);
-                }
+            if cache.order.len() >= FD_CACHE_CAP
+                && let Some(evict) = cache.order.pop_front()
+            {
+                cache.map.remove(&evict);
             }
             cache.order.push_back(blob);
             cache.map.insert(blob, Arc::clone(&opened));
@@ -440,7 +440,7 @@ impl CasStore {
         self.touch_lru(&id.hex());
         let approx = self.approx_disk_bytes.fetch_add(id.size, Ordering::Relaxed) + id.size;
         let max_b = self.max_disk_bytes.load(Ordering::Relaxed);
-        if max_b > 0 && approx > max_b && self.publishes.fetch_add(1, Ordering::Relaxed) % 32 == 0 {
+        if max_b > 0 && approx > max_b && self.publishes.fetch_add(1, Ordering::Relaxed).is_multiple_of(32) {
             self.gc_to_max_bytes(max_b);
         }
         Ok(())
@@ -453,8 +453,10 @@ fn scan_blobs_bytes(blobs_dir: &Path) -> u64 {
     for shard in shards.flatten() {
         if let Ok(files) = fs::read_dir(shard.path()) {
             for e in files.flatten() {
-                if let Ok(m) = e.metadata() {
-                    if m.is_file() { total = total.saturating_add(m.len()); }
+                if let Ok(m) = e.metadata()
+                    && m.is_file()
+                {
+                    total = total.saturating_add(m.len());
                 }
             }
         }
@@ -465,8 +467,8 @@ fn scan_blobs_bytes(blobs_dir: &Path) -> u64 {
 fn parse_blob_id(hex: &str, size: u64) -> Option<BlobId> {
     if hex.len() != 64 { return None; }
     let mut sha256 = [0u8; 32];
-    for i in 0..32 {
-        sha256[i] = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
+    for (i, slot) in sha256.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&hex[i * 2..i * 2 + 2], 16).ok()?;
     }
     Some(BlobId { sha256, size })
 }

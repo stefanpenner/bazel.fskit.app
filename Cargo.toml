@@ -1,8 +1,18 @@
+[workspace]
+members = [".", "ffi"]
+resolver = "3"
+
 [package]
 name = "devfs"
-version = "0.1.0"
+version = "0.3.0"
 edition = "2024"
-description = "Minimal-TCB content-addressed virtual filesystem for macOS developer tools"
+license = "MIT"
+description = "Minimal-TCB content-addressed Apple FSKit V3 filesystem for Bazel Remote Output Service"
+repository = "https://github.com/stefanpenner/bazel.fskit.app"
+homepage = "https://github.com/stefanpenner/bazel.fskit.app"
+readme = "README.md"
+keywords = ["bazel", "fskit", "macos", "filesystem", "cas"]
+categories = ["filesystem", "development-tools"]
 
 [lib]
 crate-type = ["rlib", "staticlib"]
@@ -19,5 +29,5 @@ tokio-stream = "0.1"
 tonic = { version = "0.12", features = ["tls", "tls-roots"] }
 
 [profile.release]
-# Preserve proc-macro metadata sections on macOS 27 / Rust 1.98 ld64.
+# Preserve proc-macro metadata sections on macOS 27 / Rust ld64.
 strip = "none"

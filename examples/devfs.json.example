@@ -1,0 +1,8 @@
+{
+  "mount_root": "/Users/<YOUR_USER>/devfs/mnt",
+  "ros_port": 8981,
+  "remote_cache": "grpcs://remote.buildbuddy.io",
+  "header_key": "x-buildbuddy-api-key",
+  "header_val": "<YOUR_API_KEY>",
+  "tls_ca": "/etc/ssl/cert.pem"
+}

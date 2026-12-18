@@ -481,8 +481,10 @@ impl FsCore {
     pub fn create_view(&self, name: &[u8]) -> Result<ViewId, FsError> {
         validate_component(name)?;
         let mut st = self.state.lock().unwrap();
-        if let InodeKind::Dir(root_d) = &st.inodes.get(&ROOT_INO).unwrap().kind {
-            if root_d.entries.contains_key(name) { return Err(FsError::AlreadyExists); }
+        if let InodeKind::Dir(root_d) = &st.inodes.get(&ROOT_INO).unwrap().kind
+            && root_d.entries.contains_key(name)
+        {
+            return Err(FsError::AlreadyExists);
         }
         let now = TimeSpec::now();
         let view_id = st.next_view;
@@ -506,8 +508,11 @@ impl FsCore {
             let name = v.name.clone();
             let now = TimeSpec::now();
             let root = st.inodes.get_mut(&ROOT_INO).unwrap();
-            if let InodeKind::Dir(d) = &mut root.kind {
-                if d.remove(&name).is_some() { root.nlink = root.nlink.saturating_sub(1); root.touch_data(now); }
+            if let InodeKind::Dir(d) = &mut root.kind
+                && d.remove(&name).is_some()
+            {
+                root.nlink = root.nlink.saturating_sub(1);
+                root.touch_data(now);
             }
             let ids: Vec<InodeId> = st.inodes.iter().filter_map(|(&i, n)| (n.view_id == view_id).then_some(i)).collect();
             let dropped: HashSet<InodeId> = ids.iter().copied().collect();
@@ -591,11 +596,12 @@ impl FsCore {
         let mut st = self.state.lock().unwrap();
         let vid = st.require_live(ino)?.view_id;
         st.require_writable_view(vid)?;
-        if let Some(node) = st.inodes.get_mut(&ino) {
-            if matches!(node.kind, InodeKind::Dir(_)) && (node.mode & 0o200) == 0 {
-                node.mode = 0o755;
-                node.touch_meta(TimeSpec::now());
-            }
+        if let Some(node) = st.inodes.get_mut(&ino)
+            && matches!(node.kind, InodeKind::Dir(_))
+            && (node.mode & 0o200) == 0
+        {
+            node.mode = 0o755;
+            node.touch_meta(TimeSpec::now());
         }
         Ok(())
     }
@@ -785,8 +791,10 @@ impl FsCore {
                         self.backing_seq.fetch_add(1, Ordering::Relaxed),
                         Arc::clone(&self.dirty_budget),
                     )?);
-                    if let Some(bytes) = backing.snapshot_mem() {
-                        if !bytes.is_empty() { disk.write_all(&bytes)?; }
+                    if let Some(bytes) = backing.snapshot_mem()
+                        && !bytes.is_empty()
+                    {
+                        disk.write_all(&bytes)?;
                     }
                     if size > 0 { disk.set_len(size)?; }
                     self.dirty_budget.spills.fetch_add(1, Ordering::Relaxed);
@@ -988,12 +996,14 @@ impl FsCore {
             if let InodeKind::Dir(d) = &mut tnode.kind { d.insert(to_name.to_vec(), src_ino); }
             if src_is_dir && from_dir != to_dir { tnode.nlink += 1; }
             tnode.touch_data(now);
-            if src_is_dir {
-                if let Some(Inode { kind: InodeKind::Dir(sd), .. }) = st.inodes.get_mut(&src_ino) { sd.parent = to_dir; }
+            if src_is_dir
+                && let Some(Inode { kind: InodeKind::Dir(sd), .. }) = st.inodes.get_mut(&src_ino)
+            {
+                sd.parent = to_dir;
             }
             if let Some(sn) = st.inodes.get_mut(&src_ino) { sn.touch_meta(now); }
-            if dst_is_dir {
-                if let Some(dst_ino) = dst_opt { st.neg_entries.remove_dir(dst_ino); }
+            if dst_is_dir && let Some(dst_ino) = dst_opt {
+                st.neg_entries.remove_dir(dst_ino);
             }
             st.mark_view_mutated(fvid);
             st.neg_entries.insert((from_dir, from_name.to_vec()));

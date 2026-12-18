@@ -235,6 +235,14 @@ fn current_mount_epoch() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(1)
 }
 
+type RpcResult<T> = Result<T, Box<Status>>;
+
+struct StageBatchResult {
+    response: StageArtifactsResponse,
+    neg_hits: Vec<(u64, Vec<u8>)>,
+    wait_seqs: Vec<u64>,
+}
+
 impl BazelRosService {
     pub fn new(core: Arc<FsCore>, mount_root: PathBuf) -> Self {
         Self {
@@ -271,7 +279,7 @@ impl BazelRosService {
         *self.on_revoke.lock().unwrap() = hook;
     }
 
-    fn handle_clean(&self, req: CleanRequest) -> Result<CleanResponse, Status> {
+    fn handle_clean(&self, req: CleanRequest) -> RpcResult<CleanResponse> {
         if let Some(base) = self.bases.lock().unwrap().remove(&req.output_base_id) {
             let _ = self.core.drop_view(base.view_id);
             self.builds.lock().unwrap().retain(|_, v| *v != base.view_id);
@@ -279,19 +287,18 @@ impl BazelRosService {
         Ok(CleanResponse {})
     }
 
-    fn handle_start_build(&self, req: StartBuildRequest) -> Result<StartBuildResponse, Status> {
+    fn handle_start_build(&self, req: StartBuildRequest) -> RpcResult<StartBuildResponse> {
         if req.version != 1 {
-            return Err(Status::invalid_argument(format!("unsupported BazelOutputService version {}", req.version)));
+            return Err(Box::new(Status::invalid_argument(format!("unsupported BazelOutputService version {}", req.version))));
         }
         if req.output_base_id.is_empty() || req.build_id.is_empty() {
-            return Err(Status::invalid_argument("output_base_id and build_id required"));
+            return Err(Box::new(Status::invalid_argument("output_base_id and build_id required")));
         }
-        if let (Some(rf), Some(any)) = (&self.remote_fetcher, &req.args) {
-            if any.type_url.ends_with("StartBuildArgs") {
-                if let Ok(args) = StartBuildArgs::decode(any.value.as_slice()) {
-                    rf.apply_start_build_args(&args.remote_cache, &args.instance_name);
-                }
-            }
+        if let (Some(rf), Some(any)) = (&self.remote_fetcher, &req.args)
+            && any.type_url.ends_with("StartBuildArgs")
+            && let Ok(args) = StartBuildArgs::decode(any.value.as_slice())
+        {
+            rf.apply_start_build_args(&args.remote_cache, &args.instance_name);
         }
         let (view_id, view_name, is_existing) = {
             let mut bases = self.bases.lock().unwrap();
@@ -302,7 +309,7 @@ impl BazelRosService {
                 let view_num = self.view_gen.fetch_add(1, Ordering::SeqCst);
                 let vname = format!("{}_{}_{view_num}", req.output_base_id, self.mount_epoch);
                 let vid = self.core.create_view(vname.as_bytes())
-                    .map_err(|e| Status::internal(format!("create_view failed: {e:?}")))?;
+                    .map_err(|e| Box::new(Status::internal(format!("create_view failed: {e:?}"))))?;
                 bases.insert(req.output_base_id.clone(), OutputBaseState { view_id: vid, view_name: vname.clone() });
                 (vid, vname, false)
             }
@@ -331,12 +338,9 @@ impl BazelRosService {
         Ok(StartBuildResponse { initial_output_path_contents, output_path_suffix })
     }
 
-    fn handle_stage_artifacts(
-        &self,
-        req: StageArtifactsRequest,
-    ) -> Result<(StageArtifactsResponse, Vec<(u64, Vec<u8>)>, Vec<u64>), Status> {
+    fn handle_stage_artifacts(&self, req: StageArtifactsRequest) -> RpcResult<StageBatchResult> {
         let view_id = *self.builds.lock().unwrap().get(&req.build_id)
-            .ok_or_else(|| Status::failed_precondition("unknown build_id"))?;
+            .ok_or_else(|| Box::new(Status::failed_precondition("unknown build_id")))?;
         let mut responses = Vec::with_capacity(req.artifacts.len());
         let mut replaced_inos = Vec::new();
         let mut neg_hits: Vec<(u64, Vec<u8>)> = Vec::new();
@@ -358,31 +362,31 @@ impl BazelRosService {
             };
             responses.push(StageArtifactResponse { status: Some(st) });
         }
-        if !replaced_inos.is_empty() {
-            if let Some(hook) = self.on_revoke.lock().unwrap().clone() {
-                for r in replaced_inos { hook(r); }
-            }
+        if !replaced_inos.is_empty()
+            && let Some(hook) = self.on_revoke.lock().unwrap().clone()
+        {
+            for r in replaced_inos { hook(r); }
         }
-        Ok((StageArtifactsResponse { responses }, neg_hits, wait_seqs))
+        Ok(StageBatchResult { response: StageArtifactsResponse { responses }, neg_hits, wait_seqs })
     }
 
-    fn handle_finalize_artifacts(&self, _req: FinalizeArtifactsRequest) -> Result<FinalizeArtifactsResponse, Status> {
+    fn handle_finalize_artifacts(&self, _req: FinalizeArtifactsRequest) -> RpcResult<FinalizeArtifactsResponse> {
         Ok(FinalizeArtifactsResponse {})
     }
 
-    fn handle_finalize_build(&self, req: FinalizeBuildRequest) -> Result<FinalizeBuildResponse, Status> {
+    fn handle_finalize_build(&self, req: FinalizeBuildRequest) -> RpcResult<FinalizeBuildResponse> {
         if let Some(view_id) = self.builds.lock().unwrap().remove(&req.build_id) {
             self.core.finalize_build_on_view(view_id, req.build_id, req.build_successful);
         }
         Ok(FinalizeBuildResponse {})
     }
 
-    fn handle_batch_stat(&self, req: BatchStatRequest) -> Result<BatchStatResponse, Status> {
+    fn handle_batch_stat(&self, req: BatchStatRequest) -> RpcResult<BatchStatResponse> {
         let view_id = *self.builds.lock().unwrap().get(&req.build_id)
-            .ok_or_else(|| Status::failed_precondition("unknown build_id"))?;
+            .ok_or_else(|| Box::new(Status::failed_precondition("unknown build_id")))?;
         let clean_paths: Vec<&[u8]> = req.paths.iter().map(|p| p.trim_start_matches('/').as_bytes()).collect();
         let stats = self.core.stat_paths(view_id, &clean_paths)
-            .map_err(|e| Status::internal(format!("BatchStat failed: {e:?}")))?;
+            .map_err(|e| Box::new(Status::internal(format!("BatchStat failed: {e:?}"))))?;
         let responses = stats.into_iter().map(|st| BatchStatResponseItem {
             stat: st.map(|s| BatchStat {
                 r#type: Some(match s {
@@ -395,9 +399,9 @@ impl BazelRosService {
         Ok(BatchStatResponse { responses })
     }
 
-    fn handle_take_bust_batch(&self, req: TakeBustBatchRequest) -> Result<TakeBustBatchResponse, Status> {
+    fn handle_take_bust_batch(&self, req: TakeBustBatchRequest) -> RpcResult<TakeBustBatchResponse> {
         self.pending_busts.lock().unwrap().remove(&req.ticket_id)
-            .ok_or_else(|| Status::not_found(format!("unknown bust ticket {}", req.ticket_id)))
+            .ok_or_else(|| Box::new(Status::not_found(format!("unknown bust ticket {}", req.ticket_id))))
     }
 }
 
@@ -518,8 +522,8 @@ pub fn parse_re_digest(d: &ReDigest) -> Result<BlobId, (i32, String)> {
         return Err((3, format!("invalid SHA-256 digest: {}:{}", d.hash, d.size_bytes)));
     }
     let mut sha256 = [0u8; 32];
-    for i in 0..32 {
-        sha256[i] = u8::from_str_radix(&d.hash[i * 2..i * 2 + 2], 16)
+    for (i, slot) in sha256.iter_mut().enumerate() {
+        *slot = u8::from_str_radix(&d.hash[i * 2..i * 2 + 2], 16)
             .map_err(|_| (3, format!("invalid hex in digest {}", d.hash)))?;
     }
     Ok(BlobId { sha256, size: d.size_bytes as u64 })
@@ -562,9 +566,10 @@ fn decode_inval(s: &str) -> Vec<(u64, PathBuf)> {
         let (seq_s, hex_s) = part.split_once(':')?;
         let seq = seq_s.parse::<u64>().ok()?;
         let bytes = hex_s.as_bytes();
-        if bytes.len() % 2 != 0 { return None; }
-        let mut buf = Vec::with_capacity(bytes.len() / 2);
-        for pair in bytes.chunks_exact(2) {
+        let (pairs, rem) = bytes.as_chunks::<2>();
+        if !rem.is_empty() { return None; }
+        let mut buf = Vec::with_capacity(pairs.len());
+        for pair in pairs {
             buf.push(u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?);
         }
         Some((seq, PathBuf::from(String::from_utf8(buf).ok()?)))
@@ -599,6 +604,7 @@ macro_rules! blocking_svc {
                         .await
                         .map_err(|e| Status::internal(format!("ros task panicked: {e}")))?
                         .map(tonic::Response::new)
+                        .map_err(|e| *e)
                 })
             }
         }
@@ -622,9 +628,11 @@ impl UnaryService<StageArtifactsRequest> for StageArtifactsSvc {
             let epoch = svc.mount_epoch;
             let req = request.into_inner();
             let svc_run = svc.clone();
-            let (body, neg_hits, wait_seqs) = tokio::task::spawn_blocking(move || svc_run.handle_stage_artifacts(req))
-                .await
-                .map_err(|e| Status::internal(format!("stage task panicked: {e}")))??;
+            let StageBatchResult { response: body, neg_hits, wait_seqs } =
+                tokio::task::spawn_blocking(move || svc_run.handle_stage_artifacts(req))
+                    .await
+                    .map_err(|e| Status::internal(format!("stage task panicked: {e}")))?
+                    .map_err(|e| *e)?;
             let mut resp = tonic::Response::new(body);
             if !neg_hits.is_empty() || !wait_seqs.is_empty() {
                 if let Ok(v) = tonic::metadata::MetadataValue::try_from(epoch.to_string().as_str()) {
@@ -633,15 +641,15 @@ impl UnaryService<StageArtifactsRequest> for StageArtifactsSvc {
                 let inval_s = if neg_hits.is_empty() { String::new() } else { encode_inval(&neg_hits) };
                 let waits_s = if wait_seqs.is_empty() { String::new() } else { encode_u64s(&wait_seqs) };
                 if inval_s.len() + waits_s.len() <= INLINE_BUST_HDR_LIMIT {
-                    if !inval_s.is_empty() {
-                        if let Ok(v) = tonic::metadata::MetadataValue::try_from(inval_s.as_str()) {
-                            resp.metadata_mut().insert(HDR_INVAL, v);
-                        }
+                    if !inval_s.is_empty()
+                        && let Ok(v) = tonic::metadata::MetadataValue::try_from(inval_s.as_str())
+                    {
+                        resp.metadata_mut().insert(HDR_INVAL, v);
                     }
-                    if !waits_s.is_empty() {
-                        if let Ok(v) = tonic::metadata::MetadataValue::try_from(waits_s.as_str()) {
-                            resp.metadata_mut().insert(HDR_WAIT_SEQS, v);
-                        }
+                    if !waits_s.is_empty()
+                        && let Ok(v) = tonic::metadata::MetadataValue::try_from(waits_s.as_str())
+                    {
+                        resp.metadata_mut().insert(HDR_WAIT_SEQS, v);
                     }
                 } else {
                     let ticket = svc.bust_ticket_seq.fetch_add(1, Ordering::Relaxed);
@@ -828,17 +836,20 @@ struct RosVfsProxy {
 }
 
 impl RosVfsProxy {
-    async fn forward_unary_raw<Req, Resp>(&self, path: &'static str, req: Req) -> Result<tonic::Response<Resp>, Status>
+    async fn forward_unary_raw<Req, Resp>(&self, path: &'static str, req: Req) -> RpcResult<tonic::Response<Resp>>
     where
         Req: prost::Message + Default + 'static,
         Resp: prost::Message + Default + 'static,
     {
         let mut client = tonic::client::Grpc::new(self.upstream.clone());
-        client.ready().await.map_err(|e| Status::unavailable(format!("upstream FSKit ROS unavailable: {e}")))?;
-        client.unary(tonic::Request::new(req), tonic::codegen::http::uri::PathAndQuery::from_static(path), ProstCodec::default()).await
+        client.ready().await.map_err(|e| Box::new(Status::unavailable(format!("upstream FSKit ROS unavailable: {e}"))))?;
+        client
+            .unary(tonic::Request::new(req), tonic::codegen::http::uri::PathAndQuery::from_static(path), ProstCodec::default())
+            .await
+            .map_err(Box::new)
     }
 
-    async fn forward_unary<Req, Resp>(&self, path: &'static str, req: Req) -> Result<Resp, Status>
+    async fn forward_unary<Req, Resp>(&self, path: &'static str, req: Req) -> RpcResult<Resp>
     where
         Req: prost::Message + Default + 'static,
         Resp: prost::Message + Default + 'static,
@@ -856,13 +867,13 @@ fn bust_neg_entry(view_root: &Path, rel_path: &Path) -> i32 {
     // Verify & populate XNU's positive namecache after purging the negative dentry;
     // if lstat still hits ENOENT (e.g. directory negative dentry surviving file create EEXIST),
     // force a directory-create lookup and re-stat.
-    if let Err(e) = std::fs::symlink_metadata(&full) {
-        if e.raw_os_error() == Some(2) {
-            if std::fs::create_dir(&full).is_ok() {
-                let _ = std::fs::remove_dir(&full);
-            } else {
-                let _ = std::fs::symlink_metadata(&full);
-            }
+    if let Err(e) = std::fs::symlink_metadata(&full)
+        && e.raw_os_error() == Some(2)
+    {
+        if std::fs::create_dir(&full).is_ok() {
+            let _ = std::fs::remove_dir(&full);
+        } else {
+            let _ = std::fs::symlink_metadata(&full);
         }
     }
     rc
@@ -880,10 +891,10 @@ macro_rules! proxy_forward_svc {
                 let p = self.0.clone();
                 Box::pin(async move {
                     let guard = p.metrics.start_rpc($idx);
-                    let res: Result<$resp, Status> = p.forward_unary($path, request.into_inner()).await;
+                    let res: RpcResult<$resp> = p.forward_unary($path, request.into_inner()).await;
                     let err_s = res.as_ref().err().map(|e| format!("{:?}: {}", e.code(), e.message()));
                     guard.finish(err_s.as_deref());
-                    Ok(tonic::Response::new(res?))
+                    Ok(tonic::Response::new(res.map_err(|e| *e)?))
                 })
             }
         }
@@ -903,11 +914,11 @@ impl UnaryService<StartBuildRequest> for ProxyStartBuildSvc {
             let guard = p.metrics.start_rpc(1);
             let req = request.into_inner();
             let (build_id, prefix) = (req.build_id.clone(), req.output_path_prefix.clone());
-            let res: Result<StartBuildResponse, Status> = p
+            let res: RpcResult<StartBuildResponse> = p
                 .forward_unary("/bazel_output_service.BazelOutputService/StartBuild", req).await;
             let err_s = res.as_ref().err().map(|e| format!("{:?}: {}", e.code(), e.message()));
             guard.finish(err_s.as_deref());
-            let resp = res?;
+            let resp = res.map_err(|e| *e)?;
             let view_root = if !prefix.is_empty() {
                 PathBuf::from(&prefix).join(&resp.output_path_suffix)
             } else if resp.output_path_suffix.starts_with('/') {
@@ -1004,7 +1015,7 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
                                         run_one(level[0]);
                                     } else {
                                         let workers = level.len().min(4);
-                                        let chunk = (level.len() + workers - 1) / workers;
+                                        let chunk = level.len().div_ceil(workers);
                                         std::thread::scope(|s| {
                                             for part in level.chunks(chunk) {
                                                 let r = &run_one;
@@ -1018,14 +1029,14 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
                     }
                 }
                 p_task.bust_tracker.complete_all(epoch, &assigned_seqs);
-                Ok::<_, Status>((upstream_resp.into_inner(), epoch, wait_seqs))
+                Ok::<_, Box<Status>>((upstream_resp.into_inner(), epoch, wait_seqs))
             });
 
             let (body, epoch, wait_seqs) = match task.await.map_err(|e| Status::internal(format!("proxy stage panicked: {e}")))? {
                 Ok(v) => v,
                 Err(e) => {
                     guard.finish(Some(&format!("{:?}: {}", e.code(), e.message())));
-                    return Err(e);
+                    return Err(*e);
                 }
             };
             // Wait ONLY for exact ancestor/entry causal deps (never global!).
@@ -1060,11 +1071,11 @@ impl UnaryService<FinalizeBuildRequest> for ProxyFinalizeBuildSvc {
             let guard = p.metrics.start_rpc(4);
             let req = request.into_inner();
             let (build_id, ok_build) = (req.build_id.clone(), req.build_successful);
-            let res: Result<FinalizeBuildResponse, Status> = p
+            let res: RpcResult<FinalizeBuildResponse> = p
                 .forward_unary("/bazel_output_service.BazelOutputService/FinalizeBuild", req).await;
             let err_s = res.as_ref().err().map(|e| format!("{:?}: {}", e.code(), e.message()));
             guard.finish(err_s.as_deref());
-            let resp = res?;
+            let resp = res.map_err(|e| *e)?;
             if ok_build { p.metrics.builds_succeeded.fetch_add(1, Ordering::Relaxed); }
             else { p.metrics.builds_failed.fetch_add(1, Ordering::Relaxed); }
             p.build_views.lock().unwrap().remove(&build_id);
@@ -1173,7 +1184,7 @@ pub fn run_ros_vfs_proxy(
                 (503, "text/plain; charset=utf-8", "fskit extension unreachable\n".into())
             },
             "/metrics" | "/" => {
-                let mut body = m_clone.render_prometheus(cas_clone.as_ref());
+                let mut body = m_clone.render_prometheus(cas_clone.as_deref());
                 if let Some(ext) = fetch_local_http(ext_metrics_port, "/metrics") { body.push_str(&ext); }
                 (200, "text/plain; version=0.0.4; charset=utf-8", body)
             }
@@ -1202,6 +1213,6 @@ pub fn run_ros_vfs_proxy(
             .add_service(proxy)
             .serve_with_incoming(TcpListenerStream::new(listener))
             .await
-            .map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e))
+            .map_err(std::io::Error::other)
     })
 }

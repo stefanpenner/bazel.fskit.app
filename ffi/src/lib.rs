@@ -95,6 +95,10 @@ unsafe fn write_attr(out: *mut DevFsAttr, a: Attr) {
 
 // ---- Lifecycle & Host Proxy ----
 
+/// Opens a `DevFsHandle` backed by a local CAS, REv2 `ByteStream` fetcher, and in-process Bazel ROS server.
+///
+/// # Safety
+/// Every non-null `*const c_char` must point to a valid NUL-terminated UTF-8 string; `out_ros_port`, if non-null, must be writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_open_with_ros(
     cas_root: *const c_char,
@@ -142,6 +146,10 @@ pub unsafe extern "C" fn devfs_open_with_ros(
 
 pub type DevFsRevokeHook = Option<unsafe extern "C" fn(*mut c_void, u64)>;
 
+/// Installs (or clears when `hook` is `None`) the FSKit regular-file cache-revocation callback.
+///
+/// # Safety
+/// `h` must be null or a live handle from [`devfs_open_with_ros`]; `ctx` must remain valid until cleared or [`devfs_close`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_set_revoke_hook(h: *mut DevFsHandle, hook: DevFsRevokeHook, ctx: *mut c_void) {
     if h.is_null() { return; }
@@ -157,6 +165,10 @@ pub unsafe extern "C" fn devfs_set_revoke_hook(h: *mut DevFsHandle, hook: DevFsR
     }
 }
 
+/// Runs the blocking unsandboxed host ROS proxy and Prometheus Golden-4 metrics HTTP server.
+///
+/// # Safety
+/// `mount_root` and optional `cas_root` must be null or valid NUL-terminated UTF-8 strings.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_run_ros_proxy(
     listen_port: u16,
@@ -176,11 +188,19 @@ pub unsafe extern "C" fn devfs_run_ros_proxy(
     }
 }
 
+/// Closes and frees a handle returned by [`devfs_open_with_ros`].
+///
+/// # Safety
+/// `h` must be null or a unique, live pointer from [`devfs_open_with_ros`] with no concurrent callers.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_close(h: *mut DevFsHandle) {
     if !h.is_null() { drop(unsafe { Box::from_raw(h) }); }
 }
 
+/// Returns the root directory inode ID for `h`.
+///
+/// # Safety
+/// `h` must be null or a live handle from [`devfs_open_with_ros`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_root_ino(h: *const DevFsHandle) -> u64 {
     if h.is_null() { return 0; }
@@ -189,6 +209,10 @@ pub unsafe extern "C" fn devfs_root_ino(h: *const DevFsHandle) -> u64 {
 
 // ---- Core VFS Operations ----
 
+/// Reads attributes for `ino`.
+///
+/// # Safety
+/// `h` must be a live handle and `out_attr` must be valid for writes when non-null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_getattr(h: *const DevFsHandle, ino: u64, out_attr: *mut DevFsAttr) -> i32 {
     if h.is_null() || out_attr.is_null() { return 22; }
@@ -199,6 +223,10 @@ pub unsafe extern "C" fn devfs_getattr(h: *const DevFsHandle, ino: u64, out_attr
     })
 }
 
+/// Updates mode, size, and/or mtime on `ino`.
+///
+/// # Safety
+/// `h` must be a live handle and `out_attr`, if non-null, must be valid for writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_setattr(
     h: *const DevFsHandle, ino: u64,
@@ -221,6 +249,10 @@ pub unsafe extern "C" fn devfs_setattr(
     })
 }
 
+/// Looks up `name[..name_len]` inside `dir_ino`.
+///
+/// # Safety
+/// `h` must be live, `name` valid for `name_len` bytes, and `out_attr` valid for writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_lookup(
     h: *const DevFsHandle, dir_ino: u64, name: *const u8, name_len: usize, out_attr: *mut DevFsAttr,
@@ -233,6 +265,10 @@ pub unsafe extern "C" fn devfs_lookup(
     })
 }
 
+/// Creates a new regular file in `dir_ino`.
+///
+/// # Safety
+/// `h` must be live, `name` valid for `name_len` bytes, and `out_attr` valid for writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_create(
     h: *const DevFsHandle, dir_ino: u64, name: *const u8, name_len: usize, mode: u32, out_attr: *mut DevFsAttr,
@@ -245,6 +281,10 @@ pub unsafe extern "C" fn devfs_create(
     })
 }
 
+/// Creates a new subdirectory in `dir_ino`.
+///
+/// # Safety
+/// `h` must be live, `name` valid for `name_len` bytes, and `out_attr` valid for writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_mkdir(
     h: *const DevFsHandle, dir_ino: u64, name: *const u8, name_len: usize, mode: u32, out_attr: *mut DevFsAttr,
@@ -257,6 +297,10 @@ pub unsafe extern "C" fn devfs_mkdir(
     })
 }
 
+/// Creates a symbolic link in `dir_ino`.
+///
+/// # Safety
+/// `h` must be live, `name`/`target` valid for their lengths, and `out_attr` valid for writes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_symlink(
     h: *const DevFsHandle, dir_ino: u64, name: *const u8, name_len: usize,
@@ -271,6 +315,10 @@ pub unsafe extern "C" fn devfs_symlink(
     })
 }
 
+/// Reads symlink target bytes of `ino` into `buf[..cap]`.
+///
+/// # Safety
+/// `h` must be live, `buf` writable for `cap` bytes, and `out_len` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_readlink(
     h: *const DevFsHandle, ino: u64, buf: *mut u8, cap: usize, out_len: *mut usize,
@@ -287,6 +335,10 @@ pub unsafe extern "C" fn devfs_readlink(
     })
 }
 
+/// Removes a file or empty directory from `dir_ino`.
+///
+/// # Safety
+/// `h` must be live, `name` valid for `name_len` bytes, and `out_dir_attr`, if non-null, writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_remove(
     h: *const DevFsHandle, dir_ino: u64, name: *const u8, name_len: usize, is_dir: bool, out_dir_attr: *mut DevFsAttr,
@@ -302,6 +354,10 @@ pub unsafe extern "C" fn devfs_remove(
     })
 }
 
+/// Atomically renames an entry within the same view.
+///
+/// # Safety
+/// `h` must be live and `from_name`/`to_name` valid for their respective byte lengths.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_rename(
     h: *const DevFsHandle,
@@ -314,6 +370,10 @@ pub unsafe extern "C" fn devfs_rename(
     record_vfs(handle, 8, || handle.core.rename(from_dir, fn_b, to_dir, tn_b).map_or_else(to_errno, |()| 0))
 }
 
+/// Reads up to `len` bytes from `ino` at `offset` into `buf`.
+///
+/// # Safety
+/// `h` must be live, `buf` writable for `len` bytes when `len > 0`, `out_read` writable, and `out_attr`, if non-null, writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_read(
     h: *const DevFsHandle, ino: u64, offset: u64, buf: *mut u8, len: usize,
@@ -340,6 +400,10 @@ pub unsafe extern "C" fn devfs_read(
     })
 }
 
+/// Writes `len` bytes from `buf` into `ino` at `offset` (triggering CoW on immutable files).
+///
+/// # Safety
+/// `h` must be live, `buf` readable for `len` bytes when `len > 0`, `out_written` writable, and `out_attr`, if non-null, writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_write(
     h: *const DevFsHandle, ino: u64, offset: u64, buf: *const u8, len: usize,
@@ -358,6 +422,10 @@ pub unsafe extern "C" fn devfs_write(
     })
 }
 
+/// Lists up to `max_entries` directory entries starting strictly after `cookie`.
+///
+/// # Safety
+/// `h` must be live, `out_entries` writable for `max_entries` elements, and `out_count`/`out_eof` writable.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_readdir(
     h: *const DevFsHandle, dir_ino: u64, cookie: u64,
@@ -384,11 +452,19 @@ pub unsafe extern "C" fn devfs_readdir(
     })
 }
 
+/// Returns `true` if reading `ino` will not block on a remote CAS network fetch.
+///
+/// # Safety
+/// `h` must be null or a live handle from [`devfs_open_with_ros`].
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_is_read_local(h: *const DevFsHandle, ino: u64) -> bool {
     !h.is_null() && unsafe { &*h }.core.is_read_local(ino)
 }
 
+/// Copies the 32-byte verified SHA-256 digest of an immutable file into `out_sha256` (or returns `ENOATTR`).
+///
+/// # Safety
+/// `h` must be live and `out_sha256` must be valid for 32 writable bytes.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_get_digest_xattr(h: *const DevFsHandle, ino: u64, out_sha256: *mut u8) -> i32 {
     if h.is_null() || out_sha256.is_null() { return 22; }
