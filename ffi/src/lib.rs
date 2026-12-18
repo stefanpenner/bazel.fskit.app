@@ -24,6 +24,7 @@ pub struct DevFsHandle {
 #[repr(C)]
 pub struct DevFsAttr {
     pub ino: u64,
+    pub parent_ino: u64,
     pub ftype: u32,
     pub mode: u32,
     pub nlink: u32,
@@ -49,6 +50,7 @@ pub struct DevFsDirEntry {
 fn to_c_attr(a: Attr) -> DevFsAttr {
     DevFsAttr {
         ino: a.ino,
+        parent_ino: a.parent_ino,
         ftype: match a.ftype { FileType::Reg => 1, FileType::Dir => 2, FileType::Symlink => 3 },
         mode: a.mode, nlink: a.nlink, uid: a.uid, gid: a.gid, size: a.size,
         atime_sec: a.atime.sec, atime_nsec: a.atime.nsec,
@@ -265,70 +267,76 @@ pub unsafe extern "C" fn devfs_lookup(
     })
 }
 
-/// Creates a new regular file in `dir_ino`.
+/// Creates a new regular file in `dir_ino`, returning both child and updated parent directory attrs in one lock.
 ///
 /// # Safety
-/// `h` must be live, `name` valid for `name_len` bytes, and `out_attr` valid for writes.
+/// `h` must be live, `name` valid for `name_len` bytes, `out_attr` valid for writes, and `out_dir_attr` writable if non-null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_create(
-    h: *const DevFsHandle, dir_ino: u64, name: *const u8, name_len: usize, mode: u32, out_attr: *mut DevFsAttr,
+    h: *const DevFsHandle, dir_ino: u64, name: *const u8, name_len: usize, mode: u32,
+    out_attr: *mut DevFsAttr, out_dir_attr: *mut DevFsAttr,
 ) -> i32 {
     if h.is_null() || name.is_null() || out_attr.is_null() { return 22; }
     let (handle, name_b) = (unsafe { &*h }, unsafe { slice::from_raw_parts(name, name_len) });
-    record_vfs(handle, 3, || match handle.core.create(dir_ino, name_b, mode) {
-        Ok((_, a)) => { unsafe { write_attr(out_attr, a) }; 0 }
+    record_vfs(handle, 3, || match handle.core.create_with_dir_attr(dir_ino, name_b, mode) {
+        Ok((_, a, da)) => { unsafe { write_attr(out_attr, a); write_attr(out_dir_attr, da); }; 0 }
         Err(e) => to_errno(e),
     })
 }
 
-/// Creates a new subdirectory in `dir_ino`.
+/// Creates a new subdirectory in `dir_ino`, returning both child and updated parent directory attrs in one lock.
 ///
 /// # Safety
-/// `h` must be live, `name` valid for `name_len` bytes, and `out_attr` valid for writes.
+/// `h` must be live, `name` valid for `name_len` bytes, `out_attr` valid for writes, and `out_dir_attr` writable if non-null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_mkdir(
-    h: *const DevFsHandle, dir_ino: u64, name: *const u8, name_len: usize, mode: u32, out_attr: *mut DevFsAttr,
+    h: *const DevFsHandle, dir_ino: u64, name: *const u8, name_len: usize, mode: u32,
+    out_attr: *mut DevFsAttr, out_dir_attr: *mut DevFsAttr,
 ) -> i32 {
     if h.is_null() || name.is_null() || out_attr.is_null() { return 22; }
     let (handle, name_b) = (unsafe { &*h }, unsafe { slice::from_raw_parts(name, name_len) });
-    record_vfs(handle, 4, || match handle.core.mkdir(dir_ino, name_b, mode) {
-        Ok((_, a)) => { unsafe { write_attr(out_attr, a) }; 0 }
+    record_vfs(handle, 4, || match handle.core.mkdir_with_dir_attr(dir_ino, name_b, mode) {
+        Ok((_, a, da)) => { unsafe { write_attr(out_attr, a); write_attr(out_dir_attr, da); }; 0 }
         Err(e) => to_errno(e),
     })
 }
 
-/// Creates a symbolic link in `dir_ino`.
+/// Creates a symbolic link in `dir_ino`, returning both child and updated parent directory attrs in one lock.
 ///
 /// # Safety
-/// `h` must be live, `name`/`target` valid for their lengths, and `out_attr` valid for writes.
+/// `h` must be live, `name`/`target` valid for their lengths, `out_attr` valid for writes, and `out_dir_attr` writable if non-null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_symlink(
     h: *const DevFsHandle, dir_ino: u64, name: *const u8, name_len: usize,
-    target: *const u8, target_len: usize, out_attr: *mut DevFsAttr,
+    target: *const u8, target_len: usize, out_attr: *mut DevFsAttr, out_dir_attr: *mut DevFsAttr,
 ) -> i32 {
     if h.is_null() || name.is_null() || target.is_null() || out_attr.is_null() { return 22; }
     let handle = unsafe { &*h };
     let (name_b, tgt_b) = (unsafe { slice::from_raw_parts(name, name_len) }, unsafe { slice::from_raw_parts(target, target_len) });
-    record_vfs(handle, 5, || match handle.core.symlink(dir_ino, name_b, tgt_b) {
-        Ok((_, a)) => { unsafe { write_attr(out_attr, a) }; 0 }
+    record_vfs(handle, 5, || match handle.core.symlink_with_dir_attr(dir_ino, name_b, tgt_b) {
+        Ok((_, a, da)) => { unsafe { write_attr(out_attr, a); write_attr(out_dir_attr, da); }; 0 }
         Err(e) => to_errno(e),
     })
 }
 
-/// Reads symlink target bytes of `ino` into `buf[..cap]`.
+/// Reads symlink target bytes of `ino` into `buf[..cap]` and optionally writes symlink attrs in one read lock.
 ///
 /// # Safety
-/// `h` must be live, `buf` writable for `cap` bytes, and `out_len` writable.
+/// `h` must be live, `buf` writable for `cap` bytes, `out_len` writable, and `out_attr` writable if non-null.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn devfs_readlink(
-    h: *const DevFsHandle, ino: u64, buf: *mut u8, cap: usize, out_len: *mut usize,
+    h: *const DevFsHandle, ino: u64, buf: *mut u8, cap: usize, out_len: *mut usize, out_attr: *mut DevFsAttr,
 ) -> i32 {
     if h.is_null() || buf.is_null() || out_len.is_null() { return 22; }
     let handle = unsafe { &*h };
-    record_vfs(handle, 6, || match handle.core.readlink(ino) {
-        Ok(tgt) => {
+    record_vfs(handle, 6, || match handle.core.readlink_with_attr(ino) {
+        Ok((tgt, a)) => {
             let n = tgt.len().min(cap);
-            unsafe { std::ptr::copy_nonoverlapping(tgt.as_ptr(), buf, n); *out_len = n; }
+            unsafe {
+                std::ptr::copy_nonoverlapping(tgt.as_ptr(), buf, n);
+                *out_len = n;
+                write_attr(out_attr, a);
+            }
             0
         }
         Err(e) => to_errno(e),
@@ -510,7 +518,10 @@ mod tests {
             for i in 0..500 {
                 let name = format!("item_{i:04}");
                 let mut a = std::mem::zeroed::<DevFsAttr>();
-                assert_eq!(devfs_create(h, vattr.ino, name.as_ptr(), name.len(), 0o644, &mut a), 0);
+                let mut da = std::mem::zeroed::<DevFsAttr>();
+                assert_eq!(devfs_create(h, vattr.ino, name.as_ptr(), name.len(), 0o644, &mut a, &mut da), 0);
+                assert_eq!(da.ino, vattr.ino);
+                assert_eq!(a.parent_ino, vattr.ino);
                 if i == 0 {
                     let mut written = 0usize;
                     let payload = b"ffi_verified_payload";

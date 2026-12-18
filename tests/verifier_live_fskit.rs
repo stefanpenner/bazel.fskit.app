@@ -166,6 +166,46 @@ fn live_fskit_tree_neg_dentry_0555_large_batch_and_readdir_delete() {
         assert_eq!(stage_repl.responses[0].status.as_ref().unwrap().code, 0);
         assert_eq!(fs::metadata(&repl_path).unwrap().len(), blob1.size);
 
+        // 4b. 20x forced tree-artifact directory rebuild cycle (delete -> ENOENT probe -> re-stage -> immediate lstat + readdir).
+        // Guards against macOS 27 FSKit V3 leaving stale negative dentries on rebuilt declare_directory trees.
+        let rebuilt_tree = view_root.join("rebuild_parent/tree_out");
+        fs::create_dir_all(view_root.join("rebuild_parent")).unwrap();
+        for iter in 0..20 {
+            if rebuilt_tree.exists() {
+                fs::remove_dir_all(&rebuilt_tree).unwrap();
+            }
+            assert!(fs::symlink_metadata(&rebuilt_tree).is_err(), "iter {iter}: expected ENOENT after delete");
+            grpc.ready().await.unwrap();
+            let r: StageArtifactsResponse = grpc
+                .unary(
+                    tonic::Request::new(StageArtifactsRequest {
+                        build_id: format!("{ob_id}-b1"),
+                        artifacts: vec![
+                            StageArtifact {
+                                path: "rebuild_parent/tree_out/sub/a.rs".into(),
+                                locator: Some(blob_to_locator_any(blob1)),
+                            },
+                            StageArtifact {
+                                path: "rebuild_parent/tree_out/sub/b.rs".into(),
+                                locator: Some(blob_to_locator_any(blob2)),
+                            },
+                        ],
+                    }),
+                    PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StageArtifacts"),
+                    ProstCodec::<StageArtifactsRequest, StageArtifactsResponse>::default(),
+                )
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(r.responses[0].status.as_ref().unwrap().code, 0);
+            assert!(
+                fs::symlink_metadata(&rebuilt_tree).is_ok(),
+                "iter {iter}: rebuilt tree_out directory hit stale ENOENT after StageArtifacts!"
+            );
+            let sub_entries = fs::read_dir(rebuilt_tree.join("sub")).unwrap().count();
+            assert_eq!(sub_entries, 2, "iter {iter}: rebuilt tree_out/sub missing entries");
+        }
+
         // 5. Cleanup via VFS + FinalizeBuild + Clean
         let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
         fs::remove_dir_all(&batch_dir).unwrap();

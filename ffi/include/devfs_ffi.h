@@ -13,6 +13,7 @@ typedef struct DevFsHandle DevFsHandle;
 
 typedef struct DevFsAttr {
     uint64_t ino;
+    uint64_t parent_ino;
     uint32_t ftype;   /* 1=Reg, 2=Dir, 3=Symlink */
     uint32_t mode;
     uint32_t nlink;
@@ -59,10 +60,10 @@ int32_t devfs_setattr(const DevFsHandle *h, uint64_t ino,
                       bool set_mtime, uint32_t mtime_sec, uint32_t mtime_nsec,
                       DevFsAttr *out_attr);
 int32_t devfs_lookup(const DevFsHandle *h, uint64_t dir_ino, const uint8_t *name, size_t name_len, DevFsAttr *out_attr);
-int32_t devfs_create(const DevFsHandle *h, uint64_t dir_ino, const uint8_t *name, size_t name_len, uint32_t mode, DevFsAttr *out_attr);
-int32_t devfs_mkdir(const DevFsHandle *h, uint64_t dir_ino, const uint8_t *name, size_t name_len, uint32_t mode, DevFsAttr *out_attr);
-int32_t devfs_symlink(const DevFsHandle *h, uint64_t dir_ino, const uint8_t *name, size_t name_len, const uint8_t *target, size_t target_len, DevFsAttr *out_attr);
-int32_t devfs_readlink(const DevFsHandle *h, uint64_t ino, uint8_t *buf, size_t cap, size_t *out_len);
+int32_t devfs_create(const DevFsHandle *h, uint64_t dir_ino, const uint8_t *name, size_t name_len, uint32_t mode, DevFsAttr *out_attr, DevFsAttr *out_dir_attr);
+int32_t devfs_mkdir(const DevFsHandle *h, uint64_t dir_ino, const uint8_t *name, size_t name_len, uint32_t mode, DevFsAttr *out_attr, DevFsAttr *out_dir_attr);
+int32_t devfs_symlink(const DevFsHandle *h, uint64_t dir_ino, const uint8_t *name, size_t name_len, const uint8_t *target, size_t target_len, DevFsAttr *out_attr, DevFsAttr *out_dir_attr);
+int32_t devfs_readlink(const DevFsHandle *h, uint64_t ino, uint8_t *buf, size_t cap, size_t *out_len, DevFsAttr *out_attr);
 int32_t devfs_remove(const DevFsHandle *h, uint64_t dir_ino, const uint8_t *name, size_t name_len, bool is_dir, DevFsAttr *out_dir_attr);
 int32_t devfs_rename(const DevFsHandle *h, uint64_t from_dir, const uint8_t *from_name, size_t from_len, uint64_t to_dir, const uint8_t *to_name, size_t to_len);
 int32_t devfs_read(const DevFsHandle *h, uint64_t ino, uint64_t offset, uint8_t *buf, size_t len, size_t *out_read, DevFsAttr *out_attr);

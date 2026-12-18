@@ -15,6 +15,13 @@ public final class DevFSItem: FSItem, @unchecked Sendable {
     }
 }
 
+/// Lock-striped shard for live `DevFSItem` wrappers (16 shards eliminate global lock contention at 1M+ inodes).
+@available(macOS 27.0, *)
+private final class ItemShard: @unchecked Sendable {
+    let lock = NSLock()
+    var map: [UInt64: DevFSItem] = [:]
+}
+
 /// Native macOS 27.0 FSKit V3 Volume adapter over the exact same verified Rust `src/tcb/`.
 /// Implements:
 /// - `FSVolume.Handler` (core VFS operations)
@@ -31,8 +38,7 @@ public final class DevFSVolume: FSVolume,
 {
     public let handle: OpaquePointer
     public let rosPort: UInt16
-    private let itemLock = NSLock()
-    private var items: [UInt64: DevFSItem] = [:]
+    private let itemShards: [ItemShard] = (0..<16).map { _ in ItemShard() }
     private let remoteReadQueue = DispatchQueue(
         label: "app.fskit.bazel.remote-read",
         qos: .userInitiated,
@@ -81,10 +87,16 @@ public final class DevFSVolume: FSVolume,
         devfs_close(handle)
     }
 
+    @inline(__always)
+    private func shard(for ino: UInt64) -> ItemShard {
+        itemShards[Int(ino & 15)]
+    }
+
     private func cachedItem(for ino: UInt64) -> DevFSItem? {
-        itemLock.lock()
-        defer { itemLock.unlock() }
-        return items[ino]
+        let s = shard(for: ino)
+        s.lock.lock()
+        defer { s.lock.unlock() }
+        return s.map[ino]
     }
 
     private func revokeReplacedFile(ino replacedIno: UInt64) {
@@ -102,13 +114,14 @@ public final class DevFSVolume: FSVolume,
     }
 
     private func item(for ino: UInt64) -> DevFSItem {
-        itemLock.lock()
-        defer { itemLock.unlock() }
-        if let existing = items[ino] {
+        let s = shard(for: ino)
+        s.lock.lock()
+        defer { s.lock.unlock() }
+        if let existing = s.map[ino] {
             return existing
         }
         let created = DevFSItem(ino: ino)
-        items[ino] = created
+        s.map[ino] = created
         return created
     }
 
@@ -127,16 +140,20 @@ public final class DevFSVolume: FSVolume,
     private static func toFSAttributes(_ a: DevFsAttr) -> FSItem.Attributes {
         let attrs = FSItem.Attributes()
         attrs.fileID = FSItem.Identifier(a.ino)
+        attrs.parentID = FSItem.Identifier(a.parent_ino)
         attrs.type = toFSItemType(a.ftype)
         attrs.mode = a.mode
         attrs.linkCount = a.nlink
         attrs.uid = a.uid
         attrs.gid = a.gid
+        attrs.flags = 0
         attrs.size = a.size
         attrs.allocSize = (a.size + 4095) & ~4095
+        let ct = timespec(tv_sec: Int(a.ctime_sec), tv_nsec: Int(a.ctime_nsec))
         attrs.accessTime = timespec(tv_sec: Int(a.atime_sec), tv_nsec: Int(a.atime_nsec))
         attrs.modifyTime = timespec(tv_sec: Int(a.mtime_sec), tv_nsec: Int(a.mtime_nsec))
-        attrs.changeTime = timespec(tv_sec: Int(a.ctime_sec), tv_nsec: Int(a.ctime_nsec))
+        attrs.changeTime = ct
+        attrs.birthTime = ct
         return attrs
     }
 
@@ -155,7 +172,7 @@ public final class DevFSVolume: FSVolume,
         let caps = FSVolume.SupportedCapabilities()
         caps.supportsSymbolicLinks = true
         caps.supportsHardLinks = false
-        caps.supportsFastStatFS = true
+        caps.supportsFastStatFS = false
         caps.supportsHiddenFiles = true
         caps.supports64BitObjectIDs = true
         caps.supports2TBFiles = true
@@ -222,9 +239,10 @@ public final class DevFSVolume: FSVolume,
         replyHandler reply: @escaping ((any Error)?) -> Void
     ) {
         if let di = item as? DevFSItem, di.ino != devfs_root_ino(handle) {
-            itemLock.lock()
-            items.removeValue(forKey: di.ino)
-            itemLock.unlock()
+            let s = shard(for: di.ino)
+            s.lock.lock()
+            s.map.removeValue(forKey: di.ino)
+            s.lock.unlock()
         }
         reply(nil)
     }
@@ -318,13 +336,14 @@ public final class DevFSVolume: FSVolume,
         }
         let mode = newAttributes.isValid(.mode) ? newAttributes.mode : (type == .directory ? 0o755 : 0o644)
         var attr = DevFsAttr()
+        var dirAttr = DevFsAttr()
         let rc = name.data.withUnsafeBytes { raw -> Int32 in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return EINVAL }
             switch type {
             case .directory:
-                return devfs_mkdir(handle, dir.ino, base, raw.count, mode, &attr)
+                return devfs_mkdir(handle, dir.ino, base, raw.count, mode, &attr, &dirAttr)
             case .file:
-                return devfs_create(handle, dir.ino, base, raw.count, mode, &attr)
+                return devfs_create(handle, dir.ino, base, raw.count, mode, &attr, &dirAttr)
             default:
                 return ENOTSUP
             }
@@ -333,8 +352,6 @@ public final class DevFSVolume: FSVolume,
             reply(nil, Self.posixError(rc))
             return
         }
-        var dirAttr = DevFsAttr()
-        _ = devfs_getattr(handle, dir.ino, &dirAttr)
         let newItem = item(for: attr.ino)
         reply(
             FSCreateItemResult(
@@ -361,19 +378,18 @@ public final class DevFSVolume: FSVolume,
             return
         }
         var attr = DevFsAttr()
+        var dirAttr = DevFsAttr()
         let rc = name.data.withUnsafeBytes { nRaw -> Int32 in
             contents.data.withUnsafeBytes { tRaw -> Int32 in
                 guard let nb = nRaw.bindMemory(to: UInt8.self).baseAddress,
                       let tb = tRaw.bindMemory(to: UInt8.self).baseAddress else { return EINVAL }
-                return devfs_symlink(handle, dir.ino, nb, nRaw.count, tb, tRaw.count, &attr)
+                return devfs_symlink(handle, dir.ino, nb, nRaw.count, tb, tRaw.count, &attr, &dirAttr)
             }
         }
         if rc != 0 {
             reply(nil, Self.posixError(rc))
             return
         }
-        var dirAttr = DevFsAttr()
-        _ = devfs_getattr(handle, dir.ino, &dirAttr)
         let sym = item(for: attr.ino)
         reply(
             FSCreateSymlinkResult(
@@ -406,16 +422,18 @@ public final class DevFSVolume: FSVolume,
             reply(nil, Self.posixError(EINVAL))
             return
         }
-        var buf = [UInt8](repeating: 0, count: 4096)
         var outLen = 0
-        let rc = devfs_readlink(handle, di.ino, &buf, buf.count, &outLen)
+        var attr = DevFsAttr()
+        let (rc, targetData) = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) { buf -> (Int32, Data) in
+            let code = devfs_readlink(handle, di.ino, buf.baseAddress, buf.count, &outLen, &attr)
+            if code != 0 { return (code, Data()) }
+            return (0, Data(bytes: buf.baseAddress!, count: outLen))
+        }
         if rc != 0 {
             reply(nil, Self.posixError(rc))
             return
         }
-        var attr = DevFsAttr()
-        _ = devfs_getattr(handle, di.ino, &attr)
-        let target = FSFileName(data: Data(buf[0..<outLen]))
+        let target = FSFileName(data: targetData)
         reply(FSReadSymlinkResult(contents: target, symlinkAttributes: Self.toFSAttributes(attr)), nil)
     }
 
