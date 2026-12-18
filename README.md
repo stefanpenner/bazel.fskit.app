@@ -162,7 +162,7 @@ Built-in lock-free telemetry (`src/metrics.rs`) covering **Latency**, **Traffic 
   ```bash
   /Applications/bazel.fskit.app/Contents/MacOS/bazel.fskit --status
   ```
-  Key numbers to check: `Network avoided %` (`staged_bytes` vs `net_fetched`), `CAS local hit %`, `builds ok / failed`, `VFS/ROS/CAS/SHA-256 errors` (with last error string if non-zero), `Dirty RAM buffer` + `spills`, and live `Process RSS` of `DevFSExtension` and `bazel.fskit`.
+  Key numbers to check: `Network avoided %` (`staged_bytes` vs `net_fetched`), `CAS local hit %`, `builds ok / failed`, `VFS/ROS/CAS/SHA-256 errors` (with last error string if non-zero), `Dirty RAM buffer` + `spills`, and live `Process RSS` of `BazelFSExtension` and `bazel.fskit`.
 - **Prometheus scrape endpoint** (`0.0.4` histograms, counters, gauges):
   ```bash
   curl http://127.0.0.1:9108/metrics
@@ -184,7 +184,7 @@ Bazel 9.3+ (--experimental_remote_output_service=grpc://127.0.0.1:8980)
 bazel.fskit.app --serve (unsandboxed host: :8980 ROS proxy, :9108 Prometheus)
         │  gRPC (:8981) + exact O_CREAT|O_EXCL negative-dentry invalidation
         ▼
-DevFSExtension.appex (sandboxed FSKit V3 module mounted at ~/.bazel/mnt)
+BazelFSExtension.appex (sandboxed FSKit V3 module mounted at ~/.bazel/mnt)
   ├─ Swift FSKit V3 adapter (fskit/DevFSVolume.swift)
   │    Handler + ReadWriteHandler + DataCacheHandler (.readCache/.writeBack)
   │    XattrHandler (devfs.sha256, zero AppleDouble) + concurrent remoteReadQueue

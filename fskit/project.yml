@@ -39,19 +39,19 @@ targets:
           - "CoreFoundation"
     dependencies:
       - package: Sparkle
-      - target: DevFSExtension
+      - target: BazelFSExtension
         embed: true
         copy:
           destination: productsDirectory
           subpath: "$(CONTENTS_FOLDER_PATH)/Extensions"
-  DevFSExtension:
+  BazelFSExtension:
     type: app-extension
     platform: macOS
     sources:
       - path: DevFSVolume.swift
-      - path: DevFSExtension.swift
+      - path: BazelFSExtension.swift
     entitlements:
-      path: DevFSExtension.entitlements
+      path: BazelFSExtension.entitlements
       properties:
         com.apple.developer.fskit.fsmodule: true
         com.apple.security.app-sandbox: true
@@ -60,7 +60,7 @@ targets:
     settings:
       base:
         INFOPLIST_FILE: Info.plist
-        PRODUCT_NAME: DevFSExtension
+        PRODUCT_NAME: BazelFSExtension
         PRODUCT_BUNDLE_IDENTIFIER: app.fskit.bazel.extension
         SWIFT_OBJC_BRIDGING_HEADER: DevFS-Bridging-Header.h
         OTHER_LDFLAGS:

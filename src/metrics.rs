@@ -104,7 +104,7 @@ impl Histogram {
     }
 }
 
-/// Metrics collected inside the FSKit extension (`DevFSExtension.appex`).
+/// Metrics collected inside the FSKit extension (`BazelFSExtension.appex`).
 pub struct ExtensionMetrics {
     started_at: Instant,
     // 1. Latency

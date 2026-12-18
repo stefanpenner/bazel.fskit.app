@@ -81,7 +81,7 @@ echo "==> Verifying codesign & bundle/team identifiers BEFORE touching $APP_DST.
 codesign --verify --deep --strict "$STAGE_APP"
 STAGE_TEAM="$(codesign -dvv "$STAGE_APP" 2>&1 | awk -F= '/^TeamIdentifier=/{print $2}')"
 STAGE_BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$STAGE_APP/Contents/Info.plist")"
-STAGE_EXT_BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$STAGE_APP/Contents/Extensions/DevFSExtension.appex/Contents/Info.plist")"
+STAGE_EXT_BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$STAGE_APP/Contents/Extensions/BazelFSExtension.appex/Contents/Info.plist")"
 
 if [[ "$STAGE_TEAM" != "$TEAM_ID" ]]; then
   echo "ERROR: TeamIdentifier mismatch: got '$STAGE_TEAM', expected '$TEAM_ID'" >&2
@@ -103,7 +103,7 @@ rm -rf "$STAGE_APP"
 echo "==> Restarting LaunchAgent gui/$(id -u)/app.fskit.bazel..."
 launchctl kickstart -k "gui/$(id -u)/app.fskit.bazel" || open "$APP_DST"
 
-# When DevFSExtension.appex is replaced in place while mounted, fskitd briefly recycles
+# When BazelFSExtension.appex is replaced in place while mounted, fskitd briefly recycles
 # the old extension (returning Resource busy for ~1s). Retry kickstart once if needed.
 for attempt in 1 2; do
   sleep 2

@@ -7,13 +7,13 @@
     <key>CFBundleDisplayName</key>
     <string>bazel.fskit.app</string>
     <key>CFBundleExecutable</key>
-    <string>DevFSExtension</string>
+    <string>BazelFSExtension</string>
     <key>CFBundleIdentifier</key>
     <string>app.fskit.bazel.extension</string>
     <key>CFBundleInfoDictionaryVersion</key>
     <string>6.0</string>
     <key>CFBundleName</key>
-    <string>DevFSExtension</string>
+    <string>BazelFSExtension</string>
     <key>CFBundlePackageType</key>
     <string>XPC!</string>
     <key>CFBundleShortVersionString</key>

@@ -2,8 +2,8 @@
 
 ## 1. Physics Floor (What Hardware, macOS 27.0, and Bazel 9.3+ Already Guarantee)
 - **Apple Silicon NVMe + APFS + XNU UBC**: atomic POSIX `rename()`, kernel unified buffer cache (`FSVolume.DataCacheHandler`), zero-copy local reads once hydrated.
-- **macOS 27.0 FSKit V3 (`lifs`)**: user-space filesystem extension (`DevFSExtension.appex`) with `Handler`, `ReadWriteHandler`, `DataCacheHandler`, and `XattrHandler` (`devfs.sha256` + `com.apple.*` no-op = zero `._*` AppleDouble).
-  - *Hard OS floor*: FSKit V3 has **no directory negative-cache invalidation API** (`setCacheState` rejects directories with `kIOReturnBadArgument`), and App Sandbox (`com.apple.security.app-sandbox`) blocks `DevFSExtension` from opening paths inside its own mount.
+- **macOS 27.0 FSKit V3 (`lifs`)**: user-space filesystem extension (`BazelFSExtension.appex`) with `Handler`, `ReadWriteHandler`, `DataCacheHandler`, and `XattrHandler` (`devfs.sha256` + `com.apple.*` no-op = zero `._*` AppleDouble).
+  - *Hard OS floor*: FSKit V3 has **no directory negative-cache invalidation API** (`setCacheState` rejects directories with `kIOReturnBadArgument`), and App Sandbox (`com.apple.security.app-sandbox`) blocks `BazelFSExtension` from opening paths inside its own mount.
 - **Bazel 9.3+ `BazelOutputService` + REv2 `ByteStream/Read`**: Bazel declares every remote cache artifact by `(sha256, size)` via `StageArtifacts`, reads digests via `--unix_digest_hash_attribute_name=devfs.sha256`, and tears down views cleanly via `Clean`.
 - **Disposable-session scope**: views are ephemeral build outputs (`~/.bazel/mnt`); unmounting/rebooting starts a new `mount_epoch` (`ESTALE`). Only verified CAS blobs (`~/.bazel/cas/blobs`) persist across restarts.
 

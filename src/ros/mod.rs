@@ -206,7 +206,7 @@ pub struct BatchStatResponseItem { #[prost(message, optional, tag = "1")] pub st
 pub struct BatchStatResponse { #[prost(message, repeated, tag = "1")] pub responses: Vec<BatchStatResponseItem> }
 
 // ============================================================================
-// Extension-Side BazelOutputService (runs inside DevFSExtension on :8981)
+// Extension-Side BazelOutputService (runs inside BazelFSExtension on :8981)
 // ============================================================================
 
 struct OutputBaseState { view_id: ViewId, view_name: String }
@@ -755,7 +755,7 @@ impl Drop for RosServer {
 // ============================================================================
 //
 // FSKit V3 (`lifs`) caches negative lookup dentries in XNU's VFS namecache and
-// provides no directory-invalidation API (and App Sandbox blocks DevFSExtension
+// provides no directory-invalidation API (and App Sandbox blocks BazelFSExtension
 // from opening its own mount). The unsandboxed host proxy busts exact negative
 // dentries via `open(O_CREAT|O_EXCL)` and tracks per-inode causal sequences so
 // concurrent `StageArtifacts` RPCs wait ONLY on shared ancestors/paths — ZERO

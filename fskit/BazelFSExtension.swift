@@ -116,6 +116,6 @@ public final class DevFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
 
 @available(macOS 27.0, *)
 @main
-struct DevFSExtension: UnaryFileSystemExtension {
+struct BazelFSExtension: UnaryFileSystemExtension {
     let fileSystem = DevFSFileSystem()
 }

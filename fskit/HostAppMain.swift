@@ -492,7 +492,7 @@ struct DevFSHostApp {
             guard let sp = trimmed.firstIndex(where: { $0 == " " || $0 == "\t" }) else { continue }
             guard let kb = Double(trimmed[..<sp]) else { continue }
             let comm = trimmed[sp...].trimmingCharacters(in: .whitespaces)
-            if comm.hasSuffix("/DevFSExtension") || comm == "DevFSExtension" {
+            if comm.hasSuffix("/BazelFSExtension") || comm == "BazelFSExtension" {
                 extKB += kb
             } else if comm.hasSuffix("/bazel.fskit") || comm == "bazel.fskit" {
                 hostKB += kb
