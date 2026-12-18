@@ -102,11 +102,14 @@ xcodebuild -project BazelFSKit.xcodeproj -scheme bazel.fskit -configuration Rele
   DEVELOPMENT_TEAM=<YOUR_TEAM_ID> \
   DEVFS_FFI_LIB="$LIB_A" build
 
-# Install into /Applications cleanly (use ditto / verify source exists first so fskitd keeps the module enabled)
+# Install/update into /Applications in-place (preserves macOS fskitd approval; never rm -rf before verifying build!)
 test -d build/DerivedData/Build/Products/Release/bazel.fskit.app
-ditto build/DerivedData/Build/Products/Release/bazel.fskit.app /Applications/bazel.fskit.app
+codesign --verify --deep --strict build/DerivedData/Build/Products/Release/bazel.fskit.app
+mkdir -p /Applications/bazel.fskit.app
+rsync -a --delete build/DerivedData/Build/Products/Release/bazel.fskit.app/ /Applications/bazel.fskit.app/
 rm -rf build/DerivedData/Build/Products/Release/bazel.fskit.app
 open /Applications/bazel.fskit.app
+# Or simply run: ./scripts/deploy.sh
 ```
 
 ### 2. Enable the FSKit extension (once)
