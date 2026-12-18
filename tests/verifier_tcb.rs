@@ -1015,3 +1015,57 @@ fn l1_cas_put_reader_streams_accurately() {
         vec![0x5Au8; 64]
     );
 }
+
+#[test]
+fn neg_tracker_fifo_never_drops_fresh_enoent() {
+    let dir = CleanupDir(tmp_dir("neg_fifo"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let core = FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20).with_neg_cap(4);
+    let vid = core.project_view(b"v", &Manifest::default(), true).unwrap();
+    let (vdir, _) = core.lookup(core.root_ino(), b"v").unwrap();
+
+    // Saturate past cap=4 (simulating >262k ENOENT probes across worktrees).
+    for i in 0..10 {
+        let name = format!("probe_{i}");
+        assert_eq!(core.lookup(vdir, name.as_bytes()).unwrap_err(), FsError::NotFound);
+    }
+    let snap = core.telemetry_snapshot();
+    assert_eq!(snap.neg_entries_tracked, 4);
+    assert_eq!(snap.neg_entries_cap, 4);
+    assert_eq!(snap.neg_entries_evicted, 6);
+
+    // Most recent probe ("probe_9") MUST still be tracked and flagged for XNU neg-bust on stage!
+    let blob = cas.put_bytes(b"no_ar_payload").unwrap();
+    let out = core.stage_file_tracked(vid, b"probe_9", blob, true).unwrap();
+    assert_eq!(out.neg_hit_rel_paths, vec![b"probe_9".to_vec()]);
+
+    // Batched stat_paths sees the staged file with its BlobId.
+    let stats = core.stat_paths(vid, &[b"probe_9", b"missing"]).unwrap();
+    assert!(matches!(stats[0], Some(devfs::tcb::core::PathStat::File { blob: Some(b), .. }) if b == blob));
+    assert!(stats[1].is_none());
+}
+
+#[test]
+fn rpc_guard_raii_never_leaks_on_cancel() {
+    use devfs::metrics::ProxyMetrics;
+    use std::sync::atomic::Ordering;
+
+    let m = Arc::new(ProxyMetrics::new());
+    let cancel_flag = {
+        let guard = m.start_rpc(2);
+        assert_eq!(m.inflight_ros_rpcs.load(Ordering::Relaxed), 1);
+        let flag = guard.cancelled_flag();
+        assert!(!flag.load(Ordering::Relaxed));
+        flag
+        // guard dropped without finish() -> simulates cancelled gRPC future!
+    };
+    assert!(cancel_flag.load(Ordering::Relaxed));
+    assert_eq!(m.inflight_ros_rpcs.load(Ordering::Relaxed), 0);
+    assert_eq!(m.ros_cancelled.load(Ordering::Relaxed), 1);
+
+    let guard_ok = m.start_rpc(2);
+    assert_eq!(m.inflight_ros_rpcs.load(Ordering::Relaxed), 1);
+    guard_ok.finish(None);
+    assert_eq!(m.inflight_ros_rpcs.load(Ordering::Relaxed), 0);
+    assert_eq!(m.ros_cancelled.load(Ordering::Relaxed), 1);
+}

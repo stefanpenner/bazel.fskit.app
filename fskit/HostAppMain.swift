@@ -212,6 +212,7 @@ struct DevFSHostApp {
         let vfsEnoent = UInt64(parseMetricValue(lines, name: "bazelfs_vfs_enoent_total"))
         let vfsExpected = UInt64(parseMetricValue(lines, name: "bazelfs_vfs_expected_errnos_total"))
         let rosErr = UInt64(sumMetric(lines, name: "bazelfs_ros_errors_total"))
+        let rosCancelled = UInt64(parseMetricValue(lines, name: "bazelfs_ros_cancelled_total"))
         let casErr = UInt64(parseMetricValue(lines, name: "bazelfs_cas_fetch_errors_total"))
         let integrityErr = UInt64(parseMetricValue(lines, name: "bazelfs_cas_integrity_mismatches_total"))
         let lastVfsErr = parseComment(lines, prefix: "# LAST_VFS_ERROR:")
@@ -223,6 +224,8 @@ struct DevFSHostApp {
         let views = UInt64(parseMetricValue(lines, name: "bazelfs_active_views"))
         let inodes = UInt64(parseMetricValue(lines, name: "bazelfs_inodes_total"))
         let negTracked = UInt64(parseMetricValue(lines, name: "bazelfs_neg_entries_tracked"))
+        let negCap = max(1.0, parseMetricValue(lines, name: "bazelfs_neg_entries_cap"))
+        let negEvicted = UInt64(parseMetricValue(lines, name: "bazelfs_neg_entries_evicted_total"))
         let dirtyMem = parseMetricValue(lines, name: "bazelfs_dirty_mem_bytes")
         let dirtyCap = max(1.0, parseMetricValue(lines, name: "bazelfs_dirty_mem_cap_bytes"))
         let dirtyDiskFiles = UInt64(parseMetricValue(lines, name: "bazelfs_dirty_disk_files"))
@@ -267,7 +270,7 @@ struct DevFSHostApp {
         print("3. ERRORS")
         print("  VFS errors         : \(vfsErr)  (expected probes: \(vfsEnoent) ENOENT, \(vfsExpected) EEXIST/EROFS/ENOTEMPTY)")
         if let e = lastVfsErr { print("    last VFS error   : \(e)") }
-        print("  ROS errors         : \(rosErr)")
+        print("  ROS errors         : \(rosErr)  (client_cancelled=\(rosCancelled))")
         if let e = lastRosErr { print("    last ROS error   : \(e)") }
         print("  CAS fetch errors   : \(casErr)")
         print("  SHA-256 mismatches : \(integrityErr)")
@@ -277,6 +280,6 @@ struct DevFSHostApp {
         print("  Active views       : \(views) worktree views  (\(inodes) live inodes)")
         print("  Dirty RAM buffer   : \(fmtBytes(dirtyMem)) / \(fmtBytes(dirtyCap)) (\(String(format: "%.1f%%", dirtyMem / dirtyCap * 100.0))) | spilled_files=\(dirtyDiskFiles) (spills=\(dirtySpills))")
         print("  Process RSS        : extension=\(fmtBytes(rss.ext)), host_proxy=\(fmtBytes(rss.host))")
-        print("  Neg-dentry table   : \(negTracked) / 131072 (\(String(format: "%.1f%%", Double(negTracked) / 131072.0 * 100.0)))")
+        print("  Neg-dentry table   : \(negTracked) / \(UInt64(negCap)) (\(String(format: "%.1f%%", Double(negTracked) / negCap * 100.0))) | fifo_evicted=\(negEvicted)")
     }
 }

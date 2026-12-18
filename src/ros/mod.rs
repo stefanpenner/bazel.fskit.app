@@ -542,24 +542,32 @@ impl BazelRosService {
             .batch_stats
             .fetch_add(req.paths.len() as u64, Ordering::SeqCst);
 
-        let mut responses = Vec::with_capacity(req.paths.len());
-        for p in req.paths {
-            let clean_p = p.trim_start_matches('/');
-            let stat = match self.core.stat_path(view_id, clean_p.as_bytes()) {
-                Ok(Some(PathStat::File { blob, .. })) => Some(BatchStat {
+        let clean_paths: Vec<&[u8]> = req
+            .paths
+            .iter()
+            .map(|p| p.trim_start_matches('/').as_bytes())
+            .collect();
+        let stats = self
+            .core
+            .stat_paths(view_id, &clean_paths)
+            .map_err(|e| Status::internal(format!("BatchStat failed: {e:?}")))?;
+        let mut responses = Vec::with_capacity(stats.len());
+        for st in stats {
+            let stat = match st {
+                Some(PathStat::File { blob, .. }) => Some(BatchStat {
                     r#type: Some(BatchStatType::File(BatchStatFile {
                         locator: blob.map(blob_to_locator_any),
                     })),
                 }),
-                Ok(Some(PathStat::Symlink { target })) => Some(BatchStat {
+                Some(PathStat::Symlink { target }) => Some(BatchStat {
                     r#type: Some(BatchStatType::Symlink(BatchStatSymlink {
                         target: String::from_utf8_lossy(&target).into_owned(),
                     })),
                 }),
-                Ok(Some(PathStat::Dir)) => Some(BatchStat {
+                Some(PathStat::Dir) => Some(BatchStat {
                     r#type: Some(BatchStatType::Directory(BatchStatDir {})),
                 }),
-                _ => None,
+                None => None,
             };
             responses.push(BatchStatResponseItem { stat });
         }
@@ -732,7 +740,7 @@ impl NamedService for BazelRosService {
     const NAME: &'static str = "bazel_output_service.BazelOutputService";
 }
 
-macro_rules! unary_svc {
+macro_rules! blocking_unary_svc {
     ($name:ident, $req:ty, $resp:ty, $method:ident) => {
         struct $name(BazelRosService);
         impl UnaryService<$req> for $name {
@@ -740,7 +748,13 @@ macro_rules! unary_svc {
             type Future = Pin<Box<dyn Future<Output = Result<tonic::Response<$resp>, Status>> + Send>>;
             fn call(&mut self, request: tonic::Request<$req>) -> Self::Future {
                 let svc = self.0.clone();
-                Box::pin(async move { svc.$method(request.into_inner()).map(tonic::Response::new) })
+                let req = request.into_inner();
+                Box::pin(async move {
+                    tokio::task::spawn_blocking(move || svc.$method(req))
+                        .await
+                        .map_err(|e| Status::internal(format!("ros task panicked: {e}")))?
+                        .map(tonic::Response::new)
+                })
             }
         }
     };
@@ -793,11 +807,11 @@ fn decode_hex_paths(s: &str) -> Vec<PathBuf> {
     out
 }
 
-unary_svc!(CleanSvc, CleanRequest, CleanResponse, handle_clean);
-unary_svc!(StartBuildSvc, StartBuildRequest, StartBuildResponse, handle_start_build);
-unary_svc!(FinalizeArtifactsSvc, FinalizeArtifactsRequest, FinalizeArtifactsResponse, handle_finalize_artifacts);
-unary_svc!(FinalizeBuildSvc, FinalizeBuildRequest, FinalizeBuildResponse, handle_finalize_build);
-unary_svc!(BatchStatSvc, BatchStatRequest, BatchStatResponse, handle_batch_stat);
+blocking_unary_svc!(CleanSvc, CleanRequest, CleanResponse, handle_clean);
+blocking_unary_svc!(StartBuildSvc, StartBuildRequest, StartBuildResponse, handle_start_build);
+blocking_unary_svc!(FinalizeArtifactsSvc, FinalizeArtifactsRequest, FinalizeArtifactsResponse, handle_finalize_artifacts);
+blocking_unary_svc!(FinalizeBuildSvc, FinalizeBuildRequest, FinalizeBuildResponse, handle_finalize_build);
+blocking_unary_svc!(BatchStatSvc, BatchStatRequest, BatchStatResponse, handle_batch_stat);
 
 struct StageArtifactsSvc(BazelRosService);
 impl UnaryService<StageArtifactsRequest> for StageArtifactsSvc {
@@ -993,20 +1007,26 @@ impl RosVfsProxy {
     }
 }
 
-fn bust_neg_entry(view_root: &Path, rel_path: &Path) {
+fn bust_neg_entry(view_root: &Path, rel_path: &Path) -> i32 {
     // 1 single `open(O_CREAT|O_EXCL)` on the already-staged path triggers XNU `namei` CREATE intent,
     // purging the cached negative dentry and returning EEXIST in ~0.33 ms (12x faster than sentinel create+unlink,
     // zero sentinel files, zero setXattr/close/remove XPC hops!).
     let full = view_root.join(rel_path);
-    if let Ok(f) = std::fs::OpenOptions::new()
+    match std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&full)
     {
-        drop(f);
-        let _ = std::fs::remove_file(&full);
+        Ok(f) => {
+            drop(f);
+            let _ = std::fs::remove_file(&full);
+            0
+        }
+        Err(e) => e.raw_os_error().unwrap_or(-1),
     }
 }
+
+static LAST_SLOW_BUST_SEC: AtomicU64 = AtomicU64::new(0);
 
 impl NamedService for RosVfsProxy {
     const NAME: &'static str = "bazel_output_service.BazelOutputService";
@@ -1019,12 +1039,12 @@ impl UnaryService<CleanRequest> for ProxyCleanSvc {
     fn call(&mut self, request: tonic::Request<CleanRequest>) -> Self::Future {
         let p = self.0.clone();
         Box::pin(async move {
-            let t0 = p.metrics.begin_rpc();
+            let guard = p.metrics.start_rpc(0);
             let res: Result<CleanResponse, Status> = p
                 .forward_unary("/bazel_output_service.BazelOutputService/Clean", request.into_inner())
                 .await;
             let err_s = res.as_ref().err().map(|e| format!("{:?}: {}", e.code(), e.message()));
-            p.metrics.end_rpc(0, t0, err_s.as_deref());
+            guard.finish(err_s.as_deref());
             Ok(tonic::Response::new(res?))
         })
     }
@@ -1037,7 +1057,7 @@ impl UnaryService<StartBuildRequest> for ProxyStartBuildSvc {
     fn call(&mut self, request: tonic::Request<StartBuildRequest>) -> Self::Future {
         let p = self.0.clone();
         Box::pin(async move {
-            let t0 = p.metrics.begin_rpc();
+            let guard = p.metrics.start_rpc(1);
             let req = request.into_inner();
             let build_id = req.build_id.clone();
             let prefix = req.output_path_prefix.clone();
@@ -1045,7 +1065,7 @@ impl UnaryService<StartBuildRequest> for ProxyStartBuildSvc {
                 .forward_unary("/bazel_output_service.BazelOutputService/StartBuild", req)
                 .await;
             let err_s = res.as_ref().err().map(|e| format!("{:?}: {}", e.code(), e.message()));
-            p.metrics.end_rpc(1, t0, err_s.as_deref());
+            guard.finish(err_s.as_deref());
             let resp = res?;
             let view_root = if !prefix.is_empty() {
                 PathBuf::from(&prefix).join(&resp.output_path_suffix)
@@ -1067,7 +1087,8 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
     fn call(&mut self, request: tonic::Request<StageArtifactsRequest>) -> Self::Future {
         let p = self.0.clone();
         Box::pin(async move {
-            let t0 = p.metrics.begin_rpc();
+            let guard = p.metrics.start_rpc(2);
+            let cancel_flag = guard.cancelled_flag();
             let req = request.into_inner();
             let build_id = req.build_id.clone();
             let upstream_res: Result<tonic::Response<StageArtifactsResponse>, Status> = p
@@ -1077,7 +1098,7 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
                 Ok(r) => r,
                 Err(e) => {
                     let msg = format!("{:?}: {}", e.code(), e.message());
-                    p.metrics.end_rpc(2, t0, Some(&msg));
+                    guard.finish(Some(&msg));
                     return Err(e);
                 }
             };
@@ -1093,18 +1114,39 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
                     let metrics = Arc::clone(&p.metrics);
                     let _ = tokio::task::spawn_blocking(move || {
                         for rel_path in inval_paths {
-                            metrics.inflight_neg_busts.fetch_add(1, Ordering::Relaxed);
+                            if cancel_flag.load(Ordering::Relaxed) {
+                                break;
+                            }
+                            let inflight = metrics.inflight_neg_busts.fetch_add(1, Ordering::Relaxed) + 1;
                             let tb = std::time::Instant::now();
-                            bust_neg_entry(&view_root, &rel_path);
-                            metrics.neg_bust_latency.observe(tb.elapsed());
+                            let err_no = bust_neg_entry(&view_root, &rel_path);
+                            let elapsed = tb.elapsed();
+                            metrics.neg_bust_latency.observe(elapsed);
                             metrics.neg_bust_paths_total.fetch_add(1, Ordering::Relaxed);
                             metrics.inflight_neg_busts.fetch_sub(1, Ordering::Relaxed);
+                            if elapsed.as_millis() >= 100 {
+                                let now_sec = current_mount_epoch();
+                                let prev = LAST_SLOW_BUST_SEC.load(Ordering::Relaxed);
+                                if now_sec >= prev + 5
+                                    && LAST_SLOW_BUST_SEC
+                                        .compare_exchange(prev, now_sec, Ordering::Relaxed, Ordering::Relaxed)
+                                        .is_ok()
+                                {
+                                    eprintln!(
+                                        "bazel.fskit: slow neg-bust {}ms errno={} inflight={} path={}",
+                                        elapsed.as_millis(),
+                                        err_no,
+                                        inflight,
+                                        rel_path.display()
+                                    );
+                                }
+                            }
                         }
                     })
                     .await;
                 }
             }
-            p.metrics.end_rpc(2, t0, None);
+            guard.finish(None);
             Ok(tonic::Response::new(upstream_resp.into_inner()))
         })
     }
@@ -1118,8 +1160,8 @@ impl UnaryService<FinalizeArtifactsRequest> for ProxyFinalizeArtifactsSvc {
         let p = self.0.clone();
         // FinalizeArtifacts is a no-op in BazelRosService; reply immediately without an extra TCP hop!
         Box::pin(async move {
-            let t0 = p.metrics.begin_rpc();
-            p.metrics.end_rpc(3, t0, None);
+            let guard = p.metrics.start_rpc(3);
+            guard.finish(None);
             Ok(tonic::Response::new(FinalizeArtifactsResponse {}))
         })
     }
@@ -1132,7 +1174,7 @@ impl UnaryService<FinalizeBuildRequest> for ProxyFinalizeBuildSvc {
     fn call(&mut self, request: tonic::Request<FinalizeBuildRequest>) -> Self::Future {
         let p = self.0.clone();
         Box::pin(async move {
-            let t0 = p.metrics.begin_rpc();
+            let guard = p.metrics.start_rpc(4);
             let req = request.into_inner();
             let build_id = req.build_id.clone();
             let ok_build = req.build_successful;
@@ -1140,7 +1182,7 @@ impl UnaryService<FinalizeBuildRequest> for ProxyFinalizeBuildSvc {
                 .forward_unary("/bazel_output_service.BazelOutputService/FinalizeBuild", req)
                 .await;
             let err_s = res.as_ref().err().map(|e| format!("{:?}: {}", e.code(), e.message()));
-            p.metrics.end_rpc(4, t0, err_s.as_deref());
+            guard.finish(err_s.as_deref());
             let resp = res?;
             if ok_build {
                 p.metrics.builds_succeeded.fetch_add(1, Ordering::Relaxed);
@@ -1160,12 +1202,12 @@ impl UnaryService<BatchStatRequest> for ProxyBatchStatSvc {
     fn call(&mut self, request: tonic::Request<BatchStatRequest>) -> Self::Future {
         let p = self.0.clone();
         Box::pin(async move {
-            let t0 = p.metrics.begin_rpc();
+            let guard = p.metrics.start_rpc(5);
             let res: Result<BatchStatResponse, Status> = p
                 .forward_unary("/bazel_output_service.BazelOutputService/BatchStat", request.into_inner())
                 .await;
             let err_s = res.as_ref().err().map(|e| format!("{:?}: {}", e.code(), e.message()));
-            p.metrics.end_rpc(5, t0, err_s.as_deref());
+            guard.finish(err_s.as_deref());
             Ok(tonic::Response::new(res?))
         })
     }

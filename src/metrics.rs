@@ -7,7 +7,7 @@ use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -179,9 +179,9 @@ impl ExtensionMetrics {
             if errno == 2 {
                 // ENOENT (expected on negative lookups / Bazel probes)
                 self.vfs_enoent[op_idx].fetch_add(1, Ordering::Relaxed);
-            } else if errno == 17 || errno == 30 || errno == 66 || errno == 93 {
+            } else if errno == 17 || errno == 30 || errno == 66 || errno == 70 || errno == 93 {
                 // Expected POSIX probes: EEXIST(17), EROFS(30 on mount-root Spotlight/Finder probes),
-                // ENOTEMPTY(66 on Bazel rmdir probes), ENOATTR(93 on xattr probes)
+                // ENOTEMPTY(66 on Bazel rmdir probes), ESTALE(70 after Clean retires a view), ENOATTR(93)
                 self.vfs_expected_errnos.fetch_add(1, Ordering::Relaxed);
             } else if errno != 0 {
                 self.vfs_errors[op_idx].fetch_add(1, Ordering::Relaxed);
@@ -296,9 +296,17 @@ impl ExtensionMetrics {
         let _ = writeln!(out, "# TYPE bazelfs_inodes_total gauge");
         let _ = writeln!(out, "bazelfs_inodes_total {}", snap.inodes_total);
 
-        let _ = writeln!(out, "# HELP bazelfs_neg_entries_tracked Negative-lookup entries tracked (cap 131072).");
+        let _ = writeln!(out, "# HELP bazelfs_neg_entries_tracked Negative-lookup entries currently tracked (FIFO-evicting).");
         let _ = writeln!(out, "# TYPE bazelfs_neg_entries_tracked gauge");
         let _ = writeln!(out, "bazelfs_neg_entries_tracked {}", snap.neg_entries_tracked);
+
+        let _ = writeln!(out, "# HELP bazelfs_neg_entries_cap Capacity of the FIFO negative-lookup tracker.");
+        let _ = writeln!(out, "# TYPE bazelfs_neg_entries_cap gauge");
+        let _ = writeln!(out, "bazelfs_neg_entries_cap {}", snap.neg_entries_cap);
+
+        let _ = writeln!(out, "# HELP bazelfs_neg_entries_evicted_total Total oldest negative-lookup entries evicted by FIFO cap.");
+        let _ = writeln!(out, "# TYPE bazelfs_neg_entries_evicted_total counter");
+        let _ = writeln!(out, "bazelfs_neg_entries_evicted_total {}", snap.neg_entries_evicted);
 
         let _ = writeln!(out, "# HELP bazelfs_cas_verified_blobs Verified CAS blobs currently warm in memory.");
         let _ = writeln!(out, "# TYPE bazelfs_cas_verified_blobs gauge");
@@ -331,6 +339,7 @@ pub struct ProxyMetrics {
     pub neg_bust_latency: Histogram,
     ros_rpcs: [AtomicU64; 6],
     ros_errors: [AtomicU64; 6],
+    pub ros_cancelled: AtomicU64,
     pub builds_succeeded: AtomicU64,
     pub builds_failed: AtomicU64,
     pub neg_bust_paths_total: AtomicU64,
@@ -353,12 +362,28 @@ impl ProxyMetrics {
             neg_bust_latency: Histogram::new(),
             ros_rpcs: std::array::from_fn(|_| AtomicU64::new(0)),
             ros_errors: std::array::from_fn(|_| AtomicU64::new(0)),
+            ros_cancelled: AtomicU64::new(0),
             builds_succeeded: AtomicU64::new(0),
             builds_failed: AtomicU64::new(0),
             neg_bust_paths_total: AtomicU64::new(0),
             inflight_ros_rpcs: AtomicI64::new(0),
             inflight_neg_busts: AtomicI64::new(0),
             last_ros_error: Mutex::new(String::new()),
+        }
+    }
+
+    /// Starts an RAII-guarded ROS RPC measurement. Dropping the guard without calling
+    /// `finish()` (e.g. client cancel / Ctrl+C) still decrements `inflight_ros_rpcs`,
+    /// increments `ros_cancelled`, and trips `cancelled_flag()` so blocking helpers abort.
+    #[inline]
+    pub fn start_rpc(self: &Arc<Self>, method_idx: usize) -> RpcGuard {
+        self.inflight_ros_rpcs.fetch_add(1, Ordering::Relaxed);
+        RpcGuard {
+            metrics: Arc::clone(self),
+            method_idx,
+            t0: Instant::now(),
+            cancelled: Arc::new(AtomicBool::new(false)),
+            finished: false,
         }
     }
 
@@ -418,6 +443,10 @@ impl ProxyMetrics {
         let _ = writeln!(out, "bazelfs_builds_total{{outcome=\"success\"}} {}", self.builds_succeeded.load(Ordering::Relaxed));
         let _ = writeln!(out, "bazelfs_builds_total{{outcome=\"failed\"}} {}", self.builds_failed.load(Ordering::Relaxed));
 
+        let _ = writeln!(out, "# HELP bazelfs_ros_cancelled_total Total Bazel ROS RPCs cancelled mid-flight by client.");
+        let _ = writeln!(out, "# TYPE bazelfs_ros_cancelled_total counter");
+        let _ = writeln!(out, "bazelfs_ros_cancelled_total {}", self.ros_cancelled.load(Ordering::Relaxed));
+
         let _ = writeln!(out, "# HELP bazelfs_ros_errors_total Total Bazel ROS RPC errors by method.");
         let _ = writeln!(out, "# TYPE bazelfs_ros_errors_total counter");
         let mut total_err = 0u64;
@@ -454,6 +483,36 @@ impl ProxyMetrics {
             let _ = writeln!(out, "bazelfs_cas_disk_bytes {bytes}");
         }
         out
+    }
+}
+
+/// RAII guard for in-flight ROS RPC metrics; guarantees `inflight_ros_rpcs` never leaks on cancellation.
+pub struct RpcGuard {
+    metrics: Arc<ProxyMetrics>,
+    method_idx: usize,
+    t0: Instant,
+    cancelled: Arc<AtomicBool>,
+    finished: bool,
+}
+
+impl RpcGuard {
+    pub fn cancelled_flag(&self) -> Arc<AtomicBool> {
+        Arc::clone(&self.cancelled)
+    }
+
+    pub fn finish(mut self, err: Option<&str>) {
+        self.finished = true;
+        self.metrics.end_rpc(self.method_idx, self.t0, err);
+    }
+}
+
+impl Drop for RpcGuard {
+    fn drop(&mut self) {
+        if !self.finished {
+            self.cancelled.store(true, Ordering::Relaxed);
+            self.metrics.inflight_ros_rpcs.fetch_sub(1, Ordering::Relaxed);
+            self.metrics.ros_cancelled.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 

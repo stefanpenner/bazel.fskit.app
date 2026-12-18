@@ -1,4 +1,4 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::ops::Bound;
@@ -80,6 +80,61 @@ pub enum PathStat {
 
 const INLINE_DIRTY_LIMIT: u64 = 256 * 1024; // Per-file RAM threshold (<=256 KiB); larger spills to APFS.
 const MAX_TOTAL_DIRTY_MEM: u64 = 256 * 1024 * 1024; // Global in-RAM dirty cap (256 MiB); excess spills to APFS.
+pub const NEG_ENTRIES_CAP: usize = 262_144; // > kern.maxvnodes; FIFO-evicting so fresh ENOENTs are never dropped.
+
+/// Bounded O(1)-amortized FIFO negative-lookup tracker.
+/// Strictly dominates XNU's negative namecache so recent ENOENTs are never silently dropped when full.
+struct NegTracker {
+    set: HashSet<(InodeId, Vec<u8>)>,
+    order: VecDeque<(InodeId, Vec<u8>)>,
+    cap: usize,
+    evicted: u64,
+}
+
+impl NegTracker {
+    fn new(cap: usize) -> Self {
+        Self {
+            set: HashSet::new(),
+            order: VecDeque::new(),
+            cap: cap.max(1),
+            evicted: 0,
+        }
+    }
+
+    fn len(&self) -> usize {
+        self.set.len()
+    }
+
+    fn insert(&mut self, key: (InodeId, Vec<u8>)) {
+        if self.set.contains(&key) {
+            return;
+        }
+        while self.set.len() >= self.cap {
+            if let Some(old) = self.order.pop_front() {
+                if self.set.remove(&old) {
+                    self.evicted += 1;
+                }
+            } else {
+                break;
+            }
+        }
+        self.set.insert(key.clone());
+        self.order.push_back(key);
+        if self.order.len() > self.cap.saturating_mul(2) {
+            let set = &self.set;
+            self.order.retain(|k| set.contains(k));
+        }
+    }
+
+    fn remove(&mut self, key: &(InodeId, Vec<u8>)) -> bool {
+        self.set.remove(key)
+    }
+
+    fn retain_not_in(&mut self, dropped: &HashSet<InodeId>) {
+        self.set.retain(|(d, _)| !dropped.contains(d));
+        self.order.retain(|(d, _)| !dropped.contains(d));
+    }
+}
 
 #[derive(Default)]
 struct DirtyBudget {
@@ -329,9 +384,8 @@ struct State {
     views: HashMap<ViewId, ViewMeta>,
     inodes: HashMap<InodeId, Inode>,
     /// Exact `(dir_ino, name)` pairs for which VFS `lookup` returned `ENOENT`
-    /// and which have not yet been created via VFS. Allows `StageArtifacts`
-    /// to bust XNU's negative namecache ONLY on the ~1% of dirs that need it!
-    neg_entries: HashSet<(InodeId, Vec<u8>)>,
+    /// and which have not yet been created via VFS. FIFO-evicting so recent ENOENTs are never dropped.
+    neg_entries: NegTracker,
 }
 
 impl State {
@@ -393,6 +447,8 @@ pub struct CoreSnapshot {
     pub active_views: usize,
     pub inodes_total: usize,
     pub neg_entries_tracked: usize,
+    pub neg_entries_cap: usize,
+    pub neg_entries_evicted: u64,
     pub cas_verified_blobs: usize,
     pub dirty_mem_bytes: u64,
     pub dirty_mem_cap_bytes: u64,
@@ -445,10 +501,15 @@ impl FsCore {
                 next_view: 1,
                 views: HashMap::new(),
                 inodes,
-                neg_entries: HashSet::new(),
+                neg_entries: NegTracker::new(NEG_ENTRIES_CAP),
             }),
             quiesce_cv: Condvar::new(),
         }
+    }
+
+    pub fn with_neg_cap(self, cap: usize) -> Self {
+        self.state.lock().unwrap().neg_entries = NegTracker::new(cap);
+        self
     }
 
     pub fn root_ino(&self) -> InodeId { ROOT_INO }
@@ -464,6 +525,8 @@ impl FsCore {
             active_views,
             inodes_total: st.inodes.len(),
             neg_entries_tracked: st.neg_entries.len(),
+            neg_entries_cap: st.neg_entries.cap,
+            neg_entries_evicted: st.neg_entries.evicted,
             cas_verified_blobs: self.cas.verified_count(),
             dirty_mem_bytes: self.dirty_budget.mem_bytes(),
             dirty_mem_cap_bytes: MAX_TOTAL_DIRTY_MEM,
@@ -654,7 +717,7 @@ impl FsCore {
             }
             let ids: Vec<InodeId> = st.inodes.iter().filter_map(|(&i, n)| (n.view_id == view_id).then_some(i)).collect();
             let dropped: HashSet<InodeId> = ids.iter().copied().collect();
-            st.neg_entries.retain(|(d, _)| !dropped.contains(d));
+            st.neg_entries.retain_not_in(&dropped);
             ids.into_iter().filter_map(|i| st.inodes.remove(&i)).collect()
         };
         drop(detached); // B08: reclaim backings outside lock once final Arc drops
@@ -848,12 +911,37 @@ impl FsCore {
     pub fn stat_path(&self, view_id: ViewId, rel_path: &[u8]) -> Result<Option<PathStat>, FsError> {
         let comps = split_rel_path(rel_path)?;
         let st = self.state.lock().unwrap();
+        Self::stat_comps_locked(&st, view_id, &comps)
+    }
+
+    /// Batched `stat_path` acquiring `State` lock once for an entire `BatchStat` RPC.
+    pub fn stat_paths(&self, view_id: ViewId, rel_paths: &[&[u8]]) -> Result<Vec<Option<PathStat>>, FsError> {
+        let parsed: Vec<Option<Vec<Vec<u8>>>> = rel_paths
+            .iter()
+            .map(|p| split_rel_path(p).ok())
+            .collect();
+        let st = self.state.lock().unwrap();
+        let v = st.views.get(&view_id).ok_or(FsError::Stale)?;
+        if matches!(v.state, ViewState::Retired) {
+            return Err(FsError::Stale);
+        }
+        let mut out = Vec::with_capacity(parsed.len());
+        for comps in &parsed {
+            match comps {
+                Some(c) => out.push(Self::stat_comps_locked(&st, view_id, c).ok().flatten()),
+                None => out.push(None),
+            }
+        }
+        Ok(out)
+    }
+
+    fn stat_comps_locked(st: &State, view_id: ViewId, comps: &[Vec<u8>]) -> Result<Option<PathStat>, FsError> {
         let v = st.views.get(&view_id).ok_or(FsError::Stale)?;
         if matches!(v.state, ViewState::Retired) {
             return Err(FsError::Stale);
         }
         let mut cur = v.root_ino;
-        for comp in &comps {
+        for comp in comps {
             let InodeKind::Dir(d) = &st.require_live(cur)?.kind else {
                 return Ok(None);
             };
@@ -914,9 +1002,8 @@ impl FsCore {
             return Ok((cino, st.require_live(cino)?.attr()));
         }
         // Record exact negative lookup so out-of-band ROS StageArtifacts only busts dirs with actual ENOENT hits.
-        if st.neg_entries.len() < 131_072 {
-            st.neg_entries.insert((dir_ino, name.to_vec()));
-        }
+        // FIFO-evicting tracker guarantees recent ENOENT lookups are never silently dropped!
+        st.neg_entries.insert((dir_ino, name.to_vec()));
         Err(FsError::NotFound)
     }
 
