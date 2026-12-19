@@ -554,3 +554,126 @@ fn ros_c23_crossed_staging_batches_never_deadlock() {
     ros.shutdown();
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn m5_t16_t20_t21_bust_tracker_epochs_failure_propagation_and_single_rpc_proxy_lifecycle() {
+    use devfs::ros::{BustTracker, RosProxyServer};
+    use devfs::tcb::cas::NoopFetcher;
+    use std::time::Duration;
+
+    // T20 & T21 (E47/E48/E49):
+    // 1. Failing sequence 1 propagates failure immediately to dependents (no 30s hang) and compacts out_of_order_done.
+    // 2. A delayed completion from an older epoch MUST NOT reset or certify a newer epoch!
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let bt = Arc::new(BustTracker::new());
+        bt.complete_all(2, &[1]); // active epoch is now 2
+        // Delayed completion from epoch 1 must be ignored (cannot reset epoch 2!).
+        bt.complete_all(1, &[99]);
+        assert!(bt.wait_for(2, &[1]).await, "T21: stale epoch 1 completion must not wipe epoch 2");
+        // Failed seq 2 must immediately wake waiter with `false` (no hang, no fake Ok!).
+        let bt2 = Arc::clone(&bt);
+        let waiter = tokio::spawn(async move { bt2.wait_for(2, &[2]).await });
+        tokio::task::yield_now().await;
+        bt.fail_all(2, &[2]);
+        let ok = tokio::time::timeout(Duration::from_secs(1), waiter).await.unwrap().unwrap();
+        assert!(!ok, "E48: failed prerequisite must wake dependent with false");
+        // Completing seqs 3..500 after seq 2 terminated must compact cleanly (contiguous_done advances past 2!).
+        let seqs: Vec<u64> = (3..=500).collect();
+        bt.complete_all(2, &seqs);
+        assert_eq!(bt.pending_out_of_order_len(), 0, "T20/E47: terminal failed seq must compact out_of_order_done");
+    });
+
+    // T16 / E40 / E44: Repeated superseded StartBuild + idempotent FinalizeBuild + Clean via proxy
+    // using the single-RPC StageArtifactsInternal path (zero pending_busts tickets!).
+    let base = tmp_dir("m5_lifecycle");
+    let cas_dir = base.join("cas");
+    let mnt_prefix = base.join("mnt");
+    fs::create_dir_all(&mnt_prefix).unwrap();
+    let cas = Arc::new(CasStore::open(&cas_dir).unwrap());
+    let blob = cas.put_bytes(b"m5_payload").unwrap();
+    let core = Arc::new(FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20));
+    let ros = RosServer::start(Arc::clone(&core), mnt_prefix.clone()).unwrap();
+    let proxy = RosProxyServer::start(ros.addr().port(), mnt_prefix.clone()).unwrap();
+    let proxy_uri = format!("http://127.0.0.1:{}", proxy.addr().port());
+
+    rt.block_on(async {
+        let ch = Endpoint::from_shared(proxy_uri).unwrap().connect().await.unwrap();
+        let mut grpc = Grpc::new(ch);
+
+        // Supersede 20 builds on the same output_base without FinalizeBuild (E44 leak test).
+        let mut last_suffix = String::new();
+        for i in 0..20 {
+            grpc.ready().await.unwrap();
+            let resp: StartBuildResponse = grpc
+                .unary(
+                    tonic::Request::new(StartBuildRequest {
+                        version: 1,
+                        output_base_id: "ob-sup".into(),
+                        build_id: format!("build-{i}"),
+                        output_path_prefix: mnt_prefix.to_string_lossy().into_owned(),
+                        ..Default::default()
+                    }),
+                    PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StartBuild"),
+                    ProstCodec::<StartBuildRequest, StartBuildResponse>::default(),
+                )
+                .await
+                .unwrap()
+                .into_inner();
+            last_suffix = resp.output_path_suffix;
+        }
+        fs::create_dir_all(mnt_prefix.join(&last_suffix)).unwrap();
+
+        // Superseded build-0 must fail StageArtifacts with FailedPrecondition, while build-19 succeeds.
+        grpc.ready().await.unwrap();
+        let stale_err = grpc
+            .unary(
+                tonic::Request::new(StageArtifactsRequest {
+                    build_id: "build-0".into(),
+                    artifacts: vec![StageArtifact { path: "a.bin".into(), locator: Some(blob_to_locator_any(blob)) }],
+                }),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StageArtifacts"),
+                ProstCodec::<StageArtifactsRequest, StageArtifactsResponse>::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(stale_err.code(), tonic::Code::FailedPrecondition);
+
+        grpc.ready().await.unwrap();
+        let ok_resp: StageArtifactsResponse = grpc
+            .unary(
+                tonic::Request::new(StageArtifactsRequest {
+                    build_id: "build-19".into(),
+                    artifacts: vec![StageArtifact { path: "a.bin".into(), locator: Some(blob_to_locator_any(blob)) }],
+                }),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StageArtifacts"),
+                ProstCodec::<StageArtifactsRequest, StageArtifactsResponse>::default(),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        assert_eq!(ok_resp.responses[0].status.as_ref().unwrap().code, 0);
+
+        // Retried FinalizeBuild is idempotent (E40).
+        for _ in 0..2 {
+            grpc.ready().await.unwrap();
+            let _: FinalizeBuildResponse = grpc
+                .unary(
+                    tonic::Request::new(FinalizeBuildRequest {
+                        build_id: "build-19".into(),
+                        build_successful: true,
+                    }),
+                    PathAndQuery::from_static("/bazel_output_service.BazelOutputService/FinalizeBuild"),
+                    ProstCodec::<FinalizeBuildRequest, FinalizeBuildResponse>::default(),
+                )
+                .await
+                .unwrap()
+                .into_inner();
+        }
+    });
+
+    core.check_invariants().unwrap();
+    proxy.shutdown();
+    ros.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}

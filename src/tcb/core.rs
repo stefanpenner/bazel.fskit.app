@@ -166,30 +166,36 @@ impl Backing {
         }
     }
 
-    fn pread(&self, offset: u64, len: usize, logical_size: u64) -> Result<Vec<u8>, FsError> {
-        if offset >= logical_size || len == 0 { return Ok(Vec::new()); }
-        let want = (logical_size - offset).min(len as u64) as usize;
+    fn pread_into(&self, offset: u64, dst: &mut [u8], logical_size: u64) -> Result<usize, FsError> {
+        if offset >= logical_size || dst.is_empty() { return Ok(0); }
+        let want = (logical_size - offset).min(dst.len() as u64) as usize;
+        let out = &mut dst[..want];
         match &self.store {
             DirtyStore::Mem(v) => {
                 let g = v.lock().unwrap();
                 let off = offset as usize;
-                let mut out = vec![0u8; want];
-                if off < g.len() {
+                let copied = if off < g.len() {
                     let avail = (g.len() - off).min(want);
                     out[..avail].copy_from_slice(&g[off..off + avail]);
-                }
-                Ok(out)
+                    avail
+                } else {
+                    0
+                };
+                // E27: Explicitly zero-fill logical unread suffix so poisoned buffers never leak stale bytes.
+                out[copied..].fill(0);
+                Ok(want)
             }
             DirtyStore::Disk(path) => {
                 let f = File::open(path).map_err(io_err)?;
-                let mut out = vec![0u8; want];
                 let mut done = 0usize;
                 while done < want {
                     let n = f.read_at(&mut out[done..], offset + done as u64).map_err(io_err)?;
                     if n == 0 { break; }
                     done += n;
                 }
-                Ok(out)
+                // E27: Preserve zero-filled logical remainder on sparse/short physical reads.
+                out[done..].fill(0);
+                Ok(want)
             }
         }
     }
@@ -284,13 +290,20 @@ struct Inode {
     /// Non-zero if creating/replacing this inode popped a negative dentry and assigned a host bust sequence.
     /// Concurrent `StageArtifacts` walking this ancestor/entry only wait on this exact sequence (zero global HOL!).
     bust_seq: u64,
+    /// M1 (E2-E4): Counted FSKit item/publication ownership reservations.
+    /// Incremented under `state.read()`/`write()` only on `*_published` FSKit entrypoints; decremented via `release_owner`.
+    kernel_owners: AtomicU64,
     kind: InodeKind,
 }
 
 impl Inode {
     #[allow(clippy::too_many_arguments)]
     fn new(ino: InodeId, view_id: ViewId, mode: u32, nlink: u32, uid: u32, gid: u32, now: TimeSpec, kind: InodeKind) -> Self {
-        Self { ino, parent_ino: ROOT_INO, view_id, mode: mode & 0o777, nlink, uid, gid, atime: now, mtime: now, ctime: now, rev: 1, bust_seq: 0, kind }
+        Self {
+            ino, parent_ino: ROOT_INO, view_id, mode: mode & 0o777, nlink, uid, gid,
+            atime: now, mtime: now, ctime: now, rev: 1, bust_seq: 0,
+            kernel_owners: AtomicU64::new(0), kind,
+        }
     }
     fn attr(&self) -> Attr {
         let (ftype, size) = match &self.kind {
@@ -322,6 +335,16 @@ struct State {
     next_bust_seq: u64,
     views: HashMap<ViewId, ViewMeta>,
     inodes: HashMap<InodeId, Inode>,
+    /// M1 (E10/E11): Unlinked inodes (`nlink == 0`) retained solely while `kernel_owners > 0`,
+    /// indexed by view so `drop_view` drains them in O(|view|) without scanning `inodes`.
+    detached_by_view: HashMap<ViewId, HashSet<InodeId>>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RemoveKind {
+    NonDir,
+    EmptyDir,
+    Any,
 }
 
 impl State {
@@ -346,8 +369,30 @@ impl State {
     fn require_writable_dir(&self, dir_ino: InodeId) -> Result<(ViewId, &DirData), FsError> {
         let dir = self.require_live(dir_ino)?;
         self.require_writable_view(dir.view_id)?;
+        // E6: Detached directories reject namespace mutations before permission checks.
+        if dir.nlink == 0 { return Err(FsError::NotFound); }
         if (dir.mode & 0o200) == 0 { return Err(FsError::PermissionDenied); }
         match &dir.kind { InodeKind::Dir(d) => Ok((dir.view_id, d)), _ => Err(FsError::NotDir) }
+    }
+
+    /// Central M1 detach helper (E2-E11): sets `nlink = 0`, updates ctime/rev, self-parents detached
+    /// directories (E7), captures post-detach `Attr` (E8), and retains in `detached_by_view` iff `kernel_owners > 0`.
+    fn detach_inode(&mut self, ino: InodeId, now: TimeSpec) -> (Option<Attr>, Option<Inode>) {
+        let Some(node) = self.inodes.get_mut(&ino) else { return (None, None); };
+        node.nlink = 0;
+        node.touch_meta(now);
+        if let InodeKind::Dir(ref mut d) = node.kind {
+            d.parent = ino;
+            node.parent_ino = ino;
+        }
+        let attr = node.attr();
+        if node.kernel_owners.load(Ordering::Acquire) > 0 {
+            let vid = node.view_id;
+            self.detached_by_view.entry(vid).or_default().insert(ino);
+            (Some(attr), None)
+        } else {
+            (Some(attr), self.inodes.remove(&ino))
+        }
     }
 
     fn mark_view_mutated(&mut self, view_id: ViewId) {
@@ -423,6 +468,21 @@ pub struct StageOutcome {
     pub wait_seqs: Vec<u64>,
 }
 
+/// Single file staging input for chunked batch staging (`stage_file_batch`, M2).
+pub struct StageFileItem<'a> {
+    pub rel_path: &'a [u8],
+    pub blob: BlobId,
+    pub executable: bool,
+}
+
+/// Ordered per-artifact statuses + accumulated committed effects from `stage_file_batch` (M2/E16).
+pub struct StageBatchOutcome {
+    pub results: Vec<Result<u64, FsError>>,
+    pub replaced_inos: Vec<InodeId>,
+    pub neg_hits: Vec<NegHit>,
+    pub wait_seqs: Vec<u64>,
+}
+
 pub struct FsCore {
     cas: Arc<CasStore>,
     fetcher: Arc<dyn Fetcher>,
@@ -449,6 +509,7 @@ impl FsCore {
                 next_bust_seq: 0,
                 views: HashMap::new(),
                 inodes,
+                detached_by_view: HashMap::new(),
             }),
             neg_entries: Mutex::new(NegTracker::new(NEG_ENTRIES_CAP)),
         }
@@ -568,6 +629,17 @@ impl FsCore {
                     detached.push(node);
                 }
             }
+            // M1/E11: Drain any open-unlinked detached inodes belonging to this view in O(|detached|).
+            if let Some(unlinked) = st.detached_by_view.remove(&view_id) {
+                for ino in unlinked {
+                    if let Some(node) = st.inodes.remove(&ino) {
+                        if matches!(node.kind, InodeKind::Dir(_)) {
+                            dropped_dirs.insert(ino);
+                        }
+                        detached.push(node);
+                    }
+                }
+            }
             (detached, dropped_dirs)
         };
         let det_negs = self.neg_entries.lock().unwrap().detach_dirs(&dropped_dirs);
@@ -601,6 +673,7 @@ impl FsCore {
     pub fn stage_dir_tracked(&self, view_id: ViewId, rel_path: &[u8]) -> Result<StageOutcome, FsError> {
         let comps = split_rel_path(rel_path)?;
         let mut st = self.state.write().unwrap();
+        let mut neg = self.neg_entries.lock().unwrap();
         let mut cur = st.require_writable_view(view_id)?;
         let mut cur_bust_seq = 0u64;
         let now = TimeSpec::now();
@@ -609,7 +682,7 @@ impl FsCore {
             if !cur_rel.is_empty() { cur_rel.push(b'/'); }
             cur_rel.extend_from_slice(comp);
             (cur, cur_bust_seq) = Self::ensure_stage_dir(
-                &mut st, &self.neg_entries, view_id, cur, cur_bust_seq, comp, &cur_rel,
+                &mut st, &mut neg, view_id, cur, cur_bust_seq, comp, &cur_rel,
                 now, self.uid, self.gid, &mut neg_hits, &mut wait_seqs,
             )?;
         }
@@ -619,7 +692,7 @@ impl FsCore {
     #[allow(clippy::too_many_arguments)]
     fn ensure_stage_dir(
         st: &mut State,
-        neg: &Mutex<NegTracker>,
+        neg: &mut NegTracker,
         view_id: ViewId,
         parent: InodeId,
         parent_bust_seq: u64,
@@ -648,8 +721,8 @@ impl FsCore {
         }
         let sub = st.alloc_ino();
         let mut dir = Inode::new(sub, view_id, 0o755, 2, uid, gid, now, InodeKind::Dir(DirData::new(parent)));
-        // C17: consume negative entry exactly once (attach_child receives neg=None).
-        let eff_seq = if neg.lock().unwrap().remove(parent, comp) {
+        // C17/E18: consume negative entry once under caller's NegTracker guard (attach_child receives neg=None).
+        let eff_seq = if neg.remove(parent, comp) {
             let seq = st.alloc_bust_seq();
             dir.bust_seq = seq;
             let mut dir_rel = Vec::with_capacity(cur_rel.len() + 1);
@@ -681,6 +754,54 @@ impl FsCore {
         Ok(())
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn stage_leaf_locked(
+        st: &mut State,
+        neg: &mut NegTracker,
+        view_id: ViewId,
+        parent: InodeId,
+        parent_bust_seq: u64,
+        leaf: &[u8],
+        cur_rel: Vec<u8>,
+        now: TimeSpec,
+        uid: u32,
+        gid: u32,
+        build: impl FnOnce(InodeId, ViewId, TimeSpec, u32, u32) -> Inode,
+        neg_hits: &mut Vec<NegHit>,
+        wait_seqs: &mut Vec<u64>,
+    ) -> Result<(InodeId, Option<InodeId>, Option<Inode>), FsError> {
+        let existing = match &st.require_live(parent)?.kind {
+            InodeKind::Dir(d) => d.entries.get(leaf).map(|&(i, _)| i),
+            _ => return Err(FsError::NotDir),
+        };
+        let mut leaf_deps = Vec::new();
+        if parent_bust_seq != 0 { leaf_deps.push(parent_bust_seq); }
+        // E9: Capture displaced inode ID independently of whether detach retains or destroys it.
+        let (replaced_ino, dropped_node) = if let Some(ex_ino) = existing {
+            let ex = st.require_live(ex_ino)?;
+            if matches!(ex.kind, InodeKind::Dir(_)) { return Err(FsError::IsDir); }
+            if ex.bust_seq != 0 {
+                wait_seqs.push(ex.bust_seq);
+                if !leaf_deps.contains(&ex.bust_seq) { leaf_deps.push(ex.bust_seq); }
+            }
+            if let InodeKind::Dir(d) = &mut st.inodes.get_mut(&parent).unwrap().kind { d.remove(leaf); }
+            let (_, dropped) = st.detach_inode(ex_ino, now);
+            (Some(ex_ino), dropped)
+        } else {
+            (None, None)
+        };
+        let fino = st.alloc_ino();
+        let mut node = build(fino, view_id, now, uid, gid);
+        // C17: consume negative entry once (attach_child receives neg=None).
+        if neg.remove(parent, leaf) || replaced_ino.is_some() {
+            let seq = st.alloc_bust_seq();
+            node.bust_seq = seq;
+            neg_hits.push(NegHit { seq, dep_seqs: leaf_deps, rel_path: cur_rel });
+        }
+        st.attach_child(None, parent, leaf, node, false, now);
+        Ok((fino, replaced_ino, dropped_node))
+    }
+
     fn stage_entry(
         &self,
         view_id: ViewId,
@@ -688,8 +809,9 @@ impl FsCore {
         build: impl FnOnce(InodeId, ViewId, TimeSpec, u32, u32) -> Inode,
     ) -> Result<StageOutcome, FsError> {
         let comps = split_rel_path(rel_path)?;
-        let (outcome, replaced) = {
+        let (outcome, dropped) = {
             let mut st = self.state.write().unwrap();
+            let mut neg = self.neg_entries.lock().unwrap();
             let mut cur = st.require_writable_view(view_id)?;
             let mut cur_bust_seq = 0u64;
             let now = TimeSpec::now();
@@ -698,45 +820,154 @@ impl FsCore {
                 if !cur_rel.is_empty() { cur_rel.push(b'/'); }
                 cur_rel.extend_from_slice(comp);
                 (cur, cur_bust_seq) = Self::ensure_stage_dir(
-                    &mut st, &self.neg_entries, view_id, cur, cur_bust_seq, comp, &cur_rel,
+                    &mut st, &mut neg, view_id, cur, cur_bust_seq, comp, &cur_rel,
                     now, self.uid, self.gid, &mut neg_hits, &mut wait_seqs,
                 )?;
             }
             let leaf = comps.last().unwrap();
             if !cur_rel.is_empty() { cur_rel.push(b'/'); }
             cur_rel.extend_from_slice(leaf);
-            let existing = match &st.require_live(cur)?.kind {
-                InodeKind::Dir(d) => d.entries.get(leaf.as_slice()).map(|&(i, _)| i),
-                _ => return Err(FsError::NotDir),
-            };
-            let mut leaf_deps = Vec::new();
-            if cur_bust_seq != 0 { leaf_deps.push(cur_bust_seq); }
-            let removed = if let Some(ex_ino) = existing {
-                let ex = st.require_live(ex_ino)?;
-                if matches!(ex.kind, InodeKind::Dir(_)) { return Err(FsError::IsDir); }
-                if ex.bust_seq != 0 {
-                    wait_seqs.push(ex.bust_seq);
-                    if !leaf_deps.contains(&ex.bust_seq) { leaf_deps.push(ex.bust_seq); }
-                }
-                if let InodeKind::Dir(d) = &mut st.inodes.get_mut(&cur).unwrap().kind { d.remove(leaf); }
-                st.inodes.remove(&ex_ino)
-            } else {
-                None
-            };
-            let replaced_ino = removed.as_ref().map(|n| n.ino);
-            let fino = st.alloc_ino();
-            let mut node = build(fino, view_id, now, self.uid, self.gid);
-            // C17: consume negative entry exactly once (attach_child receives neg=None).
-            if self.neg_entries.lock().unwrap().remove(cur, leaf) || replaced_ino.is_some() {
-                let seq = st.alloc_bust_seq();
-                node.bust_seq = seq;
-                neg_hits.push(NegHit { seq, dep_seqs: leaf_deps, rel_path: cur_rel });
-            }
-            st.attach_child(None, cur, leaf, node, false, now);
-            (StageOutcome { ino: fino, replaced_ino, neg_hits, wait_seqs }, removed)
+            let (fino, replaced_ino, dropped_node) = Self::stage_leaf_locked(
+                &mut st, &mut neg, view_id, cur, cur_bust_seq, leaf, cur_rel,
+                now, self.uid, self.gid, build, &mut neg_hits, &mut wait_seqs,
+            )?;
+            (StageOutcome { ino: fino, replaced_ino, neg_hits, wait_seqs }, dropped_node)
         };
-        drop(replaced);
+        drop(dropped);
         Ok(outcome)
+    }
+
+    /// Chunked batch file staging (M2/E13-E19): processes up to 256 items per `state.write()` +
+    /// `neg_entries.lock()` guard with a scoped positive `(dir_ino, eff_bust_seq)` parent cache,
+    /// preserving ordered per-item statuses, all committed bust effects, and deferred backing drops.
+    pub fn stage_file_batch(&self, view_id: ViewId, items: &[StageFileItem<'_>]) -> StageBatchOutcome {
+        const CHUNK_SIZE: usize = 256;
+        let mut results = Vec::with_capacity(items.len());
+        let mut replaced_inos = Vec::new();
+        let mut neg_hits = Vec::new();
+        let mut wait_seqs = Vec::new();
+        let mut seen_waits = HashSet::new();
+
+        struct ParsedStageFile<'a> {
+            parent_rel: &'a [u8],
+            leaf: &'a [u8],
+            blob: BlobId,
+            mode: u32,
+        }
+
+        for chunk in items.chunks(CHUNK_SIZE) {
+            // Pre-validate paths & sizes outside state lock (E19).
+            let parsed: Vec<Result<ParsedStageFile<'_>, FsError>> = chunk
+                .iter()
+                .map(|it| {
+                    if it.blob.size > MAX_FILE_SIZE { return Err(FsError::InvalidInput); }
+                    let (parent_rel, leaf) = split_parent_leaf_borrowed(it.rel_path)?;
+                    let mode = if it.executable { 0o755 } else { 0o644 };
+                    Ok(ParsedStageFile { parent_rel, leaf, blob: it.blob, mode })
+                })
+                .collect();
+
+            let mut dropped_nodes = Vec::new();
+            {
+                let mut st = self.state.write().unwrap();
+                let mut neg = self.neg_entries.lock().unwrap();
+                let root_res = st.require_writable_view(view_id);
+                let Ok(view_root) = root_res else {
+                    let err = root_res.unwrap_err();
+                    for _ in chunk { results.push(Err(err.clone())); }
+                    continue;
+                };
+                let now = TimeSpec::now();
+                // E13/E14/E15: Positive-only parent cache scoped strictly to ONE state write guard,
+                // storing `(dir_ino, effective_bust_seq)` so causal ancestor dependencies are never lost!
+                let mut dir_cache: HashMap<&[u8], (InodeId, u64)> = HashMap::new();
+                dir_cache.insert(b"", (view_root, 0));
+                let mut local_waits = Vec::new();
+
+                for entry in parsed {
+                    let ParsedStageFile { parent_rel, leaf, blob, mode } = match entry {
+                        Ok(v) => v,
+                        Err(e) => { results.push(Err(e)); continue; }
+                    };
+                    let parent_res: Result<(InodeId, u64), FsError> = if let Some(&cached) = dir_cache.get(parent_rel) {
+                        if cached.1 != 0 && seen_waits.insert(cached.1) { wait_seqs.push(cached.1); }
+                        Ok(cached)
+                    } else {
+                        let mut cur = view_root;
+                        let mut cur_bust_seq = 0u64;
+                        let mut cur_rel = Vec::with_capacity(parent_rel.len());
+                        let mut res = Ok((cur, cur_bust_seq));
+                        let mut offset = 0usize;
+                        for comp in parent_rel.split(|&b| b == b'/') {
+                            let prefix_end = if offset == 0 { comp.len() } else { offset + 1 + comp.len() };
+                            let prefix_slice = &parent_rel[..prefix_end];
+                            offset = prefix_end;
+                            if !cur_rel.is_empty() { cur_rel.push(b'/'); }
+                            cur_rel.extend_from_slice(comp);
+                            if let Some(&cached) = dir_cache.get(prefix_slice) {
+                                (cur, cur_bust_seq) = cached;
+                                if cur_bust_seq != 0 && seen_waits.insert(cur_bust_seq) {
+                                    wait_seqs.push(cur_bust_seq);
+                                }
+                                res = Ok((cur, cur_bust_seq));
+                                continue;
+                            }
+                            local_waits.clear();
+                            match Self::ensure_stage_dir(
+                                &mut st, &mut neg, view_id, cur, cur_bust_seq, comp, &cur_rel,
+                                now, self.uid, self.gid, &mut neg_hits, &mut local_waits,
+                            ) {
+                                Ok((next_ino, next_seq)) => {
+                                    for w in local_waits.drain(..) {
+                                        if seen_waits.insert(w) { wait_seqs.push(w); }
+                                    }
+                                    cur = next_ino;
+                                    cur_bust_seq = next_seq;
+                                    dir_cache.insert(prefix_slice, (cur, cur_bust_seq));
+                                    res = Ok((cur, cur_bust_seq));
+                                }
+                                Err(e) => { res = Err(e); break; }
+                            }
+                        }
+                        res
+                    };
+
+                    let (parent_ino, parent_bust_seq) = match parent_res {
+                        Ok(v) => v,
+                        Err(e) => { results.push(Err(e)); continue; }
+                    };
+                    let mut full_rel = Vec::with_capacity(if parent_rel.is_empty() { leaf.len() } else { parent_rel.len() + 1 + leaf.len() });
+                    if !parent_rel.is_empty() {
+                        full_rel.extend_from_slice(parent_rel);
+                        full_rel.push(b'/');
+                    }
+                    full_rel.extend_from_slice(leaf);
+                    local_waits.clear();
+                    match Self::stage_leaf_locked(
+                        &mut st, &mut neg, view_id, parent_ino, parent_bust_seq, leaf, full_rel,
+                        now, self.uid, self.gid,
+                        |ino, vid, ts, uid, gid| Inode::new(ino, vid, mode, 1, uid, gid, ts, InodeKind::File {
+                            state: FileState::Immutable(blob),
+                            write_lock: None,
+                        }),
+                        &mut neg_hits, &mut local_waits,
+                    ) {
+                        Ok((_, repl, dropped)) => {
+                            for w in local_waits.drain(..) {
+                                if seen_waits.insert(w) { wait_seqs.push(w); }
+                            }
+                            if let Some(r) = repl { replaced_inos.push(r); }
+                            if let Some(d) = dropped { dropped_nodes.push(d); }
+                            results.push(Ok(blob.size));
+                        }
+                        Err(e) => results.push(Err(e)),
+                    }
+                }
+            }
+            drop(dropped_nodes); // E18/E19: destroy displaced dirty backings outside locks
+        }
+
+        StageBatchOutcome { results, replaced_inos, neg_hits, wait_seqs }
     }
 
     /// Lstat-style path lookup inside a view returning known CAS digest without hashing (Bazel `BatchStat`).
@@ -805,18 +1036,66 @@ impl FsCore {
     }
 
     pub fn lookup(&self, dir_ino: InodeId, name: &[u8]) -> Result<(InodeId, Attr), FsError> {
+        self.lookup_inner(dir_ino, name, false)
+    }
+
+    /// FSKit publication-aware lookup (M1/E2-E5): atomically reserves +1 `kernel_owners` under `state.read()`.
+    pub fn lookup_published(&self, dir_ino: InodeId, name: &[u8]) -> Result<(InodeId, Attr), FsError> {
+        self.lookup_inner(dir_ino, name, true)
+    }
+
+    fn lookup_inner(&self, dir_ino: InodeId, name: &[u8], acquire_owner: bool) -> Result<(InodeId, Attr), FsError> {
         let st = self.state.read().unwrap();
         let dir = st.require_live(dir_ino)?;
         let InodeKind::Dir(d) = &dir.kind else { return Err(FsError::NotDir); };
-        if name == b"." { return Ok((dir_ino, dir.attr())); }
-        if name == b".." { let p = st.require_live(d.parent)?; return Ok((p.ino, p.attr())); }
+        if name == b"." {
+            if acquire_owner { dir.kernel_owners.fetch_add(1, Ordering::AcqRel); }
+            return Ok((dir_ino, dir.attr()));
+        }
+        if name == b".." {
+            let p = st.require_live(d.parent)?;
+            if acquire_owner { p.kernel_owners.fetch_add(1, Ordering::AcqRel); }
+            return Ok((p.ino, p.attr()));
+        }
         // C20: bound lookup component before recording negatives.
         validate_component(name)?;
+        // E6: Detached directories reject missing lookups without resurrecting NegTracker entries.
+        if dir.nlink == 0 { return Err(FsError::NotFound); }
         if let Some(&(cino, _)) = d.entries.get(name) {
-            return Ok((cino, st.require_live(cino)?.attr()));
+            let child = st.require_live(cino)?;
+            if acquire_owner { child.kernel_owners.fetch_add(1, Ordering::AcqRel); }
+            return Ok((cino, child.attr()));
         }
         self.neg_entries.lock().unwrap().insert(dir_ino, name);
         Err(FsError::NotFound)
+    }
+
+    /// Releases one FSKit publication/item ownership reservation (M1/E2-E4/E11).
+    /// Frees the inode and its dirty backing outside `state.write()` iff `kernel_owners == 0 && nlink == 0`.
+    pub fn release_owner(&self, ino: InodeId) {
+        let dropped = {
+            let mut st = self.state.write().unwrap();
+            let should_remove = if let Some(node) = st.inodes.get(&ino) {
+                let prev = node.kernel_owners.fetch_sub(1, Ordering::AcqRel);
+                debug_assert!(prev > 0, "release_owner underflow on ino={ino}");
+                prev == 1 && node.nlink == 0
+            } else {
+                false
+            };
+            if should_remove {
+                if let Some(node) = st.inodes.remove(&ino) {
+                    if let Some(set) = st.detached_by_view.get_mut(&node.view_id) {
+                        set.remove(&ino);
+                    }
+                    Some(node)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        drop(dropped);
     }
 
     pub fn readlink(&self, ino: InodeId) -> Result<Vec<u8>, FsError> {
@@ -832,37 +1111,60 @@ impl FsCore {
         }
     }
 
+    fn read_snapshot(&self, ino: InodeId) -> Result<(FileState, Attr), FsError> {
+        // B01/B03/B04/B08/E28: Single-lock snapshot shared by direct and allocating read paths.
+        let st = self.state.read().unwrap();
+        let n = st.require_live(ino)?;
+        let InodeKind::File { state, .. } = &n.kind else { return Err(FsError::IsDir); };
+        Ok((state.clone(), n.attr()))
+    }
+
+    fn read_from_snap_into(
+        &self,
+        snap: FileState,
+        attr: Attr,
+        offset: u64,
+        dst: &mut [u8],
+        local_only: bool,
+    ) -> Result<(usize, bool, Attr), FsError> {
+        let n = match snap {
+            FileState::Immutable(blob) if local_only => self.cas.read_slice_local_into(blob, offset, dst)?,
+            FileState::Immutable(blob) => self.cas.read_slice_into(blob, offset, dst, self.fetcher.as_ref())?,
+            FileState::Dirty { backing, size } => backing.pread_into(offset, dst, size)?,
+        };
+        Ok((n, offset.saturating_add(n as u64) >= attr.size, attr))
+    }
+
+    /// Direct bounded read into caller buffer `dst` (M3/E25-E29).
+    pub fn read_into(
+        &self,
+        ino: InodeId,
+        offset: u64,
+        dst: &mut [u8],
+        local_only: bool,
+    ) -> Result<(usize, bool, Attr), FsError> {
+        let (snap, attr) = self.read_snapshot(ino)?;
+        self.read_from_snap_into(snap, attr, offset, dst, local_only)
+    }
+
     pub fn read(&self, ino: InodeId, offset: u64, len: usize) -> Result<(Vec<u8>, bool, Attr), FsError> {
-        // B01/B03/B04/B08: Snapshot immutable BlobId or Arc<Backing>; NEVER mutate inode on read.
-        let (snap, attr) = {
-            let st = self.state.read().unwrap();
-            let n = st.require_live(ino)?;
-            let InodeKind::File { state, .. } = &n.kind else { return Err(FsError::IsDir); };
-            (state.clone(), n.attr())
-        };
-        let bytes = match snap {
-            FileState::Immutable(blob) => self.cas.read_slice(blob, offset, len, self.fetcher.as_ref())?,
-            FileState::Dirty { backing, size } => backing.pread(offset, len, size)?,
-        };
-        let len_read = bytes.len() as u64;
-        Ok((bytes, offset.saturating_add(len_read) >= attr.size, attr))
+        let (snap, attr) = self.read_snapshot(ino)?;
+        let want = if offset >= attr.size || len == 0 { 0 } else { (attr.size - offset).min(len as u64) as usize };
+        let mut buf = vec![0u8; want];
+        let (n, eof, attr) = self.read_from_snap_into(snap, attr, offset, &mut buf, false)?;
+        buf.truncate(n);
+        Ok((buf, eof, attr))
     }
 
     /// Structurally network-free local-only read (C27/D24): never invokes `Fetcher` and never
     /// hashes unverified disk blobs. Returns `FsError::WouldBlock` if remote/disk hydration is needed.
     pub fn read_local_only(&self, ino: InodeId, offset: u64, len: usize) -> Result<(Vec<u8>, bool, Attr), FsError> {
-        let (snap, attr) = {
-            let st = self.state.read().unwrap();
-            let n = st.require_live(ino)?;
-            let InodeKind::File { state, .. } = &n.kind else { return Err(FsError::IsDir); };
-            (state.clone(), n.attr())
-        };
-        let bytes = match snap {
-            FileState::Immutable(blob) => self.cas.read_slice_local_only(blob, offset, len)?,
-            FileState::Dirty { backing, size } => backing.pread(offset, len, size)?,
-        };
-        let len_read = bytes.len() as u64;
-        Ok((bytes, offset.saturating_add(len_read) >= attr.size, attr))
+        let (snap, attr) = self.read_snapshot(ino)?;
+        let want = if offset >= attr.size || len == 0 { 0 } else { (attr.size - offset).min(len as u64) as usize };
+        let mut buf = vec![0u8; want];
+        let (n, eof, attr) = self.read_from_snap_into(snap, attr, offset, &mut buf, true)?;
+        buf.truncate(n);
+        Ok((buf, eof, attr))
     }
 
     /// Centralized per-inode CoW materializer (B01, B02, B09, C27/D19-D23):
@@ -1045,11 +1347,15 @@ impl FsCore {
     }
 
     pub fn create(&self, dir_ino: InodeId, name: &[u8], mode: u32) -> Result<(InodeId, Attr), FsError> {
-        let (ino, attr, _) = self.create_with_dir_attr(dir_ino, name, mode)?;
+        let (ino, attr, _) = self.create_inner(dir_ino, name, mode, false)?;
         Ok((ino, attr))
     }
 
-    pub fn create_with_dir_attr(&self, dir_ino: InodeId, name: &[u8], mode: u32) -> Result<(InodeId, Attr, Attr), FsError> {
+    pub fn create_published(&self, dir_ino: InodeId, name: &[u8], mode: u32) -> Result<(InodeId, Attr, Attr), FsError> {
+        self.create_inner(dir_ino, name, mode, true)
+    }
+
+    fn create_inner(&self, dir_ino: InodeId, name: &[u8], mode: u32, acquire_owner: bool) -> Result<(InodeId, Attr, Attr), FsError> {
         validate_component(name)?;
         let mut st = self.state.write().unwrap();
         let (view_id, d) = st.require_writable_dir(dir_ino)?;
@@ -1061,16 +1367,21 @@ impl FsCore {
             state: FileState::Dirty { backing, size: 0 },
             write_lock: Some(Arc::new(Mutex::new(()))),
         });
+        if acquire_owner { child.kernel_owners.store(1, Ordering::Release); }
         st.mark_view_mutated(view_id);
         Ok(st.attach_child(Some(&self.neg_entries), dir_ino, name, child, false, now))
     }
 
     pub fn mkdir(&self, dir_ino: InodeId, name: &[u8], mode: u32) -> Result<(InodeId, Attr), FsError> {
-        let (ino, attr, _) = self.mkdir_with_dir_attr(dir_ino, name, mode)?;
+        let (ino, attr, _) = self.mkdir_inner(dir_ino, name, mode, false)?;
         Ok((ino, attr))
     }
 
-    pub fn mkdir_with_dir_attr(&self, dir_ino: InodeId, name: &[u8], mode: u32) -> Result<(InodeId, Attr, Attr), FsError> {
+    pub fn mkdir_published(&self, dir_ino: InodeId, name: &[u8], mode: u32) -> Result<(InodeId, Attr, Attr), FsError> {
+        self.mkdir_inner(dir_ino, name, mode, true)
+    }
+
+    fn mkdir_inner(&self, dir_ino: InodeId, name: &[u8], mode: u32, acquire_owner: bool) -> Result<(InodeId, Attr, Attr), FsError> {
         validate_component(name)?;
         let mut st = self.state.write().unwrap();
         let (view_id, d) = st.require_writable_dir(dir_ino)?;
@@ -1078,16 +1389,21 @@ impl FsCore {
         let sub = st.alloc_ino();
         let now = TimeSpec::now();
         let child = Inode::new(sub, view_id, mode, 2, self.uid, self.gid, now, InodeKind::Dir(DirData::new(dir_ino)));
+        if acquire_owner { child.kernel_owners.store(1, Ordering::Release); }
         st.mark_view_mutated(view_id);
         Ok(st.attach_child(Some(&self.neg_entries), dir_ino, name, child, true, now))
     }
 
     pub fn symlink(&self, dir_ino: InodeId, name: &[u8], target: &[u8]) -> Result<(InodeId, Attr), FsError> {
-        let (ino, attr, _) = self.symlink_with_dir_attr(dir_ino, name, target)?;
+        let (ino, attr, _) = self.symlink_inner(dir_ino, name, target, false)?;
         Ok((ino, attr))
     }
 
-    pub fn symlink_with_dir_attr(&self, dir_ino: InodeId, name: &[u8], target: &[u8]) -> Result<(InodeId, Attr, Attr), FsError> {
+    pub fn symlink_published(&self, dir_ino: InodeId, name: &[u8], target: &[u8]) -> Result<(InodeId, Attr, Attr), FsError> {
+        self.symlink_inner(dir_ino, name, target, true)
+    }
+
+    fn symlink_inner(&self, dir_ino: InodeId, name: &[u8], target: &[u8], acquire_owner: bool) -> Result<(InodeId, Attr, Attr), FsError> {
         validate_component(name)?;
         if target.is_empty() || target.contains(&0) { return Err(FsError::InvalidInput); }
         let mut st = self.state.write().unwrap();
@@ -1096,8 +1412,59 @@ impl FsCore {
         let sino = st.alloc_ino();
         let now = TimeSpec::now();
         let child = Inode::new(sino, view_id, 0o777, 1, self.uid, self.gid, now, InodeKind::Symlink { target: target.to_vec() });
+        if acquire_owner { child.kernel_owners.store(1, Ordering::Release); }
         st.mark_view_mutated(view_id);
         Ok(st.attach_child(Some(&self.neg_entries), dir_ino, name, child, false, now))
+    }
+
+    /// Unified single-lock guarded removal (M4/E32, M1/E8): checks type requirements BEFORE mutation
+    /// so wrong-type `remove`/`rmdir` never mutates namespace, and detaches via `detach_inode`.
+    fn remove_inner(
+        &self,
+        dir_ino: InodeId,
+        name: &[u8],
+        expected_ino: Option<InodeId>,
+        kind: RemoveKind,
+    ) -> Result<(Attr, Attr, bool), FsError> {
+        validate_component(name)?;
+        let (detached_neg, dropped_node, target_attr, parent_attr, was_dir) = {
+            let mut st = self.state.write().unwrap();
+            let (view_id, d) = st.require_writable_dir(dir_ino)?;
+            let cino = d.entries.get(name).ok_or(FsError::NotFound)?.0;
+            if let Some(exp) = expected_ino
+                && cino != exp
+            {
+                return Err(FsError::Stale);
+            }
+            let was_dir = match (&st.require_live(cino)?.kind, kind) {
+                (InodeKind::Dir(_), RemoveKind::NonDir) => return Err(FsError::IsDir),
+                (InodeKind::Dir(cd), RemoveKind::EmptyDir | RemoveKind::Any) if !cd.entries.is_empty() => {
+                    return Err(FsError::NotEmpty);
+                }
+                (InodeKind::Dir(_), RemoveKind::EmptyDir | RemoveKind::Any) => true,
+                (_, RemoveKind::EmptyDir) => return Err(FsError::NotDir),
+                (_, RemoveKind::NonDir | RemoveKind::Any) => false,
+            };
+            let now = TimeSpec::now();
+            let parent = st.inodes.get_mut(&dir_ino).unwrap();
+            if let InodeKind::Dir(d) = &mut parent.kind { d.remove(name); }
+            if was_dir { parent.nlink = parent.nlink.saturating_sub(1); }
+            parent.touch_data(now);
+            let parent_attr = parent.attr();
+            st.mark_view_mutated(view_id);
+            let detached_neg = {
+                let mut neg = self.neg_entries.lock().unwrap();
+                let det = if was_dir { neg.detach_dir(cino) } else { None };
+                neg.insert(dir_ino, name);
+                det
+            };
+            let (t_attr, dropped) = st.detach_inode(cino, now);
+            (detached_neg, dropped, t_attr.unwrap(), parent_attr, was_dir)
+        };
+        // C10: purge detached seqs in bounded chunks & drop outside state.write().
+        self.purge_detached_neg_dir(detached_neg);
+        drop(dropped_node);
+        Ok((target_attr, parent_attr, was_dir))
     }
 
     /// Identity-validated atomic remove/rmdir (C26/D14): verifies `cino == expected_ino` and derives
@@ -1108,90 +1475,15 @@ impl FsCore {
         name: &[u8],
         expected_ino: Option<InodeId>,
     ) -> Result<(Attr, Attr, bool), FsError> {
-        validate_component(name)?;
-        let (detached_neg, removed_node, target_attr, parent_attr, was_dir) = {
-            let mut st = self.state.write().unwrap();
-            let (view_id, d) = st.require_writable_dir(dir_ino)?;
-            let cino = d.entries.get(name).ok_or(FsError::NotFound)?.0;
-            if let Some(exp) = expected_ino
-                && cino != exp
-            {
-                return Err(FsError::Stale);
-            }
-            let target = st.require_live(cino)?;
-            let target_attr = target.attr();
-            let was_dir = match &target.kind {
-                InodeKind::Dir(cd) if !cd.entries.is_empty() => return Err(FsError::NotEmpty),
-                InodeKind::Dir(_) => true,
-                _ => false,
-            };
-            let parent = st.inodes.get_mut(&dir_ino).unwrap();
-            if let InodeKind::Dir(d) = &mut parent.kind { d.remove(name); }
-            if was_dir { parent.nlink = parent.nlink.saturating_sub(1); }
-            parent.touch_data(TimeSpec::now());
-            let parent_attr = parent.attr();
-            st.mark_view_mutated(view_id);
-            let detached_neg = {
-                let mut neg = self.neg_entries.lock().unwrap();
-                let det = if was_dir { neg.detach_dir(cino) } else { None };
-                neg.insert(dir_ino, name);
-                det
-            };
-            (detached_neg, st.inodes.remove(&cino), target_attr, parent_attr, was_dir)
-        };
-        self.purge_detached_neg_dir(detached_neg);
-        drop(removed_node);
-        Ok((target_attr, parent_attr, was_dir))
+        self.remove_inner(dir_ino, name, expected_ino, RemoveKind::Any)
     }
 
     pub fn remove(&self, dir_ino: InodeId, name: &[u8]) -> Result<Attr, FsError> {
-        validate_component(name)?;
-        let (removed, attr) = {
-            let mut st = self.state.write().unwrap();
-            let (view_id, d) = st.require_writable_dir(dir_ino)?;
-            let cino = d.entries.get(name).ok_or(FsError::NotFound)?.0;
-            if matches!(st.require_live(cino)?.kind, InodeKind::Dir(_)) { return Err(FsError::IsDir); }
-            let parent = st.inodes.get_mut(&dir_ino).unwrap();
-            if let InodeKind::Dir(d) = &mut parent.kind { d.remove(name); }
-            parent.touch_data(TimeSpec::now());
-            let a = parent.attr();
-            st.mark_view_mutated(view_id);
-            self.neg_entries.lock().unwrap().insert(dir_ino, name);
-            (st.inodes.remove(&cino), a)
-        };
-        drop(removed);
-        Ok(attr)
+        self.remove_inner(dir_ino, name, None, RemoveKind::NonDir).map(|(_, p, _)| p)
     }
 
     pub fn rmdir(&self, dir_ino: InodeId, name: &[u8]) -> Result<Attr, FsError> {
-        validate_component(name)?;
-        let (detached_neg, removed_dir, attr) = {
-            let mut st = self.state.write().unwrap();
-            let (view_id, d) = st.require_writable_dir(dir_ino)?;
-            let cino = d.entries.get(name).ok_or(FsError::NotFound)?.0;
-            match &st.require_live(cino)?.kind {
-                InodeKind::Dir(cd) if !cd.entries.is_empty() => return Err(FsError::NotEmpty),
-                InodeKind::Dir(_) => {}
-                _ => return Err(FsError::NotDir),
-            }
-            let parent = st.inodes.get_mut(&dir_ino).unwrap();
-            if let InodeKind::Dir(d) = &mut parent.kind { d.remove(name); }
-            parent.nlink = parent.nlink.saturating_sub(1);
-            parent.touch_data(TimeSpec::now());
-            let a = parent.attr();
-            st.mark_view_mutated(view_id);
-            let detached_neg = {
-                let mut neg = self.neg_entries.lock().unwrap();
-                let det = neg.detach_dir(cino);
-                neg.insert(dir_ino, name);
-                det
-            };
-            (detached_neg, st.inodes.remove(&cino), a)
-        };
-        // C10: purge detached seqs in bounded chunks & drop outside state.write().
-        self.purge_detached_neg_dir(detached_neg);
-        drop(removed_dir);
-        Ok(attr)
+        self.remove_inner(dir_ino, name, None, RemoveKind::EmptyDir).map(|(_, p, _)| p)
     }
 
     pub fn rename(&self, from_dir: InodeId, from_name: &[u8], to_dir: InodeId, to_name: &[u8]) -> Result<(), FsError> {
@@ -1238,7 +1530,6 @@ impl FsCore {
             let src_is_dir = matches!(st.require_live(src_ino)?.kind, InodeKind::Dir(_));
             if src_is_dir && st.is_ancestor(src_ino, to_dir) { return Err(FsError::InvalidInput); } // B26
             let mut dst_is_dir = false;
-            let mut replaced_attr = None;
             if let Some(dst_ino) = dst_opt {
                 let dnode = st.require_live(dst_ino)?;
                 match &dnode.kind {
@@ -1248,7 +1539,6 @@ impl FsCore {
                     _ if src_is_dir => return Err(FsError::NotDir),
                     _ => {}
                 }
-                replaced_attr = Some(dnode.attr());
             }
             let now = TimeSpec::now();
             let fnode = st.inodes.get_mut(&from_dir).unwrap();
@@ -1256,12 +1546,14 @@ impl FsCore {
             if src_is_dir && from_dir != to_dir { fnode.nlink = fnode.nlink.saturating_sub(1); }
             if from_dir != to_dir { fnode.touch_data(now); }
 
-            let removed_dst = dst_opt.and_then(|dst_ino| {
+            let (replaced_attr, removed_dst) = if let Some(dst_ino) = dst_opt {
                 let tnode = st.inodes.get_mut(&to_dir).unwrap();
                 if let InodeKind::Dir(d) = &mut tnode.kind { d.remove(to_name); }
                 if dst_is_dir { tnode.nlink = tnode.nlink.saturating_sub(1); }
-                st.inodes.remove(&dst_ino)
-            });
+                st.detach_inode(dst_ino, now)
+            } else {
+                (None, None)
+            };
             let tnode = st.inodes.get_mut(&to_dir).unwrap();
             if let InodeKind::Dir(d) = &mut tnode.kind { d.insert(to_name, src_ino); }
             if src_is_dir && from_dir != to_dir { tnode.nlink += 1; }
@@ -1303,6 +1595,8 @@ impl FsCore {
         let st = self.state.read().unwrap();
         let dir = st.require_live(dir_ino)?;
         let InodeKind::Dir(d) = &dir.kind else { return Err(FsError::NotDir); };
+        // E36: Reject provably impossible cookies (>= next_cookie never issued) while preserving deleted-entry continuation.
+        if cookie >= d.next_cookie { return Err(FsError::InvalidInput); }
         let mut out = Vec::new();
         let mut iter = d.by_cookie.range((Bound::Excluded(cookie), Bound::Unbounded));
         while out.len() < max_entries {
@@ -1327,6 +1621,9 @@ impl FsCore {
         let st = self.state.read().unwrap();
         let dir = st.require_live(dir_ino)?;
         let InodeKind::Dir(d) = &dir.kind else { return Err(FsError::NotDir); };
+        let cookie_shift = if include_dots { 2u64 } else { 0u64 };
+        // E36: Reject provably impossible continuation cookies (>= next_cookie + shift).
+        if cookie >= d.next_cookie.saturating_add(cookie_shift) { return Err(FsError::InvalidInput); }
         let mut out = Vec::with_capacity(max_entries.min(d.by_cookie.len() + 2));
         if include_dots {
             if cookie < 1 && out.len() < max_entries {
@@ -1336,7 +1633,6 @@ impl FsCore {
                 out.push(DirNameEntry { name: Arc::from(&b".."[..]), ino: d.parent, ftype: FileType::Dir, cookie: 2 });
             }
         }
-        let cookie_shift = if include_dots { 2u64 } else { 0u64 };
         let raw_cookie = cookie.saturating_sub(cookie_shift);
         let mut iter = d.by_cookie.range((Bound::Excluded(raw_cookie), Bound::Unbounded));
         while out.len() < max_entries {
@@ -1362,7 +1658,7 @@ impl FsCore {
         Ok((out, eof, dir.rev.max(1)))
     }
 
-    /// Mechanical structural invariant checker (L2).
+    /// Mechanical structural invariant checker (L2 + M1/E10 strict `reachable ⊎ detached` partition).
     pub fn check_invariants(&self) -> Result<(), String> {
         let st = self.state.read().unwrap();
         let root = st.inodes.get(&ROOT_INO).ok_or("missing root")?;
@@ -1373,6 +1669,7 @@ impl FsCore {
         while let Some((ino, exp_parent)) = stack.pop() {
             if !visited.insert(ino) { return Err(format!("cycle/shared inode {ino}")); }
             let node = st.inodes.get(&ino).ok_or_else(|| format!("dangling inode {ino}"))?;
+            if node.nlink == 0 { return Err(format!("reachable inode {ino} has nlink == 0")); }
             if node.parent_ino != exp_parent { return Err(format!("inode {ino} parent_ino mismatch")); }
             if node.view_id != ROOT_VIEW && st.views.get(&node.view_id).is_none_or(|v| v.retired) {
                 return Err(format!("retired inode {ino} reachable"));
@@ -1390,7 +1687,32 @@ impl FsCore {
                 if node.nlink != 2 + subdirs { return Err(format!("dir {ino} nlink mismatch")); }
             }
         }
-        if visited.len() != st.inodes.len() { return Err(format!("orphan inodes: {} != {}", visited.len(), st.inodes.len())); }
+        // E10: Verify strict partition `all_inodes = reachable ⊎ detached`.
+        let mut detached_seen = HashSet::new();
+        for (&vid, set) in &st.detached_by_view {
+            if !set.is_empty() && st.views.get(&vid).is_none_or(|v| v.retired) {
+                return Err(format!("detached inodes under retired/missing view {vid}"));
+            }
+            for &ino in set {
+                if visited.contains(&ino) { return Err(format!("inode {ino} both reachable and detached")); }
+                if !detached_seen.insert(ino) { return Err(format!("detached inode {ino} in multiple views")); }
+                let node = st.inodes.get(&ino).ok_or_else(|| format!("missing detached inode {ino}"))?;
+                if node.view_id != vid { return Err(format!("detached inode {ino} view mismatch")); }
+                if node.nlink != 0 { return Err(format!("detached inode {ino} has nlink {}", node.nlink)); }
+                if node.kernel_owners.load(Ordering::Acquire) == 0 {
+                    return Err(format!("detached inode {ino} has zero kernel_owners"));
+                }
+                if let InodeKind::Dir(d) = &node.kind {
+                    if !d.entries.is_empty() || !d.by_cookie.is_empty() {
+                        return Err(format!("detached dir {ino} not empty"));
+                    }
+                    if d.parent != ino { return Err(format!("detached dir {ino} not self-parented")); }
+                }
+            }
+        }
+        if visited.len() + detached_seen.len() != st.inodes.len() {
+            return Err(format!("orphan inodes: {} + {} != {}", visited.len(), detached_seen.len(), st.inodes.len()));
+        }
         Ok(())
     }
 }
@@ -1413,4 +1735,16 @@ fn validate_component(name: &[u8]) -> Result<(), FsError> {
 fn split_rel_path(path: &[u8]) -> Result<Vec<Vec<u8>>, FsError> {
     if path.is_empty() || path[0] == b'/' || path[path.len() - 1] == b'/' { return Err(FsError::InvalidInput); }
     path.split(|&b| b == b'/').map(|p| { validate_component(p)?; Ok(p.to_vec()) }).collect()
+}
+
+/// Borrowed validation returning `(parent_rel, leaf)` with zero heap allocations (M2/E22).
+fn split_parent_leaf_borrowed(path: &[u8]) -> Result<(&[u8], &[u8]), FsError> {
+    if path.is_empty() || path[0] == b'/' || path[path.len() - 1] == b'/' { return Err(FsError::InvalidInput); }
+    for comp in path.split(|&b| b == b'/') {
+        validate_component(comp)?;
+    }
+    match path.iter().rposition(|&b| b == b'/') {
+        Some(idx) => Ok((&path[..idx], &path[idx + 1..])),
+        None => Ok((b"", path)),
+    }
 }

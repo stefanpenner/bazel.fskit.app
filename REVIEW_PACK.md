@@ -1,36 +1,34 @@
 # `bazel.fskit.app` — 10-Minute TCB Review Pack
 
-The Rust structural Trusted Computing Base (`src/tcb/`) is **2,076 LOC** of 100% safe Rust (`#![forbid(unsafe_code)]`, only `std` + `sha2`). All `unsafe` FFI and macOS FSKit adapter code lives outside `src/tcb/`; item-identity and XNU-coherency code in `fskit/` and `src/ros/` is isolated for targeted audit below.
+The Rust structural Trusted Computing Base (`src/tcb/`) is **2,437 LOC** of 100% safe Rust (`#![forbid(unsafe_code)]`, only `std` + `sha2`). All `unsafe` FFI and macOS FSKit adapter code lives outside `src/tcb/`; item-identity and XNU-coherency code in `fskit/` and `src/ros/` is isolated for targeted audit below.
 
 ## Reading Order (~10 minutes)
 
-1. **`src/tcb/cas.rs` (525 LOC, ~3 min)**
-   - `BlobId` (`sha256` + `size` always coupled).
-   - `CasStore::open`: startup sweep of orphaned `d_<dead_pid>_*` dirty/tmp files.
-   - `put_verified` / `put_bytes` / `put_reader`: write-temp + atomic rename + `0444` read-only publish.
-   - `gc_to_max_bytes`: true-LRU disk cap (10 GiB, 85% hysteresis) enumerating APFS metadata *outside* `last_access` lock (C28), removing from `verified` + `fd_cache` before unlink; readers heal transparently on eviction.
-   - `contains_verified` / `read_slice` / `read_slice_local_only`: never trusts disk path existence across restarts without verifying SHA-256 + size; bounded 16-FD read-only cache; `read_slice_local_only` structurally takes no `Fetcher` (D24); EOF/zero-len short-circuit before disk/network I/O (D25).
+1. **`src/tcb/cas.rs` (552 LOC, ~3 min)**
+   - `BlobId` (`sha256` + `size` always coupled); `CasStore::open` orphan sweep; `put_verified` atomic `0444` publish.
+   - `gc_to_max_bytes`: true-LRU disk cap (10 GiB, 85% hysteresis) enumerating APFS metadata *outside* `last_access` lock (C28).
+   - `read_slice_into` / `read_slice_local_into`: direct reads into caller buffer with whole-blob verification + eviction retry (M3/E25–E26); structurally network-free local path (D24); EOF/zero-len short-circuit (D25).
 
-2. **`src/tcb/neg.rs` (135 LOC, ~2 min)**
-   - Directory-indexed `by_dir: HashMap<InodeId, BTreeMap<Arc<[u8]>, u64>>` + global FIFO `by_seq: BTreeMap<u64, (InodeId, Arc<[u8]>)>` (zero stale tombstones, zero `retain` scans, automatic per-dir shrink, shared `Arc<[u8]>`).
-   - Borrowed `&[u8]` lookup/removal (zero allocation on duplicate ENOENT); strict $O(1)$ `detach_dir` under `state.write()` with chunked `purge_seqs` and drop outside `state.write()` (C9–C14).
+2. **`src/tcb/neg.rs` (135 LOC, ~1.5 min)**
+   - Directory-indexed `by_dir: HashMap<InodeId, BTreeMap<Arc<[u8]>, u64>>` + global FIFO `by_seq: BTreeMap<u64, (InodeId, Arc<[u8]>)>` (zero stale tombstones, automatic per-dir shrink, shared `Arc<[u8]>`).
+   - Borrowed `&[u8]` lookup/removal; strict $O(1)$ `detach_dir` under `state.write()` with chunked `purge_seqs` and drop outside lock (C9–C14).
 
-3. **`src/tcb/core.rs` (1,416 LOC, ~4 min)**
-   - `DirtyBudget` + `Backing` (`Mem` <= 256 KiB / 256 MiB global cap -> APFS `Disk` spill; `Drop` unlinks immediately).
-   - `create_view` / tree-scoped `drop_view` (traverses only the dropped view's tree and prunes retired `ViewMeta`, C22).
-   - `stage_entry` / `ensure_stage_dir` (consumes negative once, C17; emits per-hit acyclic `NegHit { seq, dep_seqs, rel_path }` with `dep < seq`, C23).
-   - `lookup` (validates component before negative insert, C20), `remove_expected` / `rename_expected` (identity-validated single-lock mutations returning atomic attrs, C26/D14–D18; strict $O(1)$ `detach_dir` under `state.write()`, C10; dst-before-src negative update, C18).
-   - `read` / `read_local_only` & `with_dirty_file` (`write_local_only` / `setattr_local_only`: `try_lock` when `local_only`, zero-fetch CoW full overwrite from offset 0, prefix fetch before allocation so `WouldBlock` has zero side effects, C27/D19–D25); `readdir` & `readdir_names` (monotonic `by_cookie`, `.`/`..` emission for `attributes == nil`, live `dir.rev` verifier, D5–D7); `check_invariants`.
+3. **`src/tcb/core.rs` (1,750 LOC, ~4.5 min)**
+   - `DirtyBudget` + `Backing` (`Mem` <= 256 KiB / 256 MiB global cap -> APFS `Disk` spill; `pread_into` with explicit unread-suffix zero-fill, E27).
+   - Counted ownership & open-unlinked lifecycle (M1/E2–E11): `lookup_published`/`create_published`/`mkdir_published`/`symlink_published` reserve +1 `kernel_owners`; `detach_inode` sets `nlink=0`, self-parents detached dirs, retains iff `kernel_owners > 0` in `detached_by_view`; `release_owner` frees outside lock on `0`; `drop_view` drains view tree + `detached_by_view` (C22).
+   - Chunked `stage_file_batch` (M2/E13–E19): 256 items per `state.write()` + `neg_entries.lock()` with scoped positive `(dir_ino, eff_bust_seq)` parent cache, ordered partial results, deferred backing drops.
+   - Unified `remove_inner` (pre-mutation type check, E32) + `rename_expected`; shared `read_snapshot` + `read_into` (E28); `with_dirty_file` (`*_local_only`, zero-fetch full overwrite); `readdir`/`readdir_names` (impossible-cookie guard E36, `.`/`..` emission, live `dir.rev`); `check_invariants` strict `reachable ⊎ detached` partition (E10).
 
-4. **Isolated FSKit Identity & Coherency Diff (~1 min)**
-   - `fskit/DevFSVolume.swift` (991 LOC): `withPublishedItem(for:)` + `reclaimItem` calling Apple's required `FSItem.tryReclaim(_:)` with `===` identity check (C1); `AsyncInodeShard` 16-sharded per-inode FIFO async hydration gate + 16-permit `hydrationSem` (C27/D20–D26); single-lock `devfs_remove_expected` & `devfs_rename_expected` (C26); names-only `devfs_readdir_names` emitting `.`/`..` + revision-consistent verifier (D5–D7); `devfs_record_revoke_error` metric on revoke error (D3).
-   - `fskit/FSKitHashFix.m` (105 LOC, extension target only): macOS 27.0 (`26A*`) SplitMix64 mixer on `-[FSFileHandle hash]` (direct `class_copyMethodList` check, `"Q16@0:8"` ABI check, atomic IMP publish before swap, `BAZELFS_DISABLE_FH_HASH_FIX=1` opt-out; C2–C8).
-   - `src/ros/mod.rs`: per-hit DAG neg-bust execution + timeout error propagation (C23) + 16-permit global `bust_sem` (C24).
+4. **Isolated FSKit Identity, Coherency & ROS Diff (~1 min)**
+   - `fskit/DevFSVolume.swift` (989 LOC): `HandleBox` + `DevFSItem.deinit` releasing counted ownership safely (E4); `withPublishedItem(for:ownsReservation:)` + `FSItem.tryReclaim(_:)` (C1); `AsyncInodeShard` per-inode FIFO async gate + 16-permit `hydrationSem` (C27); unified `driveEnumeration` with live `dir.rev` verifier & D6 guard across both modes (E34).
+   - `ffi/src/lib.rs` (856 LOC): Consolidated `devfs_read`/`devfs_write`/`devfs_setattr` (`local_only: bool`, E33), direct `read_into` with null/zero-len/error safety (E23/E29), raw-pointer `readdir` writes (E38), dead exports removed (E31).
+   - `fskit/FSKitHashFix.m` (105 LOC, extension target only): macOS 27.0 (`26A*`) SplitMix64 mixer on `-[FSFileHandle hash]` (C2–C8).
+   - `src/ros/mod.rs` (1,344 LOC): Atomic single-RPC `__StageArtifactsInternal` (E45/E46/E50), serialized `LifecycleState` + active-stage drain (E42/E43), pre-forward `view_root` capture + proxy supersession/clean pruning (E40/E41/E44), monotonic failure-propagating `BustTracker` without depth barriers (E20/E47–E49), and post-bust positive-visibility verification.
 
-## Mechanical Verification (35 Rust tests + FSKit ObjC churn verifier + live mount verifier)
-- **29 tests in `tests/verifier_tcb.rs`**: CAS integrity/recovery (B32, B34, B35), true-LRU CAS GC, sparse writes + spill (B36), slow-fetch CoW/unlink/rename/truncate races (B01–B04), view reclamation (B08), FD ceiling (B37), namespace/permission rules (B25, B26, B28), monotonic readdir cookies >300 entries (B20), 1,500-step randomized POSIX oracle, FIFO `NegTracker` + adversarial regressions (C9 remove+reinsert, C10/C11/C12 262K-cap rmdir & churn latency, C18 rename no spurious eviction, C20 oversized lookup, C22 small-view drop), causal `BustTracker`, RAII `RpcGuard`, plus Cycle 2 verifiers (`c26_d14_remove_expected_*`, `c26_d15_d16_rename_expected_*`, `c27_d23_d24_d25_locality_*`, `d5_d7_readdir_names_*`).
-- **4 tests in `tests/verifier_bazel_ros.rs`**: E2E `StartBuild` -> lazy `StageArtifacts` -> `BatchStat` -> lazy `ByteStream/Read` -> `Clean`; `InitialOutputPathContents`; `TreeArtifactLocator` unknown-field wire hashing + >60 KiB bust ticket RPC; **C23 crossed-batch deadlock regression** (`[X/a, Y/b]` vs `[Y/c, X/d]`).
-- **2 C-ABI seam tests in `ffi/src/lib.rs`** (`cargo test --release --manifest-path ffi/Cargo.toml`): `devfs_open_with_ros`, 500-entry paginated `devfs_readdir`, `devfs_write`/`devfs_read`, `devfs_get_digest_xattr`, plus Cycle 2 `devfs_remove_expected`, `devfs_rename_expected`, `devfs_*_local_only`, `devfs_readdir_names`, and `devfs_record_revoke_error`.
-- **FSKit ObjC hash verifier (`./scripts/verify_fskit_hash.sh`)**: verifies `NSObject -hash` untouched, `copy()` + `NSSecureCoding` hash-equality invariant, `BAZELFS_DISABLE_FH_HASH_FIX=1` opt-out, and 200k-live × 600k-churn staying flat at **24–31 ms/round** (`0.14 µs/lookup`) vs **2,319 ms -> 4,256 ms -> >29 s** unpatched.
-- **Live FSKit mount verifier in `tests/verifier_live_fskit.rs`**: runs against `127.0.0.1:8980` + `~/.bazel/mnt` (`cargo test --release --test verifier_live_fskit -- --ignored`), including D2 byte-for-byte multi-page UBC replacement coherency checks.
+## Mechanical Verification (39 Rust/FFI tests + FSKit ObjC churn verifier + live mount verifier)
+- **32 tests in `tests/verifier_tcb.rs`**: CAS integrity/recovery (B32, B34, B35), true-LRU CAS GC, sparse writes + spill (B36), slow-fetch CoW/unlink/rename/truncate races (B01–B04), view reclamation (B08), FD ceiling (B37), namespace/permission rules (B25, B26, B28), monotonic readdir cookies >300 entries (B20), 1,500-step randomized POSIX oracle, FIFO `NegTracker` regressions (C9–C22), causal `BustTracker`, RAII `RpcGuard`, Cycle 2 verifiers (C26, C27, D5/D7), and Cycle 3 verifiers (`m1_t1_t2_t3_t5_t6_*`, `m2_t8_t9_t10_*`, `m3_m4_t12_t14_*`).
+- **5 tests in `tests/verifier_bazel_ros.rs`**: E2E `StartBuild` -> lazy `StageArtifacts` -> `BatchStat` -> lazy `ByteStream/Read` -> `Clean`; `InitialOutputPathContents`; `TreeArtifactLocator` unknown-field wire hashing + large neg-bust batch; C23 crossed-batch deadlock regression; and Cycle 3 `m5_t16_t20_t21_*` (monotonic epochs, failure propagation + compaction, superseded StartBuild pruning, idempotent FinalizeBuild, single-RPC proxy staging).
+- **2 C-ABI seam tests in `ffi/src/lib.rs`** (`cargo test --release --manifest-path ffi/Cargo.toml`): 500-entry paginated `devfs_readdir` with live verifier, direct `devfs_read` null/zero-len/max-offset guards (T13), `devfs_release_owner` open-unlinked lifecycle, `devfs_remove_expected`/`devfs_rename_expected`, `devfs_readdir_names`, and `devfs_record_revoke_error`.
+- **FSKit ObjC hash verifier (`./scripts/verify_fskit_hash.sh`)**: verifies `NSObject -hash` untouched, `copy()` + `NSSecureCoding` hash-equality invariant, `BAZELFS_DISABLE_FH_HASH_FIX=1` opt-out, and 200k-live × 600k-churn staying flat at **23–29 ms/round** (`0.14 µs/lookup`) vs **2,319 ms -> 4,256 ms -> >29 s** unpatched.
+- **Live FSKit mount verifier in `tests/verifier_live_fskit.rs`**: runs against `127.0.0.1:8980` + `~/.bazel/mnt` (`cargo test --release --test verifier_live_fskit -- --ignored`), including D2 byte-for-byte multi-page UBC replacement coherency, 20× tree & file delete→re-stage cycles, and M1 live POSIX open-unlinked file survival (`open` → `write` → `unlink` → `write` → `read` → `fstat(nlink == 0)`).
 - **Per-commit live benchmark suite (`./scripts/bench.sh` / `tests/bench_live_fskit_vs_apfs.rs`)**: tracks `bazelfs` vs native APFS across `sc-rs`-shaped trees in `benchmarks/history.jsonl` and `benchmarks/HISTORY.md`.

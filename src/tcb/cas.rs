@@ -338,22 +338,33 @@ impl CasStore {
         Ok(true)
     }
 
-    /// Structurally network-free local-only read (D24): takes NO `Fetcher` and never hashes
-    /// unverified disk files on the caller's thread. Returns `FsError::WouldBlock` if the blob
-    /// is not currently verified in memory or cannot be opened locally.
-    pub fn read_slice_local_only(
+    fn read_exact_at(f: &File, offset: u64, dst: &mut [u8]) -> Result<usize, FsError> {
+        let mut done = 0usize;
+        while done < dst.len() {
+            let n = f.read_at(&mut dst[done..], offset + done as u64).map_err(io_err)?;
+            if n == 0 {
+                return Err(FsError::IntegrityMismatch);
+            }
+            done += n;
+        }
+        Ok(done)
+    }
+
+    /// Structurally network-free local-only direct read into `dst` (D24/M3): takes NO `Fetcher`,
+    /// never hashes unverified disk files, and never writes past `(blob.size - offset).min(dst.len())`.
+    pub fn read_slice_local_into(
         &self,
         blob: BlobId,
         offset: u64,
-        len: usize,
-    ) -> Result<Vec<u8>, FsError> {
-        if offset >= blob.size || len == 0 {
-            return Ok(Vec::new());
+        dst: &mut [u8],
+    ) -> Result<usize, FsError> {
+        if offset >= blob.size || dst.is_empty() {
+            return Ok(0);
         }
         if !self.is_verified_in_mem(blob) {
             return Err(FsError::WouldBlock);
         }
-        let avail = (blob.size - offset).min(len as u64) as usize;
+        let avail = (blob.size - offset).min(dst.len() as u64) as usize;
         let f = match self.open_cached_blob(blob) {
             Ok(f) => f,
             Err(FsError::NotFound) => {
@@ -363,35 +374,43 @@ impl CasStore {
             Err(e) => return Err(e),
         };
         self.touch_lru(&blob.hex());
-        let mut out = vec![0u8; avail];
-        let mut done = 0usize;
-        while done < avail {
-            let n = f.read_at(&mut out[done..], offset + done as u64).map_err(io_err)?;
-            if n == 0 {
-                return Err(FsError::IntegrityMismatch);
-            }
-            done += n;
-        }
-        Ok(out)
+        Self::read_exact_at(&f, offset, &mut dst[..avail])
     }
 
-    pub fn read_slice(
+    pub fn read_slice_local_only(
         &self,
         blob: BlobId,
         offset: u64,
         len: usize,
-        fetcher: &dyn Fetcher,
     ) -> Result<Vec<u8>, FsError> {
-        // D25: Short-circuit zero-length and EOF reads BEFORE disk/network hydration!
         if offset >= blob.size || len == 0 {
             return Ok(Vec::new());
+        }
+        let avail = (blob.size - offset).min(len as u64) as usize;
+        let mut out = vec![0u8; avail];
+        let n = self.read_slice_local_into(blob, offset, &mut out)?;
+        out.truncate(n);
+        Ok(out)
+    }
+
+    /// Direct verified read into `dst` (M3/E25-E26): whole-blob verification on fetch + eviction retry.
+    pub fn read_slice_into(
+        &self,
+        blob: BlobId,
+        offset: u64,
+        dst: &mut [u8],
+        fetcher: &dyn Fetcher,
+    ) -> Result<usize, FsError> {
+        // D25/E25: Short-circuit zero-length and EOF reads BEFORE disk/network hydration!
+        if offset >= blob.size || dst.is_empty() {
+            return Ok(0);
         }
         for attempt in 0..2 {
             if !self.contains_verified(blob)? {
                 let fetched = fetcher.fetch(blob)?;
                 self.put_verified(blob, &fetched)?;
             }
-            let avail = (blob.size - offset).min(len as u64) as usize;
+            let avail = (blob.size - offset).min(dst.len() as u64) as usize;
             let f = match self.open_cached_blob(blob) {
                 Ok(f) => f,
                 Err(FsError::NotFound) if attempt == 0 => {
@@ -401,18 +420,26 @@ impl CasStore {
                 Err(e) => return Err(e),
             };
             self.touch_lru(&blob.hex());
-            let mut out = vec![0u8; avail];
-            let mut done = 0usize;
-            while done < avail {
-                let n = f.read_at(&mut out[done..], offset + done as u64).map_err(io_err)?;
-                if n == 0 {
-                    return Err(FsError::IntegrityMismatch);
-                }
-                done += n;
-            }
-            return Ok(out);
+            return Self::read_exact_at(&f, offset, &mut dst[..avail]);
         }
         Err(FsError::NotFound)
+    }
+
+    pub fn read_slice(
+        &self,
+        blob: BlobId,
+        offset: u64,
+        len: usize,
+        fetcher: &dyn Fetcher,
+    ) -> Result<Vec<u8>, FsError> {
+        if offset >= blob.size || len == 0 {
+            return Ok(Vec::new());
+        }
+        let avail = (blob.size - offset).min(len as u64) as usize;
+        let mut out = vec![0u8; avail];
+        let n = self.read_slice_into(blob, offset, &mut out, fetcher)?;
+        out.truncate(n);
+        Ok(out)
     }
 
     fn open_cached_blob(&self, blob: BlobId) -> Result<Arc<File>, FsError> {

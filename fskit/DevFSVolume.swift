@@ -4,14 +4,35 @@ import OSLog
 
 private let devfsLog = Logger(subsystem: "app.fskit.bazel", category: "volume")
 
+/// Ref-counted owner of the Rust `DevFsHandle` so `DevFSItem.deinit` can always safely call
+/// `devfs_release_owner` even after `DevFSVolume` begins teardown (M1/E4, zero retain cycle).
+@available(macOS 27.0, *)
+private final class HandleBox: @unchecked Sendable {
+    let handle: OpaquePointer
+    init(_ handle: OpaquePointer) { self.handle = handle }
+    deinit {
+        devfs_set_revoke_hook(handle, nil, nil)
+        devfs_close(handle)
+    }
+}
+
 /// FSKit V3 item wrapper mapping directly to a monotonic `devfs::tcb::core::InodeId`.
+/// When `ownerBox` is non-nil, owns exactly one Rust `kernel_owners` reservation released on `deinit` (M1/E2-E4).
 @available(macOS 27.0, *)
 public final class DevFSItem: FSItem, @unchecked Sendable {
     public let ino: UInt64
+    private let ownerBox: HandleBox?
 
-    public init(ino: UInt64) {
+    fileprivate init(ino: UInt64, ownerBox: HandleBox?) {
         self.ino = ino
+        self.ownerBox = ownerBox
         super.init()
+    }
+
+    deinit {
+        if let box = ownerBox {
+            devfs_release_owner(box.handle, ino)
+        }
     }
 }
 
@@ -44,7 +65,8 @@ public final class DevFSVolume: FSVolume,
     FSVolume.XattrHandler,
     @unchecked Sendable
 {
-    public let handle: OpaquePointer
+    private let handleBox: HandleBox
+    public var handle: OpaquePointer { handleBox.handle }
     public let rosPort: UInt16
     private let itemShards: [ItemShard] = (0..<16).map { _ in ItemShard() }
     private let asyncShards: [AsyncInodeShard] = (0..<16).map { _ in AsyncInodeShard() }
@@ -81,7 +103,7 @@ public final class DevFSVolume: FSVolume,
         ) else {
             throw Self.posixError(EIO)
         }
-        self.handle = h
+        self.handleBox = HandleBox(h)
         self.rosPort = boundPort
         super.init(volumeID: volumeID, volumeName: volumeName)
         let rawSelf = Unmanaged.passUnretained(self).toOpaque()
@@ -94,7 +116,6 @@ public final class DevFSVolume: FSVolume,
 
     deinit {
         devfs_set_revoke_hook(handle, nil, nil)
-        devfs_close(handle)
     }
 
     @inline(__always)
@@ -185,19 +206,26 @@ public final class DevFSVolume: FSVolume,
 
     /// Runs `publish` while holding the inode's shard lock so `reclaimItem`'s `tryReclaim(_:)`
     /// cannot concurrently race item lookup/creation and return a deallocated `FSItem` (C1).
-    private func withPublishedItem(for ino: UInt64, _ publish: (DevFSItem) -> Void) {
+    /// When `ownsReservation` is true (M1/E2-E3), adopts the +1 Rust reservation into a newly created
+    /// `DevFSItem`, or releases the redundant reservation after unlocking when reusing an existing wrapper.
+    private func withPublishedItem(for ino: UInt64, ownsReservation: Bool, _ publish: (DevFSItem) -> Void) {
         let s = shard(for: ino)
+        var releaseRedundant = false
         s.lock.lock()
         let found: DevFSItem
         if let existing = s.map[ino] {
             found = existing
+            releaseRedundant = ownsReservation
         } else {
-            let created = DevFSItem(ino: ino)
+            let created = DevFSItem(ino: ino, ownerBox: ownsReservation ? handleBox : nil)
             s.map[ino] = created
             found = created
         }
         publish(found)
         s.lock.unlock()
+        if releaseRedundant {
+            devfs_release_owner(handle, ino)
+        }
     }
 
     private static func posixError(_ code: Int32) -> NSError {
@@ -282,7 +310,7 @@ public final class DevFSVolume: FSVolume,
         replyHandler reply: @escaping (FSActivateResult?, (any Error)?) -> Void
     ) {
         let rootIno = devfs_root_ino(handle)
-        withPublishedItem(for: rootIno) { root in
+        withPublishedItem(for: rootIno, ownsReservation: false) { root in
             reply(FSActivateResult(rootItem: root), nil)
         }
     }
@@ -353,7 +381,7 @@ public final class DevFSVolume: FSVolume,
             return
         }
         let fsAttrs = Self.toFSAttributes(attr)
-        withPublishedItem(for: attr.ino) { found in
+        withPublishedItem(for: attr.ino, ownsReservation: true) { found in
             reply(FSLookupItemResult(foundItem: found, itemName: name, itemAttributes: fsAttrs), nil)
         }
     }
@@ -398,12 +426,12 @@ public final class DevFSVolume: FSVolume,
             ino: di.ino,
             trySync: {
                 var attr = DevFsAttr()
-                let rc = devfs_setattr_local_only(
+                let rc = devfs_setattr(
                     handle, di.ino,
                     setMode, modeVal,
                     setSize, sizeVal,
                     setMtime, mtimeSec, mtimeNsec,
-                    &attr
+                    true, &attr
                 )
                 if rc == EAGAIN { return false }
                 if rc != 0 {
@@ -420,7 +448,7 @@ public final class DevFSVolume: FSVolume,
                     setMode, modeVal,
                     setSize, sizeVal,
                     setMtime, mtimeSec, mtimeNsec,
-                    &attr
+                    false, &attr
                 )
                 if rc != 0 {
                     reply(nil, Self.posixError(rc))
@@ -463,7 +491,7 @@ public final class DevFSVolume: FSVolume,
         }
         let childAttrs = Self.toFSAttributes(attr)
         let parentAttrs = Self.toFSAttributes(dirAttr)
-        withPublishedItem(for: attr.ino) { newItem in
+        withPublishedItem(for: attr.ino, ownsReservation: true) { newItem in
             reply(
                 FSCreateItemResult(
                     newItem: newItem,
@@ -504,7 +532,7 @@ public final class DevFSVolume: FSVolume,
         }
         let symAttrs = Self.toFSAttributes(attr)
         let parentAttrs = Self.toFSAttributes(dirAttr)
-        withPublishedItem(for: attr.ino) { sym in
+        withPublishedItem(for: attr.ino, ownsReservation: true) { sym in
             reply(
                 FSCreateSymlinkResult(
                     newItem: sym,
@@ -646,6 +674,49 @@ public final class DevFSVolume: FSVolume,
         )
     }
 
+    /// Shared multi-batch directory enumeration driver (D5/D6/D7/E34):
+    /// reports live `dir.rev` verifier and halts before mixing two directory revisions into one reply.
+    private func driveEnumeration<Entry>(
+        startingAt startCookie: UInt64,
+        entryType: Entry.Type,
+        fetchBatch: (UInt64, UnsafeMutablePointer<Entry>, Int, inout Int, inout Bool, inout UInt64) -> Int32,
+        packOne: (inout Entry) -> (fits: Bool, nextCookie: UInt64),
+        reply: @escaping (FSEnumerateDirectoryResult?, (any Error)?) -> Void
+    ) {
+        var curCookie = startCookie
+        var firstVerifier: UInt64 = 0
+        var lastError: Int32 = 0
+        withUnsafeTemporaryAllocation(of: entryType, capacity: 64) { rawEntries in
+            guard let base = rawEntries.baseAddress else { lastError = EINVAL; return }
+            while true {
+                var count = 0
+                var eof = false
+                var batchVerifier: UInt64 = 1
+                let rc = fetchBatch(curCookie, base, rawEntries.count, &count, &eof, &batchVerifier)
+                if rc != 0 { lastError = rc; return }
+                if firstVerifier == 0 {
+                    firstVerifier = batchVerifier
+                } else if batchVerifier != firstVerifier {
+                    break
+                }
+                if count == 0 { break }
+                var filled = false
+                for i in 0..<count {
+                    var e = rawEntries[i]
+                    let (fits, nextCookie) = packOne(&e)
+                    if !fits { filled = true; break }
+                    curCookie = nextCookie
+                }
+                if filled || eof { break }
+            }
+        }
+        if lastError != 0 {
+            reply(nil, Self.posixError(lastError))
+            return
+        }
+        reply(FSEnumerateDirectoryResult(verifier: firstVerifier == 0 ? 1 : firstVerifier), nil)
+    }
+
     public func enumerateDirectory(
         _ directory: FSItem,
         startingAt cookie: FSDirectoryCookie,
@@ -659,122 +730,49 @@ public final class DevFSVolume: FSVolume,
             reply(nil, Self.posixError(EINVAL))
             return
         }
-        var curCookie = cookie.rawValue
-        var lastError: Int32 = 0
-
         if attributes == nil {
-            // D5/D6/D7: Names-only fast path omits 14-field Attr copies, emits `.`/`..` per FSVolume.h:1009-1017,
-            // and reports the directory's live revision without mixing two revisions into one reply.
-            var firstVerifier: UInt64 = 0
-            withUnsafeTemporaryAllocation(of: DevFsNameEntry.self, capacity: 64) { rawEntries in
-                while true {
-                    var count = 0
-                    var eof = false
-                    var batchVerifier: UInt64 = 1
-                    let rc = devfs_readdir_names(
-                        handle,
-                        dir.ino,
-                        curCookie,
-                        true,
-                        rawEntries.baseAddress,
-                        rawEntries.count,
-                        &count,
-                        &eof,
-                        &batchVerifier
-                    )
-                    if rc != 0 {
-                        lastError = rc
-                        return
-                    }
-                    if firstVerifier == 0 {
-                        firstVerifier = batchVerifier
-                    } else if batchVerifier != firstVerifier {
-                        break
-                    }
-                    if count == 0 {
-                        break
-                    }
-                    var filled = false
-                    for i in 0..<count {
-                        var e = rawEntries[i]
-                        let nameData = withUnsafeBytes(of: &e.name) { Data($0.prefix(Int(e.name_len))) }
-                        let fsName = FSFileName(data: nameData)
-                        let fits = packer.packEntry(
-                            name: fsName,
-                            itemType: Self.toFSItemType(e.ftype),
-                            itemID: FSItem.Identifier(e.ino),
-                            nextCookie: FSDirectoryCookie(e.cookie),
-                            attributes: nil
-                        )
-                        if !fits {
-                            filled = true
-                            break
-                        }
-                        curCookie = e.cookie
-                    }
-                    if filled || eof {
-                        break
-                    }
-                }
-            }
-            if lastError != 0 {
-                reply(nil, Self.posixError(lastError))
-                return
-            }
-            reply(FSEnumerateDirectoryResult(verifier: firstVerifier == 0 ? 1 : firstVerifier), nil)
-            return
-        }
-
-        // Attributes requested: omit `.`/`..` per FSVolume.h:1009-1017 and return full attributes.
-        withUnsafeTemporaryAllocation(of: DevFsDirEntry.self, capacity: 64) { rawEntries in
-            while true {
-                var count = 0
-                var eof = false
-                let rc = devfs_readdir(
-                    handle,
-                    dir.ino,
-                    curCookie,
-                    rawEntries.baseAddress,
-                    rawEntries.count,
-                    &count,
-                    &eof
-                )
-                if rc != 0 {
-                    lastError = rc
-                    return
-                }
-                if count == 0 {
-                    break
-                }
-                var filled = false
-                for i in 0..<count {
-                    var e = rawEntries[i]
+            // D5/D6/D7: Names-only fast path omits 14-field Attr copies and emits `.`/`..` per FSVolume.h:1009-1017.
+            driveEnumeration(
+                startingAt: cookie.rawValue,
+                entryType: DevFsNameEntry.self,
+                fetchBatch: { cur, base, cap, count, eof, ver in
+                    devfs_readdir_names(handle, dir.ino, cur, true, base, cap, &count, &eof, &ver)
+                },
+                packOne: { e in
                     let nameData = withUnsafeBytes(of: &e.name) { Data($0.prefix(Int(e.name_len))) }
-                    let fsName = FSFileName(data: nameData)
-                    let entryAttrs = Self.toFSAttributes(e.attr)
                     let fits = packer.packEntry(
-                        name: fsName,
-                        itemType: Self.toFSItemType(e.attr.ftype),
-                        itemID: FSItem.Identifier(e.attr.ino),
+                        name: FSFileName(data: nameData),
+                        itemType: Self.toFSItemType(e.ftype),
+                        itemID: FSItem.Identifier(e.ino),
                         nextCookie: FSDirectoryCookie(e.cookie),
-                        attributes: entryAttrs
+                        attributes: nil
                     )
-                    if !fits {
-                        filled = true
-                        break
-                    }
-                    curCookie = e.cookie
-                }
-                if filled || eof {
-                    break
-                }
-            }
-        }
-        if lastError != 0 {
-            reply(nil, Self.posixError(lastError))
+                    return (fits, e.cookie)
+                },
+                reply: reply
+            )
             return
         }
-        reply(FSEnumerateDirectoryResult(verifier: 1), nil)
+        // Attributes requested: omit `.`/`..` per FSVolume.h:1009-1017, returning full attrs + live dir.rev verifier (E34).
+        driveEnumeration(
+            startingAt: cookie.rawValue,
+            entryType: DevFsDirEntry.self,
+            fetchBatch: { cur, base, cap, count, eof, ver in
+                devfs_readdir(handle, dir.ino, cur, base, cap, &count, &eof, &ver)
+            },
+            packOne: { e in
+                let nameData = withUnsafeBytes(of: &e.name) { Data($0.prefix(Int(e.name_len))) }
+                let fits = packer.packEntry(
+                    name: FSFileName(data: nameData),
+                    itemType: Self.toFSItemType(e.attr.ftype),
+                    itemID: FSItem.Identifier(e.attr.ino),
+                    nextCookie: FSDirectoryCookie(e.cookie),
+                    attributes: Self.toFSAttributes(e.attr)
+                )
+                return (fits, e.cookie)
+            },
+            reply: reply
+        )
     }
 
     // MARK: - FSVolume.ReadWriteHandler
@@ -786,7 +784,7 @@ public final class DevFSVolume: FSVolume,
         into buffer: FSMutableFileDataBuffer,
         replyHandler reply: @escaping (FSReadFileResult?, (any Error)?) -> Void
     ) {
-        guard let di = item as? DevFSItem, offset >= 0 else {
+        guard let di = item as? DevFSItem, offset >= 0, length >= 0 else {
             reply(nil, Self.posixError(EINVAL))
             return
         }
@@ -799,7 +797,7 @@ public final class DevFSVolume: FSVolume,
                 let rc: Int32 = buffer.withUnsafeMutableBytes { raw in
                     let cap = min(length, raw.count)
                     let ptr = raw.bindMemory(to: UInt8.self).baseAddress
-                    return devfs_read_local_only(handle, di.ino, uOffset, ptr, cap, &actuallyRead, &attr)
+                    return devfs_read(handle, di.ino, uOffset, ptr, cap, true, &actuallyRead, &attr)
                 }
                 if rc == EAGAIN { return false }
                 if rc != 0 {
@@ -815,7 +813,7 @@ public final class DevFSVolume: FSVolume,
                 let rc: Int32 = buffer.withUnsafeMutableBytes { raw in
                     let cap = min(length, raw.count)
                     let ptr = raw.bindMemory(to: UInt8.self).baseAddress
-                    return devfs_read(self.handle, di.ino, uOffset, ptr, cap, &actuallyRead, &attr)
+                    return devfs_read(self.handle, di.ino, uOffset, ptr, cap, false, &actuallyRead, &attr)
                 }
                 if rc != 0 {
                     reply(nil, Self.posixError(rc))
@@ -844,7 +842,7 @@ public final class DevFSVolume: FSVolume,
                 var attr = DevFsAttr()
                 let rc: Int32 = contents.withUnsafeBytes { raw in
                     let ptr = raw.bindMemory(to: UInt8.self).baseAddress
-                    return devfs_write_local_only(handle, di.ino, uOffset, ptr, raw.count, &written, &attr)
+                    return devfs_write(handle, di.ino, uOffset, ptr, raw.count, true, &written, &attr)
                 }
                 if rc == EAGAIN { return false }
                 if rc != 0 {
@@ -866,7 +864,7 @@ public final class DevFSVolume: FSVolume,
                 var attr = DevFsAttr()
                 let rc: Int32 = contents.withUnsafeBytes { raw in
                     let ptr = raw.bindMemory(to: UInt8.self).baseAddress
-                    return devfs_write(self.handle, di.ino, uOffset, ptr, raw.count, &written, &attr)
+                    return devfs_write(self.handle, di.ino, uOffset, ptr, raw.count, false, &written, &attr)
                 }
                 if rc != 0 {
                     reply(nil, Self.posixError(rc))

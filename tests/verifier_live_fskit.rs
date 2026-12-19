@@ -254,6 +254,31 @@ fn live_fskit_tree_neg_dentry_0555_large_batch_and_readdir_delete() {
             assert_eq!(meta.len(), expected_blob.size);
         }
 
+        // 4d. M1 live POSIX open-unlinked file survival: open -> write -> unlink -> write -> read -> fstat(nlink==0).
+        {
+            use std::io::{Read, Seek, SeekFrom, Write};
+            use std::os::unix::fs::MetadataExt;
+            let unlinked_p = view_root.join("rebuild_parent/open_unlinked.tmp");
+            let mut f = fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .create(true)
+                .truncate(true)
+                .open(&unlinked_p)
+                .unwrap();
+            f.write_all(b"open_before_unlink_").unwrap();
+            fs::remove_file(&unlinked_p).unwrap();
+            assert!(fs::symlink_metadata(&unlinked_p).is_err(), "unlinked name must vanish");
+            f.write_all(b"and_after_unlink!").unwrap();
+            f.seek(SeekFrom::Start(0)).unwrap();
+            let mut got = Vec::new();
+            f.read_to_end(&mut got).unwrap();
+            assert_eq!(got, b"open_before_unlink_and_after_unlink!", "M1: open-unlinked read/write must succeed");
+            let fmeta = f.metadata().unwrap();
+            assert_eq!(fmeta.nlink(), 0, "M1/E8: fstat on open-unlinked file must report nlink == 0");
+            drop(f);
+        }
+
         // 5. Cleanup via VFS + FinalizeBuild + Clean
         let _ = fs::set_permissions(&ro_dir, fs::Permissions::from_mode(0o755));
         fs::remove_dir_all(&batch_dir).unwrap();

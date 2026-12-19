@@ -1036,3 +1036,233 @@ fn d5_d7_readdir_names_emits_dot_dotdot_and_preserves_b20_pagination() {
     assert_eq!(root_dots[1].ino, core.root_ino());
     core.check_invariants().unwrap();
 }
+
+// ============================================================================
+// Cycle 3 Adversarial Verifiers (M1-M4: T1-T15, E2-E38)
+// ============================================================================
+
+#[test]
+fn m1_t1_t2_t3_t5_t6_counted_ownership_open_unlinked_files_and_dirs() {
+    let dir = CleanupDir(tmp_dir("m1_open_unlinked"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let core = FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20);
+    let vid = core.create_view(b"v").unwrap();
+    let (vdir, _) = core.lookup(core.root_ino(), b"v").unwrap();
+
+    // T1 (E2): Lookup A reserves owner (+1), replacement/unlink detaches inode while old wrapper
+    // releases (-1); inode MUST stay live for Lookup A's reservation until A releases!
+    let (f_ino, _, _) = core.create_published(vdir, b"tmp.o", 0o644).unwrap();
+    core.write(f_ino, 0, b"hello_open").unwrap();
+    // Simulate Lookup A acquiring a second reservation before Swift shard lock:
+    let (f_dup, _) = core.lookup_published(vdir, b"tmp.o").unwrap();
+    assert_eq!(f_dup, f_ino);
+    // Unlink while open: post-detach attr must report nlink == 0 (E8)!
+    let (rem_attr, _, was_dir) = core.remove_expected(vdir, b"tmp.o", Some(f_ino)).unwrap();
+    assert!(!was_dir);
+    assert_eq!(rem_attr.nlink, 0, "E8: removed attr must report post-detach nlink == 0");
+    // Old wrapper reclaimed (-1): Lookup A still holds reservation (+1) so inode stays alive!
+    core.release_owner(f_ino);
+    assert_eq!(core.getattr(f_ino).unwrap().nlink, 0);
+    core.write(f_ino, 10, b"_unlinked").unwrap();
+    let (bytes, _, a) = core.read(f_ino, 0, 64).unwrap();
+    assert_eq!(bytes, b"hello_open_unlinked");
+    assert_eq!(a.nlink, 0);
+    core.check_invariants().unwrap();
+    // Final owner release frees inode immediately!
+    core.release_owner(f_ino);
+    assert_eq!(core.getattr(f_ino).unwrap_err(), FsError::Stale);
+    core.check_invariants().unwrap();
+
+    // T2 (E3): 1,000 lookups sharing one wrapper (each reusing releases redundant reservation)
+    // must leave exactly 1 owner, freeing immediately on unlink + single reclaim.
+    let (shared_ino, _, _) = core.create_published(vdir, b"shared", 0o644).unwrap();
+    for _ in 0..1_000 {
+        let (got, _) = core.lookup_published(vdir, b"shared").unwrap();
+        assert_eq!(got, shared_ino);
+        core.release_owner(got); // simulates Swift reusing cached wrapper
+    }
+    core.remove_expected(vdir, b"shared", Some(shared_ino)).unwrap();
+    assert!(core.getattr(shared_ino).is_ok());
+    core.release_owner(shared_ino);
+    assert_eq!(core.getattr(shared_ino).unwrap_err(), FsError::Stale);
+    core.check_invariants().unwrap();
+
+    // T3 (E5): Repeated ROS replacements without kernel lookup must NEVER accumulate detached inodes!
+    let b1 = cas.put_bytes(b"ros_v1").unwrap();
+    let b2 = cas.put_bytes(b"ros_v2").unwrap();
+    let inodes_before = core.telemetry_snapshot().inodes_total;
+    for i in 0..500 {
+        core.stage_file_tracked(vid, b"churn.bin", if i % 2 == 0 { b1 } else { b2 }, false).unwrap();
+    }
+    assert_eq!(core.telemetry_snapshot().inodes_total, inodes_before + 1, "T3: zero detached-inode leak on ROS churn");
+    core.check_invariants().unwrap();
+
+    // T5 (E6/E7): Unlinked open directory rejects create/lookup without neg_entries resurrection,
+    // and `..` never dereferences a destroyed parent!
+    let (p_ino, _, _) = core.mkdir_published(vdir, b"parent", 0o755).unwrap();
+    let (d_ino, _, _) = core.mkdir_published(p_ino, b"child", 0o755).unwrap();
+    core.remove_expected(p_ino, b"child", Some(d_ino)).unwrap();
+    core.remove_expected(vdir, b"parent", Some(p_ino)).unwrap();
+    core.release_owner(p_ino); // parent is now completely destroyed!
+    let neg_before = core.telemetry_snapshot().neg_entries_tracked;
+    assert_eq!(core.lookup(d_ino, b"ghost").unwrap_err(), FsError::NotFound);
+    assert_eq!(core.telemetry_snapshot().neg_entries_tracked, neg_before, "E6: detached dir must not insert neg_entries");
+    assert_eq!(core.create(d_ino, b"nope", 0o644).unwrap_err(), FsError::NotFound);
+    // Self-parented detached dir: "." and ".." both safely identify d_ino without ESTALE!
+    let (dot_ino, _) = core.lookup(d_ino, b".").unwrap();
+    let (dotdot_ino, _) = core.lookup(d_ino, b"..").unwrap();
+    assert_eq!(dot_ino, d_ino);
+    assert_eq!(dotdot_ino, d_ino);
+    let (dots, eof, _) = core.readdir_names(d_ino, 0, 16, true).unwrap();
+    assert!(eof && dots.len() == 2 && dots[1].ino == d_ino);
+    core.check_invariants().unwrap();
+    core.release_owner(d_ino);
+    assert_eq!(core.getattr(d_ino).unwrap_err(), FsError::Stale);
+    core.check_invariants().unwrap();
+
+    // T6 (E11): drop_view drains detached inodes + late release_owner is harmless no-op.
+    let (dangling, _, _) = core.create_published(vdir, b"dangling", 0o644).unwrap();
+    core.write(dangling, 0, b"dirty_data").unwrap();
+    core.remove_expected(vdir, b"dangling", Some(dangling)).unwrap();
+    core.drop_view(vid).unwrap();
+    assert_eq!(core.getattr(dangling).unwrap_err(), FsError::Stale);
+    core.release_owner(dangling); // late release after drop_view must not panic or corrupt
+    assert_eq!(core.telemetry_snapshot().dirty_mem_bytes, 0);
+    core.check_invariants().unwrap();
+}
+
+#[test]
+fn m2_t8_t9_t10_stage_file_batch_equivalence_causal_deps_and_partial_errors() {
+    use devfs::tcb::core::StageFileItem;
+
+    let dir = CleanupDir(tmp_dir("m2_batch"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let core_single = FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20);
+    let core_batch = FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20);
+    let vs = core_single.create_view(b"v").unwrap();
+    let vb = core_batch.create_view(b"v").unwrap();
+    let (vs_dir, _) = core_single.lookup(core_single.root_ino(), b"v").unwrap();
+    let (vb_dir, _) = core_batch.lookup(core_batch.root_ino(), b"v").unwrap();
+
+    // Prime identical negative entries on a shared parent dir + sibling leaves (E14 causal dep check!).
+    assert!(core_single.lookup(vs_dir, b"crate_a").is_err());
+    assert!(core_batch.lookup(vb_dir, b"crate_a").is_err());
+    let b1 = cas.put_bytes(b"lib_alpha").unwrap();
+    let b2 = cas.put_bytes(b"lib_beta").unwrap();
+
+    // T8 & T10 (E14/E16): Mix valid files, an invalid empty path, and a file->dir conflict in one batch!
+    // Valid artifacts before and after the invalid item must both succeed, and committed bust hits preserved!
+    let specs: Vec<(&[u8], BlobId, bool)> = vec![
+        (b"crate_a/sub/f1.rlib", b1, false),
+        (b"crate_a/sub/f2.rlib", b2, true),
+        (b"", b1, false),                   // invalid path mid-batch!
+        (b"crate_a/sub/f1.rlib/bad", b1, false), // parent is a file -> NotDir!
+        (b"crate_a/sub/f3.rlib", b1, false),
+        (b"crate_a/sub/f2.rlib", b1, false), // replacement of f2.rlib!
+    ];
+
+    let mut single_ok = Vec::new();
+    let mut single_hits = Vec::new();
+    let mut single_repl = 0usize;
+    for &(p, b, exec) in &specs {
+        match core_single.stage_file_tracked(vs, p, b, exec) {
+            Ok(out) => {
+                single_ok.push(true);
+                if out.replaced_ino.is_some() { single_repl += 1; }
+                single_hits.extend(out.neg_hits);
+            }
+            Err(_) => single_ok.push(false),
+        }
+    }
+
+    let batch_items: Vec<StageFileItem<'_>> = specs
+        .iter()
+        .map(|&(rel_path, blob, executable)| StageFileItem { rel_path, blob, executable })
+        .collect();
+    let batch_out = core_batch.stage_file_batch(vb, &batch_items);
+    let batch_ok: Vec<bool> = batch_out.results.iter().map(|r| r.is_ok()).collect();
+    assert_eq!(batch_ok, single_ok, "T8/T10: batch per-item statuses must match single-item staging");
+    assert_eq!(batch_out.replaced_inos.len(), single_repl, "T8: replacement count must match");
+    assert_eq!(batch_out.neg_hits.len(), single_hits.len(), "T8: neg_hit count must match");
+    for (bh, sh) in batch_out.neg_hits.iter().zip(single_hits.iter()) {
+        assert_eq!(bh.rel_path, sh.rel_path);
+        assert_eq!(bh.dep_seqs.len(), sh.dep_seqs.len(), "E14: cached parent must preserve causal dep_seqs");
+        for &d in &bh.dep_seqs {
+            assert!(d < bh.seq, "C23/E14: dep_seq must be strictly < seq");
+        }
+    }
+
+    // Also test >300 files spanning multiple 256-item chunks + parent rename between batches (T9/E15).
+    let many_paths: Vec<Vec<u8>> = (0..320).map(|i| format!("pkg/mod_{}/f_{i:04}.rlib", i / 32).into_bytes()).collect();
+    let many_items: Vec<StageFileItem<'_>> = many_paths
+        .iter()
+        .map(|p| StageFileItem { rel_path: p, blob: b1, executable: false })
+        .collect();
+    let big_out = core_batch.stage_file_batch(vb, &many_items);
+    assert!(big_out.results.iter().all(|r| r.is_ok()));
+    core_batch.rename(vb_dir, b"pkg", vb_dir, b"pkg_renamed").unwrap();
+    // Next batch staging into `pkg/...` must create fresh `pkg`, never write into `pkg_renamed`!
+    let fresh = core_batch.stage_file_batch(vb, &[StageFileItem { rel_path: b"pkg/mod_0/new.rlib", blob: b2, executable: false }]);
+    assert!(fresh.results[0].is_ok());
+    assert!(core_batch.stat_path(vb, b"pkg_renamed/mod_0/new.rlib").unwrap().is_none(), "T9: stale parent leak");
+    assert!(core_batch.stat_path(vb, b"pkg/mod_0/new.rlib").unwrap().is_some());
+    core_single.check_invariants().unwrap();
+    core_batch.check_invariants().unwrap();
+}
+
+#[test]
+fn m3_m4_t12_t14_direct_read_into_poisoned_buf_and_remove_errno_precedence() {
+    let dir = CleanupDir(tmp_dir("m3_m4"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let core = FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20);
+    let vid = core.create_view(b"v").unwrap();
+    let (vdir, _) = core.lookup(core.root_ino(), b"v").unwrap();
+
+    // T12 (E25/E27): Dirty sparse file read_into poisoned buffer must zero-fill unread hole bytes
+    // and NEVER touch bytes beyond `want`!
+    let (sp_ino, _) = core.create(vdir, b"sparse.bin", 0o644).unwrap();
+    core.write(sp_ino, 4096, b"TAIL").unwrap(); // size = 4100, bytes 0..4096 are a zero hole
+    let mut poisoned = vec![0xAAu8; 4200];
+    let (n, eof, attr) = core.read_into(sp_ino, 0, &mut poisoned, true).unwrap();
+    assert_eq!(n, 4100);
+    assert!(eof);
+    assert_eq!(attr.size, 4100);
+    assert!(poisoned[..4096].iter().all(|&b| b == 0), "E27: sparse hole must be zero-filled over poisoned buffer");
+    assert_eq!(&poisoned[4096..4100], b"TAIL");
+    assert!(poisoned[4100..].iter().all(|&b| b == 0xAA), "E27: must not overwrite past `want`");
+
+    // Offset at/past EOF & u64::MAX must return 0 without overflow or fetch (E25).
+    let (n_max, eof_max, _) = core.read_into(sp_ino, u64::MAX, &mut poisoned[..16], true).unwrap();
+    assert_eq!(n_max, 0);
+    assert!(eof_max);
+    // Immutable direct read into poisoned buffer works cleanly.
+    let imm_blob = cas.put_bytes(b"immutable_direct_read_payload").unwrap();
+    let imm_ino = core.stage_file_tracked(vid, b"imm.bin", imm_blob, false).unwrap().ino;
+    let mut imm_buf = vec![0x55u8; 64];
+    let (ni, eofi, _) = core.read_into(imm_ino, 10, &mut imm_buf, true).unwrap();
+    assert_eq!(ni, b"direct_read_payload".len());
+    assert!(eofi);
+    assert_eq!(&imm_buf[..ni], b"direct_read_payload");
+    assert!(imm_buf[ni..].iter().all(|&b| b == 0x55));
+
+    // T14 (E32): Wrong-type remove/rmdir MUST reject BEFORE mutation and leave namespace untouched!
+    let (empty_d, _) = core.mkdir(vdir, b"empty_d", 0o755).unwrap();
+    let (nonempty_d, _) = core.mkdir(vdir, b"nonempty_d", 0o755).unwrap();
+    core.create(nonempty_d, b"inside", 0o644).unwrap();
+    let (reg_f, _) = core.create(vdir, b"reg_f", 0o644).unwrap();
+    assert_eq!(core.remove(vdir, b"empty_d").unwrap_err(), FsError::IsDir);
+    assert!(core.lookup(vdir, b"empty_d").is_ok(), "E32: remove(empty_dir) must NOT delete dir!");
+    assert_eq!(core.remove(vdir, b"nonempty_d").unwrap_err(), FsError::IsDir);
+    assert_eq!(core.rmdir(vdir, b"reg_f").unwrap_err(), FsError::NotDir);
+    assert!(core.lookup(vdir, b"reg_f").is_ok(), "E32: rmdir(file) must NOT delete file!");
+    assert_eq!(core.rmdir(vdir, b"nonempty_d").unwrap_err(), FsError::NotEmpty);
+    assert_eq!(core.rmdir(vdir, b"empty_d").unwrap().ino, vdir);
+    assert_eq!(core.getattr(empty_d).unwrap_err(), FsError::Stale);
+    assert_eq!(core.remove(vdir, b"reg_f").unwrap().ino, vdir);
+    assert_eq!(core.getattr(reg_f).unwrap_err(), FsError::Stale);
+
+    // E36: Impossible cookie (never issued) rejected with InvalidInput; valid deleted cookie still works.
+    assert_eq!(core.readdir(vdir, u64::MAX, 16).unwrap_err(), FsError::InvalidInput);
+    assert_eq!(core.readdir_names(vdir, u64::MAX, 16, true).unwrap_err(), FsError::InvalidInput);
+    core.check_invariants().unwrap();
+}
