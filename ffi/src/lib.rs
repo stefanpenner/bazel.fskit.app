@@ -41,9 +41,11 @@ fn register_extension_metrics(metrics: &Arc<ExtensionMetrics>, core: &Arc<FsCore
 }
 
 pub struct DevFsHandle {
+    // Drop `_ros` first so its Tokio runtime shuts down on the caller thread before
+    // `core`/`ros_svc` release the last `Arc<RemoteCasFetcher>` (which owns its own runtime).
+    _ros: RosServer,
     core: Arc<FsCore>,
     ros_svc: BazelRosService,
-    _ros: RosServer,
     metrics: Arc<ExtensionMetrics>,
 }
 

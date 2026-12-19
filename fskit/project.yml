@@ -52,6 +52,7 @@ targets:
       - path: DevFSVolume.swift
       - path: BazelFSExtension.swift
       - path: FSKitHashFix.m
+      - path: FSKitFastPack.m
     entitlements:
       path: BazelFSExtension.entitlements
       properties:
@@ -64,7 +65,7 @@ targets:
         INFOPLIST_FILE: Info.plist
         PRODUCT_NAME: BazelFSExtension
         PRODUCT_BUNDLE_IDENTIFIER: app.fskit.bazel.extension
-        SWIFT_OBJC_BRIDGING_HEADER: DevFS-Bridging-Header.h
+        SWIFT_OBJC_BRIDGING_HEADER: Extension-Bridging-Header.h
         OTHER_LDFLAGS:
           - "$(inherited)"
           - "$(DEVFS_FFI_LIB)"

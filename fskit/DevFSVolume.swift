@@ -674,49 +674,6 @@ public final class DevFSVolume: FSVolume,
         )
     }
 
-    /// Shared multi-batch directory enumeration driver (D5/D6/D7/E34):
-    /// reports live `dir.rev` verifier and halts before mixing two directory revisions into one reply.
-    private func driveEnumeration<Entry>(
-        startingAt startCookie: UInt64,
-        entryType: Entry.Type,
-        fetchBatch: (UInt64, UnsafeMutablePointer<Entry>, Int, inout Int, inout Bool, inout UInt64) -> Int32,
-        packOne: (inout Entry) -> (fits: Bool, nextCookie: UInt64),
-        reply: @escaping (FSEnumerateDirectoryResult?, (any Error)?) -> Void
-    ) {
-        var curCookie = startCookie
-        var firstVerifier: UInt64 = 0
-        var lastError: Int32 = 0
-        withUnsafeTemporaryAllocation(of: entryType, capacity: 64) { rawEntries in
-            guard let base = rawEntries.baseAddress else { lastError = EINVAL; return }
-            while true {
-                var count = 0
-                var eof = false
-                var batchVerifier: UInt64 = 1
-                let rc = fetchBatch(curCookie, base, rawEntries.count, &count, &eof, &batchVerifier)
-                if rc != 0 { lastError = rc; return }
-                if firstVerifier == 0 {
-                    firstVerifier = batchVerifier
-                } else if batchVerifier != firstVerifier {
-                    break
-                }
-                if count == 0 { break }
-                var filled = false
-                for i in 0..<count {
-                    var e = rawEntries[i]
-                    let (fits, nextCookie) = packOne(&e)
-                    if !fits { filled = true; break }
-                    curCookie = nextCookie
-                }
-                if filled || eof { break }
-            }
-        }
-        if lastError != 0 {
-            reply(nil, Self.posixError(lastError))
-            return
-        }
-        reply(FSEnumerateDirectoryResult(verifier: firstVerifier == 0 ? 1 : firstVerifier), nil)
-    }
-
     public func enumerateDirectory(
         _ directory: FSItem,
         startingAt cookie: FSDirectoryCookie,
@@ -730,49 +687,20 @@ public final class DevFSVolume: FSVolume,
             reply(nil, Self.posixError(EINVAL))
             return
         }
-        if attributes == nil {
-            // D5/D6/D7: Names-only fast path omits 14-field Attr copies and emits `.`/`..` per FSVolume.h:1009-1017.
-            driveEnumeration(
-                startingAt: cookie.rawValue,
-                entryType: DevFsNameEntry.self,
-                fetchBatch: { cur, base, cap, count, eof, ver in
-                    devfs_readdir_names(handle, dir.ino, cur, true, base, cap, &count, &eof, &ver)
-                },
-                packOne: { e in
-                    let nameData = withUnsafeBytes(of: &e.name) { Data($0.prefix(Int(e.name_len))) }
-                    let fits = packer.packEntry(
-                        name: FSFileName(data: nameData),
-                        itemType: Self.toFSItemType(e.ftype),
-                        itemID: FSItem.Identifier(e.ino),
-                        nextCookie: FSDirectoryCookie(e.cookie),
-                        attributes: nil
-                    )
-                    return (fits, e.cookie)
-                },
-                reply: reply
-            )
+        var outVerifier: UInt64 = 1
+        let rc = devfs_fast_enumerate_directory(
+            handle,
+            dir.ino,
+            cookie.rawValue,
+            attributes != nil,
+            packer,
+            &outVerifier
+        )
+        if rc != 0 {
+            reply(nil, Self.posixError(rc))
             return
         }
-        // Attributes requested: omit `.`/`..` per FSVolume.h:1009-1017, returning full attrs + live dir.rev verifier (E34).
-        driveEnumeration(
-            startingAt: cookie.rawValue,
-            entryType: DevFsDirEntry.self,
-            fetchBatch: { cur, base, cap, count, eof, ver in
-                devfs_readdir(handle, dir.ino, cur, base, cap, &count, &eof, &ver)
-            },
-            packOne: { e in
-                let nameData = withUnsafeBytes(of: &e.name) { Data($0.prefix(Int(e.name_len))) }
-                let fits = packer.packEntry(
-                    name: FSFileName(data: nameData),
-                    itemType: Self.toFSItemType(e.attr.ftype),
-                    itemID: FSItem.Identifier(e.attr.ino),
-                    nextCookie: FSDirectoryCookie(e.cookie),
-                    attributes: Self.toFSAttributes(e.attr)
-                )
-                return (fits, e.cookie)
-            },
-            reply: reply
-        )
+        reply(FSEnumerateDirectoryResult(verifier: outVerifier), nil)
     }
 
     // MARK: - FSVolume.ReadWriteHandler
