@@ -1,0 +1,23 @@
+{
+  "description": "Performance regression budgets enforced by `./scripts/bench.sh --gate`.",
+  "history_window": 5,
+  "max_raw_regression_pct": 35.0,
+  "max_ratio_vs_apfs_regression_pct": 25.0,
+  "absolute_ceilings": {
+    "stage_artifacts_ms": 80.0,
+    "ls15_warm_ms": 4.0,
+    "ls500_warm_ms": 6.0,
+    "find_warm_ms": 120.0,
+    "lstat_1k_warm_us": 5.0,
+    "readdir_500_us": 1500.0,
+    "unlink_us": 450.0,
+    "rmdir_us": 450.0,
+    "digest_1m_xattr_us": 200.0,
+    "fh_hash_max_100k_churn_ms": 150.0,
+    "tcb_stage_10k_ms": 100.0,
+    "tcb_lookup_pub_us": 10.0,
+    "tcb_readdir_500_us": 150.0,
+    "tcb_read_1m_into_us": 1000.0,
+    "tcb_mut_cycle_us": 40.0
+  }
+}

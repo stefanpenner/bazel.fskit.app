@@ -20,6 +20,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace release tests
         run: cargo test --workspace --release
+      - name: Run offline TCB microbenchmark & scaling gate
+        run: cargo test --release --test bench_tcb_gate -- --nocapture
       - name: Run strict clippy
         run: cargo clippy --workspace --release --all-targets -- -D warnings
       - name: Verify TCB forbids unsafe and avoids out-of-TCB imports

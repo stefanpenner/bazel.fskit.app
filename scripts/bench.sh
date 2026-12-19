@@ -8,14 +8,17 @@ set -euo pipefail
 # Usage:
 #   ./scripts/bench.sh              # Run benchmarks, append to benchmarks/history.jsonl, update HISTORY.md
 #   ./scripts/bench.sh --no-record  # Run benchmarks & print comparison without modifying tracked history
+#   ./scripts/bench.sh --gate       # Also run live correctness verifier and fail non-zero on regression vs budgets.json
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 RECORD=1
+GATE=0
 for arg in "$@"; do
   case "$arg" in
     --no-record) RECORD=0 ;;
+    --gate) GATE=1 ;;
     -h|--help)
-      sed -n '4,11p' "$0"
+      sed -n '4,12p' "$0"
       exit 0
       ;;
     *)
@@ -35,8 +38,19 @@ fi
 TMP_DIR="$(mktemp -d /tmp/devfs_bench.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 FS_JSON="$TMP_DIR/fs_bench.json"
+TCB_JSON="$TMP_DIR/tcb_bench.json"
 HASH_LOG="$TMP_DIR/hash_bench.log"
 
+if [[ "$GATE" == "1" ]]; then
+  echo "==> Running live FSKit correctness verifier (verifier_live_fskit)..."
+  cargo test --release --test verifier_live_fskit -- --ignored --nocapture
+  echo ""
+fi
+
+echo "==> Running offline Rust TCB microbench & scaling gate..."
+BAZELFS_TCB_BENCH_JSON="$TCB_JSON" cargo test --release --test bench_tcb_gate -- --nocapture
+
+echo ""
 echo "==> Running live bazelfs vs APFS sc-rs-tree benchmark..."
 BAZELFS_BENCH_JSON="$FS_JSON" cargo test --release --test bench_live_fskit_vs_apfs -- --ignored --nocapture
 
@@ -47,17 +61,20 @@ echo "==> Running FSKitHashFix 200k-live x 600k-churn benchmark..."
 mkdir -p "$REPO_ROOT/benchmarks"
 HISTORY_JSONL="$REPO_ROOT/benchmarks/history.jsonl"
 HISTORY_MD="$REPO_ROOT/benchmarks/HISTORY.md"
+BUDGETS_JSON="$REPO_ROOT/benchmarks/budgets.json"
 
-python3 - "$REPO_ROOT" "$FS_JSON" "$HASH_LOG" "$HISTORY_JSONL" "$HISTORY_MD" "$RECORD" <<'PY'
+python3 - "$REPO_ROOT" "$FS_JSON" "$TCB_JSON" "$HASH_LOG" "$HISTORY_JSONL" "$HISTORY_MD" "$BUDGETS_JSON" "$RECORD" "$GATE" <<'PY'
 import datetime
 import json
 import os
 import re
+import statistics
 import subprocess
 import sys
 
-repo_root, fs_json_path, hash_log_path, history_jsonl, history_md, record_s = sys.argv[1:]
+repo_root, fs_json_path, tcb_json_path, hash_log_path, history_jsonl, history_md, budgets_path, record_s, gate_s = sys.argv[1:]
 record = record_s == "1"
+gate = gate_s == "1"
 
 def cmd(args):
     try:
@@ -67,6 +84,9 @@ def cmd(args):
 
 with open(fs_json_path) as f:
     fs_data = json.load(f)
+
+with open(tcb_json_path) as f:
+    tcb_data = json.load(f)
 
 with open(hash_log_path) as f:
     hash_txt = f.read()
@@ -94,6 +114,7 @@ entry = {
         "vnodes_max": int(cmd(["sysctl", "-n", "kern.maxvnodes"]) or 0),
     },
     "fs": fs_data,
+    "tcb": tcb_data,
     "fh_hash_churn": {
         "rounds": rounds,
         "max_100k_churn_ms": max((r["churn_100k_ms"] for r in rounds), default=None),
@@ -111,7 +132,77 @@ if os.path.exists(history_jsonl):
 
 prev = existing[-1] if existing else None
 
-if record:
+gate_failures = []
+if gate and os.path.exists(budgets_path):
+    with open(budgets_path) as f:
+        budgets = json.load(f)
+    ceilings = budgets.get("absolute_ceilings", {})
+    b = entry["fs"]["bazelfs"]
+    a = entry["fs"]["apfs"]
+    t = entry["tcb"]
+    fh = entry["fh_hash_churn"]
+
+    observed_abs = {
+        "stage_artifacts_ms": entry["fs"]["stage_artifacts_ms"],
+        "ls15_warm_ms": b["ls15_warm_ms"],
+        "ls500_warm_ms": b["ls500_warm_ms"],
+        "find_warm_ms": b["find_warm_ms"],
+        "lstat_1k_warm_us": b["lstat_1k_warm_us"],
+        "readdir_500_us": b["readdir_500_us"],
+        "unlink_us": b["unlink_us"],
+        "rmdir_us": b["rmdir_us"],
+        "digest_1m_xattr_us": b.get("digest_1m_xattr_us"),
+        "fh_hash_max_100k_churn_ms": fh.get("max_100k_churn_ms"),
+        "tcb_stage_10k_ms": t["stage_10k_ms"],
+        "tcb_lookup_pub_us": t["lookup_pub_us"],
+        "tcb_readdir_500_us": t["readdir_500_us"],
+        "tcb_read_1m_into_us": t["read_1m_into_us"],
+        "tcb_mut_cycle_us": t["mut_cycle_us"],
+    }
+    for key, limit in ceilings.items():
+        val = observed_abs.get(key)
+        if val is not None and val > limit:
+            gate_failures.append(f"ABSOLUTE CEILING: {key} = {val:.2f} > limit {limit:.2f}")
+
+    # Relative regression check vs rolling median of recent clean history runs.
+    # For FSKit vs APFS ops, require BOTH raw regression AND APFS-normalized ratio regression
+    # so temporary host CPU load never triggers false-positive gate failures.
+    win = int(budgets.get("history_window", 5))
+    max_raw = float(budgets.get("max_raw_regression_pct", 35.0))
+    max_ratio = float(budgets.get("max_ratio_vs_apfs_regression_pct", 25.0))
+    hist_clean = [e for e in existing if not e.get("dirty")][-win:]
+    if hist_clean:
+        def check_paired(label, cur_b, cur_a, get_b, get_a):
+            hb = [get_b(e) for e in hist_clean if get_b(e) is not None]
+            ha = [get_a(e) for e in hist_clean if get_a(e) is not None]
+            if not hb or not ha or not cur_a:
+                return
+            med_b = statistics.median(hb)
+            med_ratio = statistics.median([x / max(y, 1e-6) for x, y in zip(hb, ha)])
+            raw_pct = (cur_b - med_b) / max(med_b, 1e-6) * 100.0
+            cur_ratio = cur_b / max(cur_a, 1e-6)
+            ratio_pct = (cur_ratio - med_ratio) / max(med_ratio, 1e-6) * 100.0
+            if raw_pct > max_raw and ratio_pct > max_ratio:
+                gate_failures.append(
+                    f"REGRESSION: {label} = {cur_b:.2f} (+{raw_pct:.1f}% raw vs med {med_b:.2f}, "
+                    f"ratio vs APFS {cur_ratio:.2f}x vs med {med_ratio:.2f}x = +{ratio_pct:.1f}%)"
+                )
+
+        check_paired("ls15_warm_ms", b["ls15_warm_ms"], a["ls15_warm_ms"], lambda e: e["fs"]["bazelfs"]["ls15_warm_ms"], lambda e: e["fs"]["apfs"]["ls15_warm_ms"])
+        check_paired("find_warm_ms", b["find_warm_ms"], a["find_warm_ms"], lambda e: e["fs"]["bazelfs"]["find_warm_ms"], lambda e: e["fs"]["apfs"]["find_warm_ms"])
+        check_paired("readdir_500_us", b["readdir_500_us"], a["readdir_500_us"], lambda e: e["fs"]["bazelfs"]["readdir_500_us"], lambda e: e["fs"]["apfs"]["readdir_500_us"])
+        check_paired("unlink_us", b["unlink_us"], a["unlink_us"], lambda e: e["fs"]["bazelfs"]["unlink_us"], lambda e: e["fs"]["apfs"]["unlink_us"])
+        check_paired("rmdir_us", b["rmdir_us"], a["rmdir_us"], lambda e: e["fs"]["bazelfs"]["rmdir_us"], lambda e: e["fs"]["apfs"]["rmdir_us"])
+
+        stage_hist = [e["fs"]["stage_artifacts_ms"] for e in hist_clean]
+        med_stage = statistics.median(stage_hist)
+        stage_pct = (entry["fs"]["stage_artifacts_ms"] - med_stage) / max(med_stage, 1e-6) * 100.0
+        if stage_pct > max_raw:
+            gate_failures.append(
+                f"REGRESSION: stage_artifacts_ms = {entry['fs']['stage_artifacts_ms']:.2f} ms (+{stage_pct:.1f}% vs med {med_stage:.2f} ms)"
+            )
+
+if record and not gate_failures:
     with open(history_jsonl, "a") as f:
         f.write(json.dumps(entry, separators=(",", ":")) + "\n")
     existing.append(entry)
@@ -142,18 +233,29 @@ if b.get("digest_1m_xattr_us") is not None:
     print(f"  1 MiB digest (xattr)   : {b['digest_1m_xattr_us']:.1f} us (APFS sha256 {a['digest_1m_sha256_us']:.1f} us)")
 if entry["fh_hash_churn"]["max_100k_churn_ms"] is not None:
     print(f"  FSFileHandle 600k churn: max {entry['fh_hash_churn']['max_100k_churn_ms']:.1f} ms/100k | {entry['fh_hash_churn']['avg_lookup_us']:.3f} us/lookup")
+t = entry["tcb"]
+print(f"  TCB offline microbench : stage10k={t['stage_10k_ms']:.2f} ms ({t['stage_scale_ratio']:.2f}x/5x) | lookup={t['lookup_pub_us']:.2f} us | readdir500={t['readdir_500_us']:.1f} us | read1M={t['read_1m_into_us']:.1f} us")
+
+if gate:
+    if gate_failures:
+        print("\nBENCHMARK GATE FAILED:", file=sys.stderr)
+        for msg in gate_failures:
+            print(f"  - {msg}", file=sys.stderr)
+        sys.exit(1)
+    print("\nBENCHMARK GATE: PASS (all absolute ceilings and APFS-normalized regression budgets satisfied)")
 
 if record:
     lines = [
         "# `bazel.fskit.app` Per-Commit Benchmark History",
         "",
         "Generated automatically by `./scripts/bench.sh` from [`benchmarks/history.jsonl`](history.jsonl).",
-        "Each row runs an identical `sc-rs`-shaped tree (15 top config dirs, 100 crate dirs × 100 `.rlib`s = 10,000 files, 500-file flat dir, 1 MiB binary) on both live `bazelfs` (FSKit V3) and native APFS, plus the 200k-live × 600k-churn `FSFileHandle` dictionary stress test.",
+        "Regression budgets enforced by `./scripts/bench.sh --gate` live in [`benchmarks/budgets.json`](budgets.json).",
+        "Each row runs an identical `sc-rs`-shaped tree (15 top config dirs, 100 crate dirs × 100 `.rlib`s = 10,000 files, 500-file flat dir, 1 MiB binary) on both live `bazelfs` (FSKit V3) and native APFS, plus offline Rust TCB microbenchmarks and the 200k-live × 600k-churn `FSFileHandle` dictionary stress test.",
         "",
         "## `bazelfs` (FSKit V3) Trend by Commit",
         "",
-        "| Date (UTC) | Commit | macOS | vnodes | `/bin/ls` 15 (warm) | `eza -la` 15 | `find` 10.6k (warm) | `lstat` 1k warm / cold | `readdir` 500 | `rmdir` | `StageArtifacts` 10.5k | `devfs.sha256` 1 MiB | `FSFileHandle` max 100k churn |",
-        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
+        "| Date (UTC) | Commit | macOS | vnodes | `/bin/ls` 15 (warm) | `eza -la` 15 | `find` 10.6k (warm) | `lstat` 1k warm / cold | `readdir` 500 | `rmdir` | `StageArtifacts` 10.5k | TCB `stage` 10k | `devfs.sha256` 1 MiB | `FSFileHandle` max 100k churn |",
+        "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for e in existing:
         eb = e["fs"]["bazelfs"]
@@ -164,12 +266,13 @@ if record:
         eza15 = f"{eb['eza15_warm_ms']:.1f} ms" if eb.get("eza15_warm_ms") is not None else "—"
         xattr = f"{eb['digest_1m_xattr_us']:.1f} µs" if eb.get("digest_1m_xattr_us") is not None else "—"
         churn = f"{e['fh_hash_churn']['max_100k_churn_ms']:.1f} ms" if e["fh_hash_churn"].get("max_100k_churn_ms") is not None else "—"
+        tcb_s10k = f"{e['tcb']['stage_10k_ms']:.1f} ms" if e.get("tcb") and e["tcb"].get("stage_10k_ms") is not None else "—"
         lines.append(
             f"| {date} | {sha} | {env['macos_build']} | {v_pct:.0f}% | "
             f"{eb['ls15_warm_ms']:.2f} ms | {eza15} | {eb['find_warm_ms']:.1f} ms | "
             f"{eb['lstat_1k_warm_us']:.2f} / {eb['lstat_1k_cold_us']:.0f} µs | "
             f"{eb['readdir_500_us']:.0f} µs | {eb['rmdir_us']:.0f} µs | "
-            f"{e['fs']['stage_artifacts_ms']:.1f} ms | {xattr} | {churn} |"
+            f"{e['fs']['stage_artifacts_ms']:.1f} ms | {tcb_s10k} | {xattr} | {churn} |"
         )
 
     latest = existing[-1]
