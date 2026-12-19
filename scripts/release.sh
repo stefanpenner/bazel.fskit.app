@@ -54,8 +54,30 @@ if [[ -z "$TEAM_ID" ]]; then
   exit 1
 fi
 
+LOCK_DIR="/tmp/devfs-deploy.lock"
+acquire_lock() {
+  if ! mkdir "$LOCK_DIR" 2>/dev/null; then
+    local holder=""
+    holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
+    if [[ -n "$holder" ]] && kill -0 "$holder" 2>/dev/null; then
+      echo "ERROR: another devfs deploy/release is already running (pid=$holder, lock=$LOCK_DIR)." >&2
+      exit 1
+    fi
+    rm -rf "$LOCK_DIR"
+    mkdir "$LOCK_DIR"
+  fi
+  echo "$$" > "$LOCK_DIR/pid"
+}
+acquire_lock
+trap 'rm -rf "$LOCK_DIR" 2>/dev/null || true' EXIT
+
 VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$REPO_ROOT/fskit/HostInfo.plist")"
+EXT_VERSION="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$REPO_ROOT/fskit/Info.plist")"
 BUILD_NUM="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$REPO_ROOT/fskit/HostInfo.plist")"
+if [[ "$VERSION" != "$EXT_VERSION" ]]; then
+  echo "ERROR: version mismatch between HostInfo.plist ($VERSION) and Info.plist ($EXT_VERSION)" >&2
+  exit 1
+fi
 TAG="v${VERSION}"
 DIST_DIR="$REPO_ROOT/dist"
 ARCHIVE_PATH="$DIST_DIR/bazel.fskit.xcarchive"
@@ -69,8 +91,9 @@ echo "==> Releasing bazel.fskit.app ${VERSION} (build ${BUILD_NUM}, team=${TEAM_
 cd "$REPO_ROOT"
 
 if [[ "${DEVFS_SKIP_TESTS:-0}" != "1" ]]; then
-  echo "==> Running Rust workspace release tests & clippy..."
+  echo "==> Running Rust workspace & FFI release tests & clippy..."
   cargo test --workspace --release
+  cargo test --release --manifest-path ffi/Cargo.toml
   cargo clippy --workspace --release --all-targets -- -D warnings
 fi
 
@@ -87,8 +110,12 @@ rm -rf "$DIST_DIR"
 mkdir -p "$EXPORT_DIR" "$UPDATES_DIR"
 
 cleanup_staged_apps() {
-  # Unregister and remove staged .app copies so LaunchServices/fskitd only sees /Applications/bazel.fskit.app
+  # Re-register /Applications/bazel.fskit.app FIRST so unregistering staged archive/export
+  # copies never drops app.fskit.bazel.extension from LaunchServices/fskitd approval.
   local lsreg="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  if [[ -d "/Applications/bazel.fskit.app" ]]; then
+    "$lsreg" -f -R -trusted "/Applications/bazel.fskit.app" 2>/dev/null || true
+  fi
   local arch_app="$REPO_ROOT/fskit/build/DerivedData/Build/Intermediates.noindex/ArchiveIntermediates/bazel.fskit/InstallationBuildProductsLocation/Applications/bazel.fskit.app"
   for p in \
     "$EXPORT_DIR/bazel.fskit.app/Contents/Extensions/BazelFSExtension.appex" \
@@ -102,6 +129,7 @@ cleanup_staged_apps() {
   rm -rf "$EXPORT_DIR" "$ARCHIVE_PATH" \
     "$REPO_ROOT/fskit/build/DerivedData/Build/Intermediates.noindex/ArchiveIntermediates" \
     2>/dev/null || true
+  rm -rf "$LOCK_DIR" 2>/dev/null || true
 }
 trap cleanup_staged_apps EXIT
 
