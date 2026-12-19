@@ -9,23 +9,24 @@ Each row runs an identical `sc-rs`-shaped tree (15 top config dirs, 100 crate di
 |---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 2026-12-19 | `b76b6f5` | 26A428 | 100% | 2.06 ms | 15.8 ms | 69.2 ms | 1.10 / 82 µs | 954 µs | 232 µs | 45.3 ms | 73.8 µs | 49.8 ms |
 | 2026-12-19 | `5e10816` | 26A428 | 100% | 1.84 ms | 12.3 ms | 59.9 ms | 0.80 / 78 µs | 746 µs | 224 µs | 41.4 ms | 55.4 µs | 29.0 ms |
+| 2026-12-19 | `0d79d91` | 26A428 | 100% | 1.78 ms | 11.9 ms | 59.0 ms | 1.15 / 81 µs | 750 µs | 230 µs | 28.9 ms | 61.6 µs | 26.7 ms |
 
-## Latest Commit (`5e10816`): `bazelfs` vs APFS
+## Latest Commit (`0d79d91`): `bazelfs` vs APFS
 
-> perf+fix: atomic expected remove/rename, non-blocking CoW hydration, names-only readdir — macOS 27.0 (26A428), Apple M4 Pro, `kern.num_vnodes = 263168 / 263168`
+> perf+fix: Cycle 3 open-unlinked ownership, batch staging, direct read_into, single-RPC ROS & FFI cleanup — macOS 27.0 (26A428), Apple M4 Pro, `kern.num_vnodes = 263168 / 263168`
 
 | Operation | `bazelfs` (FSKit V3) | APFS (native) | Ratio (`bazelfs / APFS`) |
 |---|---:|---:|---:|
-| `/bin/ls` top 15 (cold / warm) | 2.94 / 1.84 ms | 1.87 / 1.46 ms | 1.26× |
-| `eza -la` top 15 (cold / warm) | 14.63 / 12.33 ms | 10.67 / 10.21 ms | 1.21× |
-| `/bin/ls` flat 500 (cold / warm) | 3.59 / 2.98 ms | 2.42 / 2.19 ms | 1.36× |
-| `eza -la` flat 500 (cold / warm) | 92.65 / 53.59 ms | 31.20 / 24.55 ms | 2.18× |
-| `find` 10634 entries (cold / warm) | 69.0 / 59.9 ms | 14.4 / 11.1 ms | 5.39× |
-| `lstat` 1k warm | 0.80 µs | 1.12 µs | 0.71× |
-| `lstat` 1k cold / 10k cold | 78.2 / 77.0 µs | 1.8 / 1.7 µs | 44.0× |
-| `readdir` 500-entry dir | 745.9 µs | 170.8 µs | 4.37× |
-| `create + write(128 B)` | 589.8 µs | 56.7 µs | 10.41× |
-| `mkdir` / `unlink` / `rmdir` | 317.7 / 206.2 / 224.4 µs | 40.4 / 26.8 / 46.0 µs | 4.88× (rmdir) |
-| `read` 1 MiB (cold / warm) | 0.83 / 0.14 ms (7422 MiB/s) | 0.11 / 0.03 ms (29516 MiB/s) | 3.97× |
-| Stage 10516 files vs APFS write | 41.4 ms | 673.8 ms | **16.3× faster** |
-| 1 MiB Bazel SHA-256 digest | 55.4 µs (`devfs.sha256` xattr) | 1794.7 µs (`read+sha256`) | **32.4× faster** |
+| `/bin/ls` top 15 (cold / warm) | 2.87 / 1.78 ms | 1.57 / 1.35 ms | 1.32× |
+| `eza -la` top 15 (cold / warm) | 14.72 / 11.86 ms | 10.23 / 9.79 ms | 1.21× |
+| `/bin/ls` flat 500 (cold / warm) | 3.53 / 2.90 ms | 2.28 / 2.19 ms | 1.33× |
+| `eza -la` flat 500 (cold / warm) | 92.92 / 53.53 ms | 30.48 / 24.97 ms | 2.14× |
+| `find` 10634 entries (cold / warm) | 68.8 / 59.0 ms | 13.9 / 10.9 ms | 5.40× |
+| `lstat` 1k warm | 1.15 µs | 1.02 µs | 1.13× |
+| `lstat` 1k cold / 10k cold | 81.4 / 76.4 µs | 1.7 / 1.6 µs | 49.0× |
+| `readdir` 500-entry dir | 750.5 µs | 162.9 µs | 4.61× |
+| `create + write(128 B)` | 586.0 µs | 54.4 µs | 10.78× |
+| `mkdir` / `unlink` / `rmdir` | 316.4 / 210.9 / 230.0 µs | 40.1 / 24.9 / 43.5 µs | 5.29× (rmdir) |
+| `read` 1 MiB (cold / warm) | 0.83 / 0.15 ms (6871 MiB/s) | 0.11 / 0.03 ms (31408 MiB/s) | 4.56× |
+| Stage 10516 files vs APFS write | 28.9 ms | 607.3 ms | **21.0× faster** |
+| 1 MiB Bazel SHA-256 digest | 61.6 µs (`devfs.sha256` xattr) | 1678.7 µs (`read+sha256`) | **27.2× faster** |
