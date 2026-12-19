@@ -536,7 +536,7 @@ fn neg_tracker_fifo_never_drops_fresh_enoent() {
     let blob = cas.put_bytes(b"no_ar_payload").unwrap();
     let out = core.stage_file_tracked(vid, b"probe_9", blob, true).unwrap();
     assert_eq!(out.neg_hits.len(), 1);
-    assert_eq!(out.neg_hits[0].1, b"probe_9");
+    assert_eq!(out.neg_hits[0].rel_path, b"probe_9");
 
     let stats = core.stat_paths(vid, &[b"probe_9", b"missing"]).unwrap();
     assert!(matches!(stats[0], Some(PathStat::File { blob: Some(b), .. }) if b == blob));
@@ -557,12 +557,16 @@ fn causal_bust_deps_linearize_shared_ancestors_without_global_hol() {
     core.create(vdir, b"old.txt", 0o644).unwrap();
     core.remove(vdir, b"old.txt").unwrap();
     let out1 = core.stage_file_tracked(vid, b"old.txt", b1, false).unwrap();
-    assert_eq!(out1.neg_hits, vec![(1, b"old.txt".to_vec())]);
+    assert_eq!(out1.neg_hits.len(), 1);
+    assert_eq!((out1.neg_hits[0].seq, out1.neg_hits[0].rel_path.as_slice()), (1, b"old.txt".as_slice()));
+    assert!(out1.neg_hits[0].dep_seqs.is_empty());
     assert!(out1.wait_seqs.is_empty());
 
     // 2. Replace old.txt -> causally depends on seq=1 and assigns seq=2.
     let out2 = core.stage_file_tracked(vid, b"old.txt", b2, false).unwrap();
-    assert_eq!(out2.neg_hits, vec![(2, b"old.txt".to_vec())]);
+    assert_eq!(out2.neg_hits.len(), 1);
+    assert_eq!((out2.neg_hits[0].seq, out2.neg_hits[0].rel_path.as_slice()), (2, b"old.txt".as_slice()));
+    assert_eq!(out2.neg_hits[0].dep_seqs, vec![1]);
     assert_eq!(out2.wait_seqs, vec![1]);
 
     // 3. Unrelated path in same/other view has ZERO wait_seqs (no global head-of-line blocking!).
@@ -574,7 +578,9 @@ fn causal_bust_deps_linearize_shared_ancestors_without_global_hol() {
     core.mkdir(vdir, b"sub", 0o755).unwrap();
     core.rmdir(vdir, b"sub").unwrap();
     let out4 = core.stage_file_tracked(vid, b"sub/a.o", b1, false).unwrap();
-    assert_eq!(out4.neg_hits, vec![(3, b"sub/".to_vec())]);
+    assert_eq!(out4.neg_hits.len(), 1);
+    assert_eq!((out4.neg_hits[0].seq, out4.neg_hits[0].rel_path.as_slice()), (3, b"sub/".as_slice()));
+    assert!(out4.neg_hits[0].dep_seqs.is_empty());
     let out5 = core.stage_file_tracked(vid, b"sub/b.o", b2, false).unwrap();
     assert!(out5.neg_hits.is_empty());
     assert_eq!(out5.wait_seqs, vec![3]);
@@ -583,7 +589,8 @@ fn causal_bust_deps_linearize_shared_ancestors_without_global_hol() {
     core.create(vdir, b"src.txt", 0o644).unwrap();
     core.rename(vdir, b"src.txt", vdir, b"dst.txt").unwrap();
     let out6 = core.stage_file_tracked(vid, b"src.txt", b1, false).unwrap();
-    assert_eq!(out6.neg_hits, vec![(4, b"src.txt".to_vec())]);
+    assert_eq!(out6.neg_hits.len(), 1);
+    assert_eq!((out6.neg_hits[0].seq, out6.neg_hits[0].rel_path.as_slice()), (4, b"src.txt".as_slice()));
 }
 
 #[test]
@@ -678,4 +685,160 @@ fn l1_cas_lru_gc_evicts_coldest_and_heals_on_reread() {
     assert_eq!(cas.read_slice(ids[1], 0, 16, &fetcher).unwrap(), vec![2u8; 16]);
     assert_eq!(fetcher.fetch_count(), 1);
     assert!(cas.contains_verified(ids[1]).unwrap());
+}
+
+// ============================================================================
+// Adversarial Break Verifiers (C9, C10, C11/C12, C14, C18, C20, C22)
+// ============================================================================
+
+#[test]
+fn neg_tracker_c9_remove_and_reinsert_preserves_fifo_order() {
+    let dir = CleanupDir(tmp_dir("neg_c9"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let core = FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20).with_neg_cap(2);
+    let vid = core.create_view(b"v").unwrap();
+    let (vdir, _) = core.lookup(core.root_ino(), b"v").unwrap();
+    let blob = cas.put_bytes(b"payload").unwrap();
+
+    // Insert A, B -> remove A (via create) -> reinsert A (via remove) -> insert C.
+    // Correct FIFO must evict oldest live entry B, NOT the freshly reinserted A!
+    assert_eq!(core.lookup(vdir, b"A").unwrap_err(), FsError::NotFound);
+    assert_eq!(core.lookup(vdir, b"B").unwrap_err(), FsError::NotFound);
+    core.create(vdir, b"A", 0o644).unwrap();
+    core.remove(vdir, b"A").unwrap();
+    assert_eq!(core.lookup(vdir, b"C").unwrap_err(), FsError::NotFound);
+
+    // Staging A MUST hit negative tracker; staging B MUST have been evicted.
+    let out_a = core.stage_file_tracked(vid, b"A", blob, false).unwrap();
+    assert_eq!(out_a.neg_hits.len(), 1, "C9: reinserted A must NOT be prematurely evicted!");
+    let out_b = core.stage_file_tracked(vid, b"B", blob, false).unwrap();
+    assert!(out_b.neg_hits.is_empty(), "C9: oldest live entry B should have been evicted!");
+}
+
+#[test]
+fn neg_tracker_c10_c11_c12_rmdir_and_churn_bounded_latency() {
+    use std::time::Instant;
+
+    let dir = CleanupDir(tmp_dir("neg_c10_c12"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let cap = 262_144usize;
+    let core = FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20).with_neg_cap(cap);
+    let _vid = core.create_view(b"v").unwrap();
+    let (vdir, _) = core.lookup(core.root_ino(), b"v").unwrap();
+    let (d1, _) = core.mkdir(vdir, b"d1", 0o755).unwrap();
+    let (d2, _) = core.mkdir(vdir, b"d2", 0o755).unwrap();
+
+    // Populate cap/2 negatives in d1 and cap/2 in d2 (saturating cap).
+    for i in 0..(cap / 2) {
+        let name = format!("m_{i:06}");
+        assert_eq!(core.lookup(d1, name.as_bytes()).unwrap_err(), FsError::NotFound);
+        assert_eq!(core.lookup(d2, name.as_bytes()).unwrap_err(), FsError::NotFound);
+    }
+    assert_eq!(core.telemetry_snapshot().neg_entries_tracked, cap);
+
+    // C10: rmdir of empty d1 with 131k negatives.
+    core.rmdir(vdir, b"d1").unwrap();
+
+    // Refill cap, then run 200 empty rmdirs while tracker is at full cap (previously O(200 * cap)!).
+    for i in 0..cap {
+        let name = format!("fill_{i:06}");
+        assert_eq!(core.lookup(d2, name.as_bytes()).unwrap_err(), FsError::NotFound);
+    }
+    let mut sub_names = Vec::new();
+    for i in 0..200 {
+        let n = format!("sub_{i:03}");
+        core.mkdir(vdir, n.as_bytes(), 0o755).unwrap();
+        sub_names.push(n);
+    }
+    let t_200 = Instant::now();
+    for n in &sub_names {
+        core.rmdir(vdir, n.as_bytes()).unwrap();
+    }
+    let d_200 = t_200.elapsed();
+    assert!(
+        d_200 < Duration::from_millis(15),
+        "C10: 200 empty rmdirs at cap={cap} took {d_200:?} (expected <15ms, was O(N))"
+    );
+
+    // C11/C12: Wipe all cap entries via rmdir, refill cap, then next inserts must NOT walk stale prefix!
+    let (d3, _) = core.mkdir(vdir, b"d3", 0o755).unwrap();
+    for i in 0..cap {
+        let name = format!("churn_{i:06}");
+        assert_eq!(core.lookup(d3, name.as_bytes()).unwrap_err(), FsError::NotFound);
+    }
+    core.rmdir(vdir, b"d3").unwrap();
+    let (d4, _) = core.mkdir(vdir, b"d4", 0o755).unwrap();
+    let mut worst = Duration::ZERO;
+    for i in 0..(cap + 128) {
+        let name = format!("fresh_{i:06}");
+        let t0 = Instant::now();
+        assert_eq!(core.lookup(d4, name.as_bytes()).unwrap_err(), FsError::NotFound);
+        worst = worst.max(t0.elapsed());
+    }
+    assert!(
+        worst < Duration::from_millis(5),
+        "C11/C12: worst single ENOENT lookup took {worst:?} (compaction/stale-prefix spike!)"
+    );
+    core.check_invariants().unwrap();
+}
+
+#[test]
+fn neg_tracker_c18_rename_onto_tracked_dest_no_spurious_eviction() {
+    let dir = CleanupDir(tmp_dir("neg_c18"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let core = FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20).with_neg_cap(2);
+    let vid = core.create_view(b"v").unwrap();
+    let (vdir, _) = core.lookup(core.root_ino(), b"v").unwrap();
+    let blob = cas.put_bytes(b"p").unwrap();
+
+    core.create(vdir, b"src", 0o644).unwrap();
+    // Live FIFO = [A, dst] (at cap = 2).
+    assert_eq!(core.lookup(vdir, b"A").unwrap_err(), FsError::NotFound);
+    assert_eq!(core.lookup(vdir, b"dst").unwrap_err(), FsError::NotFound);
+
+    // Rename src -> dst must remove dst BEFORE inserting src so A is NOT evicted!
+    core.rename(vdir, b"src", vdir, b"dst").unwrap();
+    assert_eq!(core.telemetry_snapshot().neg_entries_tracked, 2);
+    let out_a = core.stage_file_tracked(vid, b"A", blob, false).unwrap();
+    assert_eq!(out_a.neg_hits.len(), 1, "C18: rename onto tracked dst must NOT evict unrelated A!");
+}
+
+#[test]
+fn neg_tracker_c20_oversized_lookup_name_rejected_before_neg_insert() {
+    let dir = CleanupDir(tmp_dir("neg_c20"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let core = FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20);
+    let _vid = core.create_view(b"v").unwrap();
+    let (vdir, _) = core.lookup(core.root_ino(), b"v").unwrap();
+
+    let huge = vec![b'x'; 4096];
+    assert_eq!(core.lookup(vdir, &huge).unwrap_err(), FsError::InvalidInput);
+    assert_eq!(core.telemetry_snapshot().neg_entries_tracked, 0, "C20: invalid oversized lookup must not enter NegTracker");
+}
+
+#[test]
+fn core_c22_drop_small_view_does_not_scan_large_view() {
+    use std::time::Instant;
+
+    let dir = CleanupDir(tmp_dir("core_c22"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let core = FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20);
+    let big_vid = core.create_view(b"big").unwrap();
+    let (big_dir, _) = core.lookup(core.root_ino(), b"big").unwrap();
+    for i in 0..50_000 {
+        core.create(big_dir, format!("f_{i:06}").as_bytes(), 0o644).unwrap();
+    }
+    let small_vid = core.create_view(b"small").unwrap();
+    let (small_dir, _) = core.lookup(core.root_ino(), b"small").unwrap();
+    for i in 0..10 {
+        core.create(small_dir, format!("s_{i}").as_bytes(), 0o644).unwrap();
+    }
+
+    let t0 = Instant::now();
+    core.drop_view(small_vid).unwrap();
+    let dt = t0.elapsed();
+    assert!(dt < Duration::from_millis(5), "C22: dropping 10-file view took {dt:?} (scanned 50k-inode view!)");
+    assert_eq!(core.telemetry_snapshot().active_views, 1);
+    core.drop_view(big_vid).unwrap();
+    core.check_invariants().unwrap();
 }

@@ -592,6 +592,8 @@ struct DevFSHostApp {
             ("ROS BatchStat      ", "bazelfs_ros_rpc_duration_seconds", "method=\"BatchStat\""),
             ("ROS FinalizeArt.   ", "bazelfs_ros_rpc_duration_seconds", "method=\"FinalizeArtifacts\""),
             ("VFS lookup         ", "bazelfs_vfs_op_duration_seconds", "op=\"lookup\""),
+            ("VFS readdir        ", "bazelfs_vfs_op_duration_seconds", "op=\"readdir\""),
+            ("VFS rmdir          ", "bazelfs_vfs_op_duration_seconds", "op=\"rmdir\""),
             ("VFS read           ", "bazelfs_vfs_op_duration_seconds", "op=\"read\""),
             ("VFS xattr(sha256)  ", "bazelfs_vfs_op_duration_seconds", "op=\"xattr\""),
             ("CAS remote fetch   ", "bazelfs_cas_fetch_duration_seconds", nil),

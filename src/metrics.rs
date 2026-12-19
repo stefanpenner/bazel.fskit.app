@@ -37,7 +37,7 @@ pub const LATENCY_BUCKETS_SECS: &[f64] = &[
 
 pub const VFS_OPS: &[&str] = &[
     "lookup", "getattr", "setattr", "create", "mkdir", "symlink",
-    "readlink", "remove", "rename", "read", "write", "readdir", "xattr",
+    "readlink", "unlink", "rename", "read", "write", "readdir", "xattr", "rmdir",
 ];
 
 pub const ROS_METHODS: &[&str] = &[
@@ -108,10 +108,10 @@ impl Histogram {
 pub struct ExtensionMetrics {
     started_at: Instant,
     // 1. Latency
-    vfs_latency: [Histogram; 13],
+    vfs_latency: [Histogram; 14],
     pub cas_fetch_latency: Histogram,
     // 2. Traffic
-    vfs_ops: [AtomicU64; 13],
+    vfs_ops: [AtomicU64; 14],
     pub vfs_bytes_read: AtomicU64,
     pub vfs_bytes_written: AtomicU64,
     pub cas_reads_local: AtomicU64,
@@ -121,8 +121,8 @@ pub struct ExtensionMetrics {
     pub ros_staged_artifacts: AtomicU64,
     pub ros_staged_bytes: AtomicU64,
     // 3. Errors
-    vfs_errors: [AtomicU64; 13],
-    vfs_enoent: [AtomicU64; 13],
+    vfs_errors: [AtomicU64; 14],
+    vfs_enoent: [AtomicU64; 14],
     pub vfs_expected_errnos: AtomicU64,
     pub cas_fetch_errors: AtomicU64,
     pub cas_integrity_mismatches: AtomicU64,

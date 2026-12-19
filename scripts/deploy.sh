@@ -80,6 +80,7 @@ fi
 echo "==> Verifying codesign & bundle/team identifiers BEFORE touching $APP_DST..."
 codesign --verify --deep --strict "$STAGE_APP"
 STAGE_TEAM="$(codesign -dvv "$STAGE_APP" 2>&1 | awk -F= '/^TeamIdentifier=/{print $2}')"
+STAGE_AUTH="$(codesign -dvv "$STAGE_APP" 2>&1 | awk -F= '/^Authority=/{print $2; exit}')"
 STAGE_BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$STAGE_APP/Contents/Info.plist")"
 STAGE_EXT_BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$STAGE_APP/Contents/Extensions/BazelFSExtension.appex/Contents/Info.plist")"
 
@@ -91,7 +92,22 @@ if [[ "$STAGE_BID" != "$EXPECTED_BUNDLE_ID" || "$STAGE_EXT_BID" != "$EXPECTED_EX
   echo "ERROR: Bundle ID mismatch: app='$STAGE_BID' ext='$STAGE_EXT_BID'" >&2
   exit 1
 fi
+if [[ -d "$APP_DST" ]]; then
+  PREV_AUTH="$(codesign -dvv "$APP_DST" 2>&1 | awk -F= '/^Authority=/{print $2; exit}' || true)"
+  if [[ -n "$PREV_AUTH" && "$PREV_AUTH" != "$STAGE_AUTH" && "${DEVFS_ALLOW_CERT_SWITCH:-0}" != "1" ]]; then
+    echo "ERROR: Signing Authority changed ('$PREV_AUTH' -> '$STAGE_AUTH')." >&2
+    echo "       Switching certs invalidates macOS FSKit approval. Set DEVFS_ALLOW_CERT_SWITCH=1 to override." >&2
+    exit 1
+  fi
+fi
 
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+# Unregister xcodebuild's DerivedData staging copy BEFORE rsync/rm so LaunchServices & fskit_agent
+# never see a dangling bookmark ("could not resolve URL while initializing a bundle record!").
+"$LSREGISTER" -u "$STAGE_APP/Contents/Extensions/BazelFSExtension.appex" 2>/dev/null || true
+"$LSREGISTER" -u "$STAGE_APP" 2>/dev/null || true
+
+DEPLOY_START_EPOCH="$(date +%s)"
 echo "==> Updating $APP_DST in place (preserving bundle identity & fskitd approval)..."
 mkdir -p "$APP_DST"
 rsync -a --delete "$STAGE_APP/" "$APP_DST/"
@@ -99,6 +115,7 @@ codesign --verify --deep --strict "$APP_DST"
 
 # Remove staged duplicate so LaunchServices/fskitd only sees /Applications/bazel.fskit.app
 rm -rf "$STAGE_APP"
+"$LSREGISTER" -f "$APP_DST" 2>/dev/null || true
 
 echo "==> Restarting LaunchAgent gui/$(id -u)/app.fskit.bazel..."
 launchctl kickstart -k "gui/$(id -u)/app.fskit.bazel" || open "$APP_DST"
@@ -110,6 +127,13 @@ for attempt in 1 2; do
   if mount | grep -q "bazelfs" && curl -fsS http://127.0.0.1:9108/healthz >/dev/null 2>&1; then
     echo "OK: bazelfs mounted and healthy."
     mount | grep "bazelfs"
+    EXT_PID="$(pgrep -f '/Applications/bazel\.fskit\.app/Contents/Extensions/BazelFSExtension\.appex/Contents/MacOS/BazelFSExtension' | head -n 1 || true)"
+    if [[ -n "$EXT_PID" ]]; then
+      EXT_START_EPOCH="$(ps -o lstart= -p "$EXT_PID" | xargs -I{} date -j -f '%a %b %d %T %Y' '{}' +%s 2>/dev/null || echo 0)"
+      if [[ "$EXT_START_EPOCH" -gt 0 && "$EXT_START_EPOCH" -lt "$DEPLOY_START_EPOCH" ]]; then
+        echo "NOTE: live mount kept zero-downtime on prior BazelFSExtension (pid=$EXT_PID); remount when idle to activate the new extension binary."
+      fi
+    fi
     exit 0
   fi
   if [[ "$attempt" == "1" ]]; then

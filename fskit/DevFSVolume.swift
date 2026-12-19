@@ -113,16 +113,21 @@ public final class DevFSVolume: FSVolume,
         }
     }
 
-    private func item(for ino: UInt64) -> DevFSItem {
+    /// Runs `publish` while holding the inode's shard lock so `reclaimItem`'s `tryReclaim(_:)`
+    /// cannot concurrently race item lookup/creation and return a deallocated `FSItem` (C1).
+    private func withPublishedItem(for ino: UInt64, _ publish: (DevFSItem) -> Void) {
         let s = shard(for: ino)
         s.lock.lock()
-        defer { s.lock.unlock() }
+        let found: DevFSItem
         if let existing = s.map[ino] {
-            return existing
+            found = existing
+        } else {
+            let created = DevFSItem(ino: ino)
+            s.map[ino] = created
+            found = created
         }
-        let created = DevFSItem(ino: ino)
-        s.map[ino] = created
-        return created
+        publish(found)
+        s.lock.unlock()
     }
 
     private static func posixError(_ code: Int32) -> NSError {
@@ -207,8 +212,9 @@ public final class DevFSVolume: FSVolume,
         replyHandler reply: @escaping (FSActivateResult?, (any Error)?) -> Void
     ) {
         let rootIno = devfs_root_ino(handle)
-        let root = item(for: rootIno)
-        reply(FSActivateResult(rootItem: root), nil)
+        withPublishedItem(for: rootIno) { root in
+            reply(FSActivateResult(rootItem: root), nil)
+        }
     }
 
     public func deactivateVolume(
@@ -240,10 +246,16 @@ public final class DevFSVolume: FSVolume,
         _ item: FSItem,
         replyHandler reply: @escaping ((any Error)?) -> Void
     ) {
+        // C1: Coordinate kernel & userspace lookup counts via Apple's required `FSItem.tryReclaim(_:)`
+        // under the same shard lock used to publish items, removing only on identity match (`===`).
         if let di = item as? DevFSItem, di.ino != devfs_root_ino(handle) {
             let s = shard(for: di.ino)
             s.lock.lock()
-            s.map.removeValue(forKey: di.ino)
+            _ = di.tryReclaim {
+                if s.map[di.ino] === di {
+                    s.map.removeValue(forKey: di.ino)
+                }
+            }
             s.lock.unlock()
         }
         reply(nil)
@@ -270,8 +282,10 @@ public final class DevFSVolume: FSVolume,
             reply(nil, Self.posixError(rc))
             return
         }
-        let found = item(for: attr.ino)
-        reply(FSLookupItemResult(foundItem: found, itemName: name, itemAttributes: Self.toFSAttributes(attr)), nil)
+        let fsAttrs = Self.toFSAttributes(attr)
+        withPublishedItem(for: attr.ino) { found in
+            reply(FSLookupItemResult(foundItem: found, itemName: name, itemAttributes: fsAttrs), nil)
+        }
     }
 
     public func getAttributes(
@@ -354,17 +368,20 @@ public final class DevFSVolume: FSVolume,
             reply(nil, Self.posixError(rc))
             return
         }
-        let newItem = item(for: attr.ino)
-        reply(
-            FSCreateItemResult(
-                newItem: newItem,
-                newItemName: name,
-                newItemAttributes: Self.toFSAttributes(attr),
-                directoryAttributes: Self.toFSAttributes(dirAttr),
-                freeSpace: .noUpdate
-            ),
-            nil
-        )
+        let childAttrs = Self.toFSAttributes(attr)
+        let parentAttrs = Self.toFSAttributes(dirAttr)
+        withPublishedItem(for: attr.ino) { newItem in
+            reply(
+                FSCreateItemResult(
+                    newItem: newItem,
+                    newItemName: name,
+                    newItemAttributes: childAttrs,
+                    directoryAttributes: parentAttrs,
+                    freeSpace: .noUpdate
+                ),
+                nil
+            )
+        }
     }
 
     public func createSymbolicLink(
@@ -392,17 +409,20 @@ public final class DevFSVolume: FSVolume,
             reply(nil, Self.posixError(rc))
             return
         }
-        let sym = item(for: attr.ino)
-        reply(
-            FSCreateSymlinkResult(
-                newItem: sym,
-                newItemName: name,
-                newItemAttributes: Self.toFSAttributes(attr),
-                directoryAttributes: Self.toFSAttributes(dirAttr),
-                freeSpace: .noUpdate
-            ),
-            nil
-        )
+        let symAttrs = Self.toFSAttributes(attr)
+        let parentAttrs = Self.toFSAttributes(dirAttr)
+        withPublishedItem(for: attr.ino) { sym in
+            reply(
+                FSCreateSymlinkResult(
+                    newItem: sym,
+                    newItemName: name,
+                    newItemAttributes: symAttrs,
+                    directoryAttributes: parentAttrs,
+                    freeSpace: .noUpdate
+                ),
+                nil
+            )
+        }
     }
 
     public func createLink(
@@ -532,41 +552,56 @@ public final class DevFSVolume: FSVolume,
             reply(nil, Self.posixError(EINVAL))
             return
         }
-        var rawEntries = [DevFsDirEntry](repeating: DevFsDirEntry(), count: 256)
         var curCookie = cookie.rawValue
-        while true {
-            var count = 0
-            var eof = false
-            let rc = devfs_readdir(handle, dir.ino, curCookie, &rawEntries, rawEntries.count, &count, &eof)
-            if rc != 0 {
-                reply(nil, Self.posixError(rc))
-                return
-            }
-            if count == 0 {
-                break
-            }
-            var filled = false
-            for i in 0..<count {
-                var e = rawEntries[i]
-                let nameData = withUnsafeBytes(of: &e.name) { Data($0.prefix(Int(e.name_len))) }
-                let fsName = FSFileName(data: nameData)
-                let entryAttrs = attributes != nil ? Self.toFSAttributes(e.attr) : nil
-                let fits = packer.packEntry(
-                    name: fsName,
-                    itemType: Self.toFSItemType(e.attr.ftype),
-                    itemID: FSItem.Identifier(e.attr.ino),
-                    nextCookie: FSDirectoryCookie(e.cookie),
-                    attributes: entryAttrs
+        var lastError: Int32 = 0
+        // C25: Stack-allocated 64-entry scratch buffer avoids 84 KiB heap alloc per readdir callback.
+        withUnsafeTemporaryAllocation(of: DevFsDirEntry.self, capacity: 64) { rawEntries in
+            while true {
+                var count = 0
+                var eof = false
+                let rc = devfs_readdir(
+                    handle,
+                    dir.ino,
+                    curCookie,
+                    rawEntries.baseAddress,
+                    rawEntries.count,
+                    &count,
+                    &eof
                 )
-                if !fits {
-                    filled = true
+                if rc != 0 {
+                    lastError = rc
+                    return
+                }
+                if count == 0 {
                     break
                 }
-                curCookie = e.cookie
+                var filled = false
+                for i in 0..<count {
+                    var e = rawEntries[i]
+                    let nameData = withUnsafeBytes(of: &e.name) { Data($0.prefix(Int(e.name_len))) }
+                    let fsName = FSFileName(data: nameData)
+                    let entryAttrs = attributes != nil ? Self.toFSAttributes(e.attr) : nil
+                    let fits = packer.packEntry(
+                        name: fsName,
+                        itemType: Self.toFSItemType(e.attr.ftype),
+                        itemID: FSItem.Identifier(e.attr.ino),
+                        nextCookie: FSDirectoryCookie(e.cookie),
+                        attributes: entryAttrs
+                    )
+                    if !fits {
+                        filled = true
+                        break
+                    }
+                    curCookie = e.cookie
+                }
+                if filled || eof {
+                    break
+                }
             }
-            if filled || eof {
-                break
-            }
+        }
+        if lastError != 0 {
+            reply(nil, Self.posixError(lastError))
+            return
         }
         reply(FSEnumerateDirectoryResult(verifier: 1), nil)
     }

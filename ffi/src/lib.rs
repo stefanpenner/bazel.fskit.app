@@ -6,13 +6,39 @@ use std::ffi::{c_char, c_void, CStr};
 use std::path::PathBuf;
 use std::slice;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use devfs::metrics::{spawn_http_metrics_server, ExtensionMetrics};
 use devfs::ros::bytestream_fetcher::{RemoteCasConfig, RemoteCasFetcher};
 use devfs::ros::{BazelRosService, RosServer};
 use devfs::tcb::cas::CasStore;
 use devfs::tcb::core::{Attr, FileType, FsCore, FsError, SetAttr, TimeSpec};
+
+type ExtMetricsTarget = (Weak<ExtensionMetrics>, Weak<FsCore>);
+static EXT_METRICS_SLOT: OnceLock<RwLock<Option<ExtMetricsTarget>>> = OnceLock::new();
+
+fn register_extension_metrics(metrics: &Arc<ExtensionMetrics>, core: &Arc<FsCore>) {
+    let slot = EXT_METRICS_SLOT.get_or_init(|| {
+        let cell: RwLock<Option<ExtMetricsTarget>> = RwLock::new(None);
+        let _ = spawn_http_metrics_server(9109, move |path| {
+            let pair = EXT_METRICS_SLOT
+                .get()
+                .and_then(|s| s.read().ok().and_then(|g| g.clone()))
+                .and_then(|(wm, wc)| Some((wm.upgrade()?, wc.upgrade()?)));
+            match (path, pair) {
+                ("/healthz", Some(_)) => (200, "text/plain; charset=utf-8", "ok\n".into()),
+                ("/healthz", None) => (503, "text/plain; charset=utf-8", "volume unloaded\n".into()),
+                ("/metrics" | "/", Some((m, c))) => (200, "text/plain; version=0.0.4; charset=utf-8", m.render_prometheus(&c)),
+                ("/metrics" | "/", None) => (503, "text/plain; charset=utf-8", "volume unloaded\n".into()),
+                _ => (404, "text/plain; charset=utf-8", "not found\n".into()),
+            }
+        });
+        cell
+    });
+    if let Ok(mut g) = slot.write() {
+        *g = Some((Arc::downgrade(metrics), Arc::downgrade(core)));
+    }
+}
 
 pub struct DevFsHandle {
     core: Arc<FsCore>,
@@ -136,12 +162,7 @@ pub unsafe extern "C" fn devfs_open_with_ros(
     };
     if !out_ros_port.is_null() { unsafe { *out_ros_port = ros.addr().port() }; }
     if ros_port != 0 {
-        let (m, c) = (Arc::clone(&metrics), Arc::clone(&core));
-        let _ = spawn_http_metrics_server(9109, move |path| match path {
-            "/healthz" => (200, "text/plain; charset=utf-8", "ok\n".into()),
-            "/metrics" | "/" => (200, "text/plain; version=0.0.4; charset=utf-8", m.render_prometheus(&c)),
-            _ => (404, "text/plain; charset=utf-8", "not found\n".into()),
-        });
+        register_extension_metrics(&metrics, &core);
     }
     Box::into_raw(Box::new(DevFsHandle { core, ros_svc: svc, _ros: ros, metrics }))
 }
@@ -353,7 +374,8 @@ pub unsafe extern "C" fn devfs_remove(
 ) -> i32 {
     if h.is_null() || name.is_null() { return 22; }
     let (handle, name_b) = (unsafe { &*h }, unsafe { slice::from_raw_parts(name, name_len) });
-    record_vfs(handle, 7, || {
+    let op_idx = if is_dir { 13 } else { 7 };
+    record_vfs(handle, op_idx, || {
         let res = if is_dir { handle.core.rmdir(dir_ino, name_b) } else { handle.core.remove(dir_ino, name_b) };
         match res {
             Ok(a) => { unsafe { write_attr(out_dir_attr, a) }; 0 }

@@ -87,7 +87,18 @@ rm -rf "$DIST_DIR"
 mkdir -p "$EXPORT_DIR" "$UPDATES_DIR"
 
 cleanup_staged_apps() {
-  # Remove staged .app copies so LaunchServices/fskitd only sees /Applications/bazel.fskit.app
+  # Unregister and remove staged .app copies so LaunchServices/fskitd only sees /Applications/bazel.fskit.app
+  local lsreg="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
+  local arch_app="$REPO_ROOT/fskit/build/DerivedData/Build/Intermediates.noindex/ArchiveIntermediates/bazel.fskit/InstallationBuildProductsLocation/Applications/bazel.fskit.app"
+  for p in \
+    "$EXPORT_DIR/bazel.fskit.app/Contents/Extensions/BazelFSExtension.appex" \
+    "$EXPORT_DIR/bazel.fskit.app" \
+    "$ARCHIVE_PATH/Products/Applications/bazel.fskit.app/Contents/Extensions/BazelFSExtension.appex" \
+    "$ARCHIVE_PATH/Products/Applications/bazel.fskit.app" \
+    "$arch_app/Contents/Extensions/BazelFSExtension.appex" \
+    "$arch_app"; do
+    "$lsreg" -u "$p" 2>/dev/null || true
+  done
   rm -rf "$EXPORT_DIR" "$ARCHIVE_PATH" \
     "$REPO_ROOT/fskit/build/DerivedData/Build/Intermediates.noindex/ArchiveIntermediates" \
     2>/dev/null || true

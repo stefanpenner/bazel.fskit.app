@@ -26,7 +26,7 @@ use tonic::{codec::ProstCodec, Status};
 use crate::metrics::{fetch_local_http, spawn_http_metrics_server, ExtensionMetrics, ProxyMetrics};
 use crate::ros::bytestream_fetcher::RemoteCasFetcher;
 use crate::tcb::cas::{BlobId, CasStore, Fetcher};
-use crate::tcb::core::{FsCore, InodeId, PathStat, ViewId};
+use crate::tcb::core::{FsCore, InodeId, NegHit, PathStat, ViewId};
 
 // ============================================================================
 // Wire Messages matching Bazel 9.3+ `proto/bazel_output_service*.proto`
@@ -92,6 +92,7 @@ struct ReTreeRaw {
 struct BustHit {
     #[prost(uint64, tag = "1")] seq: u64,
     #[prost(bytes = "vec", tag = "2")] rel_path: Vec<u8>,
+    #[prost(uint64, repeated, tag = "3")] dep_seqs: Vec<u64>,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -239,7 +240,7 @@ type RpcResult<T> = Result<T, Box<Status>>;
 
 struct StageBatchResult {
     response: StageArtifactsResponse,
-    neg_hits: Vec<(u64, Vec<u8>)>,
+    neg_hits: Vec<NegHit>,
     wait_seqs: Vec<u64>,
 }
 
@@ -343,7 +344,7 @@ impl BazelRosService {
             .ok_or_else(|| Box::new(Status::failed_precondition("unknown build_id")))?;
         let mut responses = Vec::with_capacity(req.artifacts.len());
         let mut replaced_inos = Vec::new();
-        let mut neg_hits: Vec<(u64, Vec<u8>)> = Vec::new();
+        let mut neg_hits: Vec<NegHit> = Vec::new();
         let mut wait_seqs: Vec<u64> = Vec::new();
         let mut seen_waits: HashSet<u64> = HashSet::new();
         for art in req.artifacts {
@@ -408,7 +409,7 @@ impl BazelRosService {
 fn collect_outcome(
     out: crate::tcb::core::StageOutcome,
     replaced_inos: &mut Vec<InodeId>,
-    neg_hits: &mut Vec<(u64, Vec<u8>)>,
+    neg_hits: &mut Vec<NegHit>,
     wait_seqs: &mut Vec<u64>,
     seen_waits: &mut HashSet<u64>,
 ) {
@@ -427,7 +428,7 @@ fn stage_one(
     view_id: ViewId,
     art: &StageArtifact,
     replaced_inos: &mut Vec<InodeId>,
-    neg_hits: &mut Vec<(u64, Vec<u8>)>,
+    neg_hits: &mut Vec<NegHit>,
     wait_seqs: &mut Vec<u64>,
     seen_waits: &mut HashSet<u64>,
 ) -> Result<u64, (i32, String)> {
@@ -481,7 +482,7 @@ fn stage_re_dir(
     dir: &ReDirectory,
     children: &HashMap<BlobId, ReDirectory>,
     replaced_inos: &mut Vec<InodeId>,
-    neg_hits: &mut Vec<(u64, Vec<u8>)>,
+    neg_hits: &mut Vec<NegHit>,
     wait_seqs: &mut Vec<u64>,
     seen_waits: &mut HashSet<u64>,
 ) -> Result<u64, (i32, String)> {
@@ -550,21 +551,32 @@ const HDR_BUST_TICKET: &str = "x-bazelfs-bust-ticket";
 const INLINE_BUST_HDR_LIMIT: usize = 4096;
 const TAKE_BUST_BATCH_PATH: &str = "/bazel_output_service.BazelOutputService/__TakeBustBatch";
 
-fn encode_inval(hits: &[(u64, Vec<u8>)]) -> String {
+fn encode_inval(hits: &[NegHit]) -> String {
     use std::fmt::Write;
     let mut out = String::new();
-    for (i, (seq, path)) in hits.iter().enumerate() {
+    for (i, hit) in hits.iter().enumerate() {
         if i > 0 { out.push(','); }
-        let _ = write!(&mut out, "{seq}:");
-        for &b in path { let _ = write!(&mut out, "{b:02x}"); }
+        let _ = write!(&mut out, "{}:", hit.seq);
+        for (j, d) in hit.dep_seqs.iter().enumerate() {
+            if j > 0 { out.push('+'); }
+            let _ = write!(&mut out, "{d}");
+        }
+        out.push(':');
+        for &b in &hit.rel_path { let _ = write!(&mut out, "{b:02x}"); }
     }
     out
 }
 
-fn decode_inval(s: &str) -> Vec<(u64, PathBuf)> {
+fn decode_inval(s: &str) -> Vec<(u64, Vec<u64>, PathBuf)> {
     s.split(',').filter_map(|part| {
-        let (seq_s, hex_s) = part.split_once(':')?;
+        let (seq_s, rest) = part.split_once(':')?;
         let seq = seq_s.parse::<u64>().ok()?;
+        let (deps_s, hex_s) = rest.split_once(':')?;
+        let deps: Vec<u64> = if deps_s.is_empty() {
+            Vec::new()
+        } else {
+            deps_s.split('+').filter_map(|d| d.parse::<u64>().ok()).collect()
+        };
         let bytes = hex_s.as_bytes();
         let (pairs, rem) = bytes.as_chunks::<2>();
         if !rem.is_empty() { return None; }
@@ -572,7 +584,7 @@ fn decode_inval(s: &str) -> Vec<(u64, PathBuf)> {
         for pair in pairs {
             buf.push(u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?);
         }
-        Some((seq, PathBuf::from(String::from_utf8(buf).ok()?)))
+        Some((seq, deps, PathBuf::from(String::from_utf8(buf).ok()?)))
     }).collect()
 }
 
@@ -654,7 +666,10 @@ impl UnaryService<StageArtifactsRequest> for StageArtifactsSvc {
                 } else {
                     let ticket = svc.bust_ticket_seq.fetch_add(1, Ordering::Relaxed);
                     let payload = TakeBustBatchResponse {
-                        neg_hits: neg_hits.into_iter().map(|(seq, rel_path)| BustHit { seq, rel_path }).collect(),
+                        neg_hits: neg_hits
+                            .into_iter()
+                            .map(|h| BustHit { seq: h.seq, rel_path: h.rel_path, dep_seqs: h.dep_seqs })
+                            .collect(),
                         wait_seqs,
                     };
                     {
@@ -805,8 +820,9 @@ impl BustTracker {
     }
 
     /// Waits ONLY until every exact causal dependency in `seqs` has completed (zero global HOL!).
-    pub async fn wait_for(&self, epoch: u64, seqs: &[u64]) {
-        if seqs.is_empty() { return; }
+    /// Returns `true` if satisfied, `false` on timeout (C23: never silently swallow timeouts).
+    pub async fn wait_for(&self, epoch: u64, seqs: &[u64]) -> bool {
+        if seqs.is_empty() { return true; }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
         loop {
             let notified = self.notify.notified();
@@ -817,10 +833,10 @@ impl BustTracker {
                 if (epoch != 0 && st.epoch != 0 && st.epoch != epoch)
                     || seqs.iter().all(|&s| s <= st.contiguous_done || st.out_of_order_done.contains(&s))
                 {
-                    return;
+                    return true;
                 }
             }
-            if tokio::time::timeout_at(deadline, notified).await.is_err() { return; }
+            if tokio::time::timeout_at(deadline, notified).await.is_err() { return false; }
         }
     }
 }
@@ -980,7 +996,7 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
                         .forward_unary(TAKE_BUST_BATCH_PATH, TakeBustBatchRequest { ticket_id })
                         .await?;
                     let hits = batch.neg_hits.into_iter()
-                        .filter_map(|h| String::from_utf8(h.rel_path).ok().map(|s| (h.seq, PathBuf::from(s))))
+                        .filter_map(|h| String::from_utf8(h.rel_path).ok().map(|s| (h.seq, h.dep_seqs, PathBuf::from(s))))
                         .collect();
                     (hits, batch.wait_seqs)
                 } else {
@@ -989,68 +1005,65 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
                     (hits, waits)
                 };
 
-                let assigned_seqs: Vec<u64> = inval.iter().map(|(s, _)| *s).collect();
-                let assigned_set: HashSet<u64> = assigned_seqs.iter().copied().collect();
-                let external_waits: Vec<u64> = wait_seqs.iter().copied().filter(|s| !assigned_set.contains(s)).collect();
-
-                // Wait for any external ancestor/entry busts BEFORE busting our own children so a child's
-                // `open(O_CREAT|O_EXCL)` never hits an unbusted negative dentry on its newly-staged parent.
-                p_task.bust_tracker.wait_for(epoch, &external_waits).await;
-
+                // C23 + C24: Execute each hit in strict DAG depth order, waiting ONLY on that hit's
+                // exact ancestor/replacement `dep_seqs` (always < seq -> acyclic!), acquiring 1 permit
+                // per actual VFS bust syscall, and completing `seq` immediately on finish.
+                let mut timed_out = false;
                 if !inval.is_empty() {
                     let view_root = { p_task.build_views.lock().unwrap().get(&build_id).cloned() };
                     if let Some(view_root) = view_root {
-                        let _permit = p_task.bust_sem.acquire().await;
-                        let metrics = Arc::clone(&p_task.metrics);
-                        let _ = tokio::task::spawn_blocking(move || {
-                            let run_one = |rel_path: &Path| {
-                                let inflight = metrics.inflight_neg_busts.fetch_add(1, Ordering::Relaxed) + 1;
-                                let tb = std::time::Instant::now();
-                                let err_no = bust_neg_entry(&view_root, rel_path);
-                                let elapsed = tb.elapsed();
-                                metrics.neg_bust_latency.observe(elapsed);
-                                metrics.neg_bust_paths_total.fetch_add(1, Ordering::Relaxed);
-                                metrics.inflight_neg_busts.fetch_sub(1, Ordering::Relaxed);
-                                if elapsed.as_millis() >= 100 {
-                                    let now_sec = current_mount_epoch();
-                                    let prev = LAST_SLOW_BUST_SEC.load(Ordering::Relaxed);
-                                    if now_sec >= prev + 5
-                                        && LAST_SLOW_BUST_SEC.compare_exchange(prev, now_sec, Ordering::Relaxed, Ordering::Relaxed).is_ok()
-                                    {
-                                        eprintln!(
-                                            "bazel.fskit: slow neg-bust {}ms errno={} inflight={} path={}",
-                                            elapsed.as_millis(), err_no, inflight, rel_path.display()
-                                        );
-                                    }
-                                }
-                            };
-                            if inval.len() < 4 {
-                                for (_, rel_path) in &inval { run_one(rel_path); }
-                            } else {
-                                // Bust level-by-level (shallowest ancestors first), parallelizing sibling paths.
-                                let mut by_depth: std::collections::BTreeMap<usize, Vec<&Path>> = std::collections::BTreeMap::new();
-                                for (_, p) in &inval {
-                                    by_depth.entry(p.components().count()).or_default().push(p.as_path());
-                                }
-                                for (_, level) in by_depth {
-                                    if level.len() == 1 {
-                                        run_one(level[0]);
-                                    } else {
-                                        let workers = level.len().min(4);
-                                        let chunk = level.len().div_ceil(workers);
-                                        std::thread::scope(|s| {
-                                            for part in level.chunks(chunk) {
-                                                let r = &run_one;
-                                                s.spawn(move || { for &p in part { r(p); } });
+                        let mut by_depth: std::collections::BTreeMap<usize, Vec<(u64, Vec<u64>, PathBuf)>> =
+                            std::collections::BTreeMap::new();
+                        for (seq, deps, rel_path) in inval {
+                            by_depth.entry(rel_path.components().count()).or_default().push((seq, deps, rel_path));
+                        }
+                        for (_, level) in by_depth {
+                            let mut handles = Vec::with_capacity(level.len());
+                            for (seq, deps, rel_path) in level {
+                                let bt = Arc::clone(&p_task.bust_tracker);
+                                let sem = Arc::clone(&p_task.bust_sem);
+                                let metrics = Arc::clone(&p_task.metrics);
+                                let vr = view_root.clone();
+                                handles.push(tokio::spawn(async move {
+                                    let ok = bt.wait_for(epoch, &deps).await;
+                                    let _permit = sem.acquire().await;
+                                    let _ = tokio::task::spawn_blocking(move || {
+                                        let inflight = metrics.inflight_neg_busts.fetch_add(1, Ordering::Relaxed) + 1;
+                                        let tb = std::time::Instant::now();
+                                        let err_no = bust_neg_entry(&vr, &rel_path);
+                                        let elapsed = tb.elapsed();
+                                        metrics.neg_bust_latency.observe(elapsed);
+                                        metrics.neg_bust_paths_total.fetch_add(1, Ordering::Relaxed);
+                                        metrics.inflight_neg_busts.fetch_sub(1, Ordering::Relaxed);
+                                        if elapsed.as_millis() >= 100 {
+                                            let now_sec = current_mount_epoch();
+                                            let prev = LAST_SLOW_BUST_SEC.load(Ordering::Relaxed);
+                                            if now_sec >= prev + 5
+                                                && LAST_SLOW_BUST_SEC.compare_exchange(prev, now_sec, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+                                            {
+                                                eprintln!(
+                                                    "bazel.fskit: slow neg-bust {}ms errno={} inflight={} path={}",
+                                                    elapsed.as_millis(), err_no, inflight, rel_path.display()
+                                                );
                                             }
-                                        });
-                                    }
-                                }
+                                        }
+                                    }).await;
+                                    bt.complete_all(epoch, &[seq]);
+                                    ok
+                                }));
                             }
-                        }).await;
+                            for h in handles {
+                                if !h.await.unwrap_or(false) { timed_out = true; }
+                            }
+                        }
+                    } else {
+                        let assigned_seqs: Vec<u64> = inval.iter().map(|(s, _, _)| *s).collect();
+                        p_task.bust_tracker.complete_all(epoch, &assigned_seqs);
                     }
                 }
-                p_task.bust_tracker.complete_all(epoch, &assigned_seqs);
+                if timed_out {
+                    return Err(Box::new(Status::deadline_exceeded("neg-dentry causal dependency timed out")));
+                }
                 Ok::<_, Box<Status>>((upstream_resp.into_inner(), epoch, wait_seqs))
             });
 
@@ -1061,8 +1074,12 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
                     return Err(*e);
                 }
             };
-            // Wait ONLY for exact ancestor/entry causal deps (never global!).
-            p.bust_tracker.wait_for(epoch, &wait_seqs).await;
+            // Wait ONLY for exact ancestor/entry causal deps (never global!), propagating timeout as error.
+            if !p.bust_tracker.wait_for(epoch, &wait_seqs).await {
+                let err = Status::deadline_exceeded("neg-dentry wait timed out");
+                guard.finish(Some("DeadlineExceeded: neg-dentry wait timed out"));
+                return Err(err);
+            }
             guard.finish(None);
             Ok(tonic::Response::new(body))
         })
@@ -1150,7 +1167,7 @@ impl RosProxyServer {
                 build_views: Arc::new(Mutex::new(HashMap::new())),
                 metrics: Arc::new(ProxyMetrics::new()),
                 bust_tracker: Arc::new(BustTracker::new()),
-                bust_sem: Arc::new(Semaphore::new(64)),
+                bust_sem: Arc::new(Semaphore::new(16)),
             };
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;

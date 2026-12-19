@@ -173,9 +173,9 @@ impl CasStore {
     pub fn gc_to_max_bytes(&self, max_bytes: u64) -> (u64, u64) {
         let Ok(_g) = self.gc_lock.try_lock() else { return (0, 0); };
         let Ok(shards) = fs::read_dir(&self.blobs_dir) else { return (0, 0); };
-        let mut entries: Vec<(u64, u64, String, PathBuf, u64)> = Vec::new();
+        // Enumerate APFS metadata OUTSIDE `last_access` lock so concurrent immutable reads never block (C28).
+        let mut disk_entries: Vec<(u64, String, PathBuf, u64)> = Vec::new();
         let mut total = 0u64;
-        let lru = self.last_access.read().unwrap();
         for shard in shards.flatten() {
             if let Ok(files) = fs::read_dir(shard.path()) {
                 for e in files.flatten() {
@@ -184,17 +184,22 @@ impl CasStore {
                         let sz = meta.len();
                         total = total.saturating_add(sz);
                         let hex = e.file_name().to_string_lossy().into_owned();
-                        let tick = lru.get(&hex).copied().unwrap_or(0);
                         let mtime = meta.modified().ok()
                             .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
                             .map(|d| d.as_secs())
                             .unwrap_or(0);
-                        entries.push((tick, mtime, hex, e.path(), sz));
+                        disk_entries.push((mtime, hex, e.path(), sz));
                     }
                 }
             }
         }
-        drop(lru);
+        let mut entries: Vec<(u64, u64, String, PathBuf, u64)> = {
+            let lru = self.last_access.read().unwrap();
+            disk_entries.into_iter().map(|(mtime, hex, path, sz)| {
+                let tick = lru.get(&hex).copied().unwrap_or(0);
+                (tick, mtime, hex, path, sz)
+            }).collect()
+        };
         self.approx_disk_bytes.store(total, Ordering::Relaxed);
         if total <= max_bytes { return (0, 0); }
         let target = (max_bytes / 100).saturating_mul(85);

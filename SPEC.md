@@ -3,37 +3,43 @@
 ## 1. Physics Floor (What Hardware, macOS 27.0, and Bazel 9.3+ Already Guarantee)
 - **Apple Silicon NVMe + APFS + XNU UBC**: atomic POSIX `rename()`, kernel unified buffer cache (`FSVolume.DataCacheHandler`), zero-copy local reads once hydrated.
 - **macOS 27.0 FSKit V3 (`lifs`)**: user-space filesystem extension (`BazelFSExtension.appex`) with `Handler`, `ReadWriteHandler`, `DataCacheHandler`, and `XattrHandler` (`devfs.sha256` + `com.apple.*` no-op = zero `._*` AppleDouble).
-  - *Hard OS floor*: FSKit V3 has **no directory negative-cache invalidation API** (`setCacheState` rejects directories with `kIOReturnBadArgument`), and App Sandbox (`com.apple.security.app-sandbox`) blocks `BazelFSExtension` from opening paths inside its own mount.
-- **Bazel 9.3+ `BazelOutputService` + REv2 `ByteStream/Read`**: Bazel declares every remote cache artifact by `(sha256, size)` via `StageArtifacts`, reads digests via `--unix_digest_hash_attribute_name=devfs.sha256`, and tears down views cleanly via `Clean`.
+  - *Hard OS floor*: FSKit V3 has **no directory negative-cache invalidation API** (`setCacheState` rejects directories with `kIOReturnBadArgument`), App Sandbox blocks `BazelFSExtension` from opening paths inside its own mount, `FSItem.tryReclaim(_:)` is required to coordinate lookup/reclaim counts, and on macOS 27.0 (`26A*`) `-[FSFileHandle hash]` returns an unmixed sequential counter that triggers $O(N^2)$ linear-probing walls in `FSModuleVolume.fileHandleToItemTable` under vnode churn.
+- **Bazel 9.3+ `BazelOutputService` + REv2 `ByteStream/Read`**: Bazel declares remote cache artifacts by `(sha256, size)` via `StageArtifacts`, reads digests via `--unix_digest_hash_attribute_name=devfs.sha256`, and tears down views cleanly via `Clean`.
 - **Disposable-session scope**: views are ephemeral build outputs (`~/.bazel/mnt`); unmounting/rebooting starts a new `mount_epoch` (`ESTALE`). Only verified CAS blobs (`~/.bazel/cas/blobs`) persist across restarts.
 
-## 2. Minimal Trusted Computing Base (`src/tcb/`, `#![forbid(unsafe_code)]`, `std` + `sha2` only)
-Total TCB: **~1,373 LOC** across two files:
-1. **`src/tcb/cas.rs` (481 LOC)** — SHA-256 + size verified immutable blob store (`~/.bazel/cas/blobs`), atomic write-temp-rename publish, bounded 16-entry read-only FD cache, startup sweep of orphaned `dirty/`/`tmp/` files from dead PIDs, and true-LRU disk GC cap (default 10 GiB, 85% hysteresis, safe concurrent unlinking with automatic upstream heal).
-2. **`src/tcb/core.rs` (1,072 LOC)** — In-memory inode/view tree:
+## 2. Minimal Rust Structural TCB (`src/tcb/`, `#![forbid(unsafe_code)]`, `std` + `sha2` only)
+Total Rust TCB: **1,833 LOC** across three files:
+1. **`src/tcb/cas.rs` (488 LOC)** — SHA-256 + size verified immutable blob store (`~/.bazel/cas/blobs`), atomic write-temp-rename publish, bounded 16-entry read-only FD cache, startup sweep of orphaned `dirty/`/`tmp/` files from dead PIDs, and true-LRU disk GC cap (default 10 GiB, 85% hysteresis; APFS enumeration runs outside `last_access` lock so concurrent reads never stall).
+2. **`src/tcb/core.rs` (1,210 LOC)** — In-memory inode/view tree:
    - Two file states only: `Immutable(BlobId)` (0 bytes on disk until read) or `Dirty { backing: Arc<Backing>, size }` (`Mem` <= 256 KiB within global 256 MiB cap, auto-spilling to APFS `~/.bazel/cas/dirty/`).
    - Per-inode `write_lock` outside `State` lock for concurrent CoW safety.
-   - Monotonic per-directory cookies (`readdir` embeds `Attr` directly, eliminating N+1 lock amplification).
-   - 1-bit `dirty_between_builds` tracker powering `StartBuildResponse.initial_output_path_contents` (sound incremental scan skip).
-3. **`src/tcb/neg.rs` (52 LOC)** — Isolated O(1) FIFO-evicting `NegTracker` (cap `524,288 > kern.maxvnodes` across multi-worktree fleets) + per-inode causal `bust_seq` so concurrent `StageArtifacts` RPCs wait only on shared ancestors/entries (zero global head-of-line blocking), tagging directory hits with trailing `/` for 1-syscall `mkdir` busting.
+   - Monotonic per-directory cookies (`readdir` embeds `Attr` directly).
+   - Tree-scoped `drop_view` (traverses only the dropped view's tree; prunes retired `ViewMeta`).
+   - Per-hit causal `NegHit { seq, dep_seqs, rel_path }` where every `dep < seq` (strict acyclic DAG).
+   - 1-bit `dirty_between_builds` tracker powering `StartBuildResponse.initial_output_path_contents`.
+3. **`src/tcb/neg.rs` (135 LOC)** — Directory-indexed FIFO `NegTracker` (cap `524,288`):
+   - `by_dir: HashMap<InodeId, BTreeMap<Arc<[u8]>, u64>>` (per-dir `BTreeMap` frees nodes on shrink; shared `Arc<[u8]>` halves payload RAM; zero-alloc borrowed duplicate check).
+   - `by_seq: BTreeMap<u64, (InodeId, Arc<[u8]>)>` (exact FIFO without stale tombstones, `retain` scans, or stale-prefix walks).
+   - Strict $O(1)$ `detach_dir` under `state.write()`, with chunked `by_seq` purge and drop outside `state.write()`.
 
-## 3. Out-of-TCB Components (Untrusted; Cannot Violate L1–L3)
-- **`src/ros/mod.rs` (1,207 LOC)**: `BazelOutputService` gRPC server (`:8981`, incl. `InitialOutputPathContents`, raw-bytes `ReTreeRaw` hashing, and `__TakeBustBatch` ticket RPC for >4 KB bust batches) + unsandboxed host proxy (`:8980`) with causal `BustTracker`, level-parallelized neg-busts, and `bust_sem = 64`.
-- **`src/ros/bytestream_fetcher.rs` (272 LOC)**: TLS REv2 `ByteStream/Read` client (BuildBuddy, NativeLink, Buildbarn, EngFlow, mTLS). Every fetched byte is verified by `cas.rs`.
-- **`src/metrics.rs` (605 LOC)**: Lock-free SRE Golden-4 telemetry (`/metrics`, `/healthz`, RAII `RpcGuard`, CAS GC stats).
-- **`ffi/src/lib.rs` (477 LOC, incl. C-ABI seam test) + `fskit/`**: Thin C-ABI + Swift FSKit V3 adapter (`DevFSVolume.swift` + `HostAppMain.swift`). All `unsafe` is quarantined in `ffi/`.
+## 3. Outside the Rust TCB (Coherency, Item Identity & Plumbing)
+*Note (C31):* Keeping FFI/Swift/ObjC outside `src/tcb/` preserves `#![forbid(unsafe_code)]` for CAS and tree invariants, but item identity and XNU coherency depend on the extension adapter and host proxy below:
+- **`src/ros/mod.rs` (1,257 LOC)**: `BazelOutputService` gRPC server (`:8981`) + unsandboxed host proxy (`:8980`) with per-hit DAG `BustTracker` (propagates timeouts as `DeadlineExceeded`, eliminates batch-wide circular waits) and global 16-permit `bust_sem` bounding actual in-flight neg-bust syscalls.
+- **`src/ros/bytestream_fetcher.rs` (278 LOC)**: TLS REv2 `ByteStream/Read` client; every fetched byte is verified by `cas.rs`.
+- **`src/metrics.rs` (605 LOC)**: Lock-free SRE Golden-4 telemetry (separate `unlink` / `rmdir` / `readdir` histograms, RAII `RpcGuard`, CAS GC stats).
+- **`ffi/src/lib.rs` (586 LOC) + `fskit/DevFSVolume.swift` (778 LOC) + `fskit/HostAppMain.swift` (636 LOC)**: C-ABI bridge (`Weak` process-scoped metrics listener so volume reload never leaks `FsCore`), FSKit V3 adapter (`FSItem.tryReclaim(_:)` synchronized with shard-locked item publication; stack-allocated 64-entry `enumerateDirectory` buffer).
+- **`fskit/FSKitHashFix.m` (105 LOC, extension target only)**: Isolated macOS 27.0 (`26A*`) compatibility workaround applying SplitMix64 to `-[FSFileHandle hash]` at image load before any `FSItem` exists (direct `class_copyMethodList` ownership check, exact `"Q16@0:8"` ABI check, atomic release/acquire IMP handoff, opt-out via `BAZELFS_DISABLE_FH_HASH_FIX=1`). **Removal condition:** delete once Apple mixes `FSFileHandle -hash` in `FSKit.framework`.
 
 ## 4. Proven-Necessary Mechanisms (Adversarial Break Justification)
 | Mechanism | Concrete Counterexample if Removed |
 |---|---|
-| `CasStore` SHA-256 + size check + re-verify on restart | Corrupt remote fetch or torn on-disk blob silently poisons builds (B32, B34) |
+| `CasStore` SHA-256 + size check + re-verify on restart; GC scan outside `last_access` lock | Corrupt fetch/disk blob poisons builds (B32, B34); GC APFS scan blocks all local `touch_lru` reads (C28) |
 | Per-inode `write_lock` + snapshot-on-read | Concurrent CoW loses writes; slow fetch resurrects `truncate(0)` / unlinked files (B01–B04) |
-| `DirtyStore::Mem` (<=256 KiB, 256 MiB global cap) -> APFS spill + startup orphan sweep | Unbounded RAM OOMs on large/many dirty files; dead mounts leak `dirty/` disk space (B08, B36) |
-| Bounded 16-entry CAS FD cache + on-demand `Backing::Disk` open | 400+ open dirty files exhaust `EMFILE` FD limits (B37) |
-| Monotonic `DirData::by_cookie` | Deleting entries during `readdir` skips remaining entries (B20) |
-| `enumerateDirectory` loop until packer full or EOF | Directories with >128 entries silently truncate in FSKit V3 |
-| Unsandboxed host proxy + 1-syscall `mkdir`/`open(O_CREAT\|O_EXCL)` + FIFO `NegTracker` (524k) | Non-evicting 131k cap dropped fresh `ENOENT`s -> `not all outputs were created or valid`; sandbox blocks extension from self-busting |
-| Per-inode causal `bust_seq` + `BustTracker` (vs global barrier) | Global barrier caused 471ms p50 / 2.3s p99 HOL stalls; zero barrier races parallel sibling `StageArtifacts` on shared newly-staged parent dir |
-| Concurrent `remoteReadQueue` for non-local reads | Cold BuildBuddy TLS read stalls FSKit XPC queue for all other VFS ops |
-| `com.apple.*` no-op in `setXattr` (never `ENOTSUP`) | Returning `ENOTSUP` triggers XNU `._*` AppleDouble sidecar file explosion |
-| RAII `RpcGuard` with `Drop` | Cancelled Bazel builds permanently leaked `inflight_ros_rpcs` gauge (`166`) |
+| `DirtyStore::Mem` (<=256 KiB, 256 MiB cap) -> APFS spill + startup orphan sweep + bounded FDs | Unbounded RAM OOMs; dead mounts leak `dirty/`; 400+ dirty files hit `EMFILE` (B08, B36, B37) |
+| Monotonic `DirData::by_cookie` + `enumerateDirectory` loop + stack buffer | Concurrent deletion skips entries (B20); >128 entries truncate; 84 KiB heap alloc per callback (C25) |
+| Directory-indexed `BTreeMap` `NegTracker` + $O(1)$ `detach_dir` + validated lookup + dst-before-src rename | Remove+reinsert evicts fresh key (C9); `rmdir` scans 524K under `state.write()` (C10); `retain`/stale-prefix stalls (C11–C12); per-dir HashMap bucket retention (C14); rename spurious eviction (C18); unbounded lookup name (C20) |
+| Tree-scoped `drop_view` + `Weak` metrics listener | Dropping 10-file view scans 1.72M inodes under `state.write()` (C22); reload leaks old `FsCore` (C29) |
+| Per-hit acyclic `NegHit.dep_seqs` + 16-permit `bust_sem` | Batch-wide waits deadlock 30 s on crossed `[X/a, Y/b]` vs `[Y/c, X/d]` batches (C23); 64×4=256 concurrent busts saturate FSKit queue (C24) |
+| `FSItem.tryReclaim(_:)` synchronized with `withPublishedItem` | Concurrent `lookupItem`/`reclaimItem` duplicates wrappers and lets stale reclaims evict live items (C1) |
+| `FSKitHashFix.m` SplitMix64 on macOS 27.0 (`26A*`) `FSFileHandle -hash` | Unmixed sequential handles create $O(N^2)$ linear-probing wall in `FSModuleVolumeFileHandleQueue` (48 ms -> >29 s at 200k churn; 149 ms `listdir` of 15 entries) |
+| Concurrent `remoteReadQueue` + `com.apple.*` no-op + RAII `RpcGuard` | Cold remote reads stall XPC queue; `ENOTSUP` spawns `._*` AppleDouble files; cancels leak `inflight_ros_rpcs` |

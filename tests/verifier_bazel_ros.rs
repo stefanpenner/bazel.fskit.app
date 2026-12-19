@@ -459,3 +459,98 @@ fn ros_initial_output_path_contents_tracks_clean_and_dirty_builds() {
     ros.shutdown();
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn ros_c23_crossed_staging_batches_never_deadlock() {
+    use devfs::ros::RosProxyServer;
+    use std::time::Duration;
+
+    let base = tmp_dir("c23_crossed");
+    let cas_dir = base.join("cas");
+    let mnt_prefix = base.join("mnt");
+    fs::create_dir_all(&mnt_prefix).unwrap();
+
+    let cas = Arc::new(CasStore::open(&cas_dir).unwrap());
+    let blob = cas.put_bytes(b"crossed_payload").unwrap();
+    let core = Arc::new(FsCore::new(Arc::clone(&cas), Arc::new(devfs::tcb::cas::NoopFetcher), 501, 20));
+    let svc = BazelRosService::new(Arc::clone(&core), mnt_prefix.clone());
+    let ros = RosServer::start_service("127.0.0.1:0", svc).unwrap();
+    let proxy = RosProxyServer::start(ros.addr().port(), mnt_prefix.clone()).unwrap();
+    let proxy_uri = format!("http://127.0.0.1:{}", proxy.addr().port());
+
+    let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build().unwrap();
+    rt.block_on(async {
+        let ch = Endpoint::from_shared(proxy_uri.clone()).unwrap().connect().await.unwrap();
+        let mut grpc = Grpc::new(ch.clone());
+        grpc.ready().await.unwrap();
+        let start_resp: StartBuildResponse = grpc.unary(
+            tonic::Request::new(StartBuildRequest {
+                version: 1, output_base_id: "ob_c23".into(), build_id: "b-c23".into(),
+                args: None, output_path_prefix: mnt_prefix.to_string_lossy().into_owned(),
+                output_path_aliases: Default::default(),
+            }),
+            PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StartBuild"),
+            ProstCodec::<StartBuildRequest, StartBuildResponse>::default(),
+        ).await.unwrap().into_inner();
+        let v_root = mnt_prefix.join(&start_resp.output_path_suffix);
+        fs::create_dir_all(&v_root).unwrap();
+        let (vdir, _) = core.lookup(core.root_ino(), start_resp.output_path_suffix.as_bytes()).unwrap();
+
+        // Repeatedly stage crossed pairs [X_i/a, Y_i/b] vs [Y_i/c, X_i/d] concurrently where X_i and Y_i
+        // both have negative entries; any batch-wide wait cycle causes a 30s timeout!
+        for i in 0..32 {
+            let x = format!("X_{i}");
+            let y = format!("Y_{i}");
+            assert!(core.lookup(vdir, x.as_bytes()).is_err());
+            assert!(core.lookup(vdir, y.as_bytes()).is_err());
+
+            let req_a = StageArtifactsRequest {
+                build_id: "b-c23".into(),
+                artifacts: vec![
+                    StageArtifact { path: format!("{x}/a"), locator: Some(blob_to_locator_any(blob)) },
+                    StageArtifact { path: format!("{y}/b"), locator: Some(blob_to_locator_any(blob)) },
+                ],
+            };
+            let req_b = StageArtifactsRequest {
+                build_id: "b-c23".into(),
+                artifacts: vec![
+                    StageArtifact { path: format!("{y}/c"), locator: Some(blob_to_locator_any(blob)) },
+                    StageArtifact { path: format!("{x}/d"), locator: Some(blob_to_locator_any(blob)) },
+                ],
+            };
+            let ch_a = ch.clone();
+            let ch_b = ch.clone();
+            let fut = async move {
+                let fa = tokio::spawn(async move {
+                    let mut g = Grpc::new(ch_a);
+                    g.ready().await.unwrap();
+                    g.unary(
+                        tonic::Request::new(req_a),
+                        PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StageArtifacts"),
+                        ProstCodec::<StageArtifactsRequest, StageArtifactsResponse>::default(),
+                    ).await.unwrap()
+                });
+                let fb = tokio::spawn(async move {
+                    let mut g = Grpc::new(ch_b);
+                    g.ready().await.unwrap();
+                    g.unary(
+                        tonic::Request::new(req_b),
+                        PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StageArtifacts"),
+                        ProstCodec::<StageArtifactsRequest, StageArtifactsResponse>::default(),
+                    ).await.unwrap()
+                });
+                let (ra, rb) = tokio::join!(fa, fb);
+                ra.unwrap();
+                rb.unwrap();
+            };
+            tokio::time::timeout(Duration::from_secs(5), fut)
+                .await
+                .unwrap_or_else(|_| panic!("C23: crossed staging batches deadlocked at iteration {i}!"));
+        }
+    });
+
+    core.check_invariants().unwrap();
+    proxy.shutdown();
+    ros.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}

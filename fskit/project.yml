@@ -51,6 +51,7 @@ targets:
     sources:
       - path: DevFSVolume.swift
       - path: BazelFSExtension.swift
+      - path: FSKitHashFix.m
     entitlements:
       path: BazelFSExtension.entitlements
       properties:
