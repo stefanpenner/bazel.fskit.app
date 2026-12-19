@@ -103,6 +103,7 @@ struct StageArtifactsInternalResponse {
     #[prost(uint64, tag = "2")] epoch: u64,
     #[prost(message, repeated, tag = "3")] neg_hits: Vec<BustHit>,
     #[prost(uint64, repeated, tag = "4")] wait_seqs: Vec<u64>,
+    #[prost(string, tag = "5")] view_name: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -214,6 +215,7 @@ struct OutputBaseState { view_id: ViewId, view_name: String }
 /// Per-build admission state serialized with `bases` under one lifecycle guard (E42/E43).
 struct ActiveBuild {
     view_id: ViewId,
+    view_name: String,
     active_stages: usize,
     closed: bool,
 }
@@ -376,7 +378,7 @@ impl BazelRosService {
         } else {
             None
         };
-        lc.builds.insert(req.build_id, ActiveBuild { view_id, active_stages: 0, closed: false });
+        lc.builds.insert(req.build_id, ActiveBuild { view_id, view_name: view_name.clone(), active_stages: 0, closed: false });
         drop(lc);
         let output_path_suffix = if req.output_path_prefix.is_empty() {
             self.mount_root.join(&view_name).to_string_lossy().into_owned()
@@ -387,14 +389,14 @@ impl BazelRosService {
     }
 
     fn handle_stage_artifacts_internal(&self, req: StageArtifactsRequest) -> RpcResult<StageArtifactsInternalResponse> {
-        let view_id = {
+        let (view_id, view_name) = {
             let (lock, _) = &*self.lifecycle;
             let mut lc = lock.lock().unwrap();
             let b = lc.builds.get_mut(&req.build_id)
                 .filter(|b| !b.closed)
                 .ok_or_else(|| Box::new(Status::failed_precondition("unknown build_id")))?;
             b.active_stages += 1;
-            b.view_id
+            (b.view_id, b.view_name.clone())
         };
         let _active_guard = StageActiveGuard {
             lifecycle: Arc::clone(&self.lifecycle),
@@ -491,6 +493,7 @@ impl BazelRosService {
                 .map(|h| BustHit { seq: h.seq, rel_path: h.rel_path, dep_seqs: h.dep_seqs })
                 .collect(),
             wait_seqs,
+            view_name,
         })
     }
 
@@ -908,12 +911,49 @@ struct RosVfsProxy {
     upstream: tonic::transport::Channel,
     mount_root: PathBuf,
     build_views: Arc<Mutex<HashMap<String, (String, PathBuf)>>>,
+    views_state_path: Option<PathBuf>,
     metrics: Arc<ProxyMetrics>,
     bust_tracker: Arc<BustTracker>,
     bust_sem: Arc<Semaphore>,
 }
 
+fn load_persisted_build_views(state_path: &Path, mount_root: &Path) -> HashMap<String, (String, PathBuf)> {
+    let mut out = HashMap::new();
+    let Ok(text) = std::fs::read_to_string(state_path) else { return out; };
+    for line in text.lines() {
+        let mut parts = line.splitn(3, '\t');
+        let (Some(build_id), Some(ob_id), Some(vr_s)) = (parts.next(), parts.next(), parts.next()) else { continue; };
+        if build_id.is_empty() || ob_id.is_empty() || vr_s.is_empty() { continue; }
+        let vr = PathBuf::from(vr_s);
+        // Prune stale views from prior mounts that no longer exist under mount_root.
+        if vr.starts_with(mount_root) && vr.is_dir() {
+            out.insert(build_id.to_string(), (ob_id.to_string(), vr));
+        }
+    }
+    out
+}
+
 impl RosVfsProxy {
+    fn persist_build_views(&self, bv: &HashMap<String, (String, PathBuf)>) {
+        let Some(ref path) = self.views_state_path else { return; };
+        let mut buf = String::with_capacity(bv.len() * 128);
+        for (bid, (ob, vr)) in bv {
+            let vr_s = vr.to_string_lossy();
+            if !bid.contains('\t') && !bid.contains('\n') && !ob.contains('\t') && !ob.contains('\n') && !vr_s.contains('\n') {
+                buf.push_str(bid);
+                buf.push('\t');
+                buf.push_str(ob);
+                buf.push('\t');
+                buf.push_str(&vr_s);
+                buf.push('\n');
+            }
+        }
+        let tmp = path.with_extension(format!("tsv.tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, buf.as_bytes()).is_ok() {
+            let _ = std::fs::rename(&tmp, path);
+        }
+    }
+
     async fn forward_unary_raw<Req, Resp>(&self, path: &'static str, req: Req) -> RpcResult<tonic::Response<Resp>>
     where
         Req: prost::Message + Default + 'static,
@@ -1013,7 +1053,9 @@ impl UnaryService<CleanRequest> for ProxyCleanSvc {
             guard.finish(err_s.as_deref());
             let resp = res.map_err(|e| *e)?;
             // E44: Prune any build mappings belonging to the cleaned output base.
-            p.build_views.lock().unwrap().retain(|_, (ob, _)| ob != &ob_id);
+            let mut bv = p.build_views.lock().unwrap();
+            bv.retain(|_, (ob, _)| ob != &ob_id);
+            p.persist_build_views(&bv);
             Ok(tonic::Response::new(resp))
         })
     }
@@ -1045,6 +1087,7 @@ impl UnaryService<StartBuildRequest> for ProxyStartBuildSvc {
             let mut bv = p.build_views.lock().unwrap();
             bv.retain(|_, (ob, _)| ob != &ob_id);
             bv.insert(build_id, (ob_id, view_root));
+            p.persist_build_views(&bv);
             Ok(tonic::Response::new(resp))
         })
     }
@@ -1092,9 +1135,14 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
                 // Spawn all per-hit tasks concurrently without a depth barrier (fixes E20),
                 // waiting strictly on each hit's `dep_seqs` before acquiring 1 permit from `bust_sem`.
                 // Missing view_root or failed prerequisite marks `seq` Failed (NEVER false Ok!).
-                let mut failed = false;
+                let mut failed_reason: Option<&'static str> = None;
                 if !inval.is_empty() {
-                    if let Some(view_root) = captured_vr {
+                    // Recover authoritative view_root from extension response even if the host proxy
+                    // restarted mid-build (zero-downtime deploy) or raced FinalizeBuild.
+                    let resolved_vr = captured_vr.or_else(|| {
+                        (!internal.view_name.is_empty()).then(|| p_task.mount_root.join(&internal.view_name))
+                    });
+                    if let Some(view_root) = resolved_vr {
                         let mut handles = Vec::with_capacity(inval.len());
                         for (seq, deps, rel_path) in inval {
                             let bt = Arc::clone(&p_task.bust_tracker);
@@ -1138,16 +1186,18 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
                             }));
                         }
                         for h in handles {
-                            if !h.await.unwrap_or(false) { failed = true; }
+                            if !h.await.unwrap_or(false) {
+                                failed_reason = Some("neg-dentry causal dependency failed or timed out");
+                            }
                         }
                     } else {
                         let assigned_seqs: Vec<u64> = inval.iter().map(|(s, _, _)| *s).collect();
                         p_task.bust_tracker.fail_all(epoch, &assigned_seqs);
-                        failed = true;
+                        failed_reason = Some("missing view_root for neg-dentry bust");
                     }
                 }
-                if failed {
-                    return Err(Box::new(Status::deadline_exceeded("neg-dentry causal dependency failed or timed out")));
+                if let Some(msg) = failed_reason {
+                    return Err(Box::new(Status::deadline_exceeded(msg)));
                 }
                 Ok::<_, Box<Status>>((internal.response.unwrap_or_default(), epoch, wait_seqs))
             });
@@ -1201,7 +1251,9 @@ impl UnaryService<FinalizeBuildRequest> for ProxyFinalizeBuildSvc {
             guard.finish(err_s.as_deref());
             let resp = res.map_err(|e| *e)?;
             // E40: Count finalized build metrics only once when consuming an active mapping (idempotent retry).
-            if p.build_views.lock().unwrap().remove(&build_id).is_some() {
+            let mut bv = p.build_views.lock().unwrap();
+            if bv.remove(&build_id).is_some() {
+                p.persist_build_views(&bv);
                 if ok_build { p.metrics.builds_succeeded.fetch_add(1, Ordering::Relaxed); }
                 else { p.metrics.builds_failed.fetch_add(1, Ordering::Relaxed); }
             }
@@ -1252,6 +1304,7 @@ impl RosProxyServer {
                 upstream: ep.connect_lazy(),
                 mount_root,
                 build_views: Arc::new(Mutex::new(HashMap::new())),
+                views_state_path: None,
                 metrics: Arc::new(ProxyMetrics::new()),
                 bust_tracker: Arc::new(BustTracker::new()),
                 bust_sem: Arc::new(Semaphore::new(16)),
@@ -1322,13 +1375,20 @@ pub fn run_ros_vfs_proxy(
         let ep = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{upstream_port}"))
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
             .tcp_nodelay(true);
+        let views_state_path = cas_root.as_ref().map(|c| c.join("proxy_build_views.tsv"));
+        let initial_views = views_state_path
+            .as_deref()
+            .map(|p| load_persisted_build_views(p, &mount_root))
+            .unwrap_or_default();
         let proxy = RosVfsProxy {
             upstream: ep.connect_lazy(),
             mount_root,
-            build_views: Arc::new(Mutex::new(HashMap::new())),
+            build_views: Arc::new(Mutex::new(initial_views)),
+            views_state_path,
             metrics,
             bust_tracker: Arc::new(BustTracker::new()),
-            bust_sem: Arc::new(Semaphore::new(64)),
+            // C24: Bound concurrent neg-bust syscalls to 16 so XNU vnode-reclaim never thundering-herds.
+            bust_sem: Arc::new(Semaphore::new(16)),
         };
         let listener = TcpListener::bind(format!("127.0.0.1:{listen_port}")).await?;
         Server::builder()

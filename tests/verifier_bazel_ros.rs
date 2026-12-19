@@ -677,3 +677,81 @@ fn m5_t16_t20_t21_bust_tracker_epochs_failure_propagation_and_single_rpc_proxy_l
     ros.shutdown();
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn ros_proxy_restart_mid_build_recovers_view_root_without_deadline_exceeded() {
+    use devfs::ros::RosProxyServer;
+
+    let base = tmp_dir("proxy_restart_mid_build");
+    let cas_dir = base.join("cas");
+    let mnt_prefix = base.join("mnt");
+    fs::create_dir_all(&mnt_prefix).unwrap();
+    let cas = Arc::new(CasStore::open(&cas_dir).unwrap());
+    let core = Arc::new(FsCore::new(Arc::clone(&cas), Arc::new(devfs::tcb::cas::NoopFetcher), 501, 20));
+    let svc = BazelRosService::new(Arc::clone(&core), mnt_prefix.clone());
+    let ros = RosServer::start_service("127.0.0.1:0", svc).unwrap();
+    let proxy1 = RosProxyServer::start(ros.addr().port(), mnt_prefix.clone()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    let blob = BlobId::from_bytes(b"zero-downtime-proxy-restart-payload");
+
+    let view_suffix = rt.block_on(async {
+        let ch1 = Endpoint::from_shared(format!("http://127.0.0.1:{}", proxy1.addr().port())).unwrap().connect().await.unwrap();
+        let mut g1 = Grpc::new(ch1);
+        g1.ready().await.unwrap();
+        let resp: StartBuildResponse = g1
+            .unary(
+                tonic::Request::new(StartBuildRequest {
+                    version: 1,
+                    output_base_id: "ob_restart".into(),
+                    build_id: "mid_build_1".into(),
+                    args: None,
+                    output_path_prefix: mnt_prefix.to_string_lossy().into_owned(),
+                    output_path_aliases: Default::default(),
+                }),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StartBuild"),
+                ProstCodec::<StartBuildRequest, StartBuildResponse>::default(),
+            )
+            .await
+            .unwrap()
+            .into_inner();
+        resp.output_path_suffix
+    });
+
+    // Simulate tracked negative dentry on the live view before host proxy restarts.
+    fs::create_dir_all(mnt_prefix.join(&view_suffix)).unwrap();
+    let (vdir, _) = core.lookup(core.root_ino(), view_suffix.as_bytes()).unwrap();
+    assert!(core.lookup(vdir, b"restarted.o").is_err());
+
+    // Restart the host proxy while Bazel's build_id is still active in the extension!
+    proxy1.shutdown();
+    let proxy2 = RosProxyServer::start(ros.addr().port(), mnt_prefix.clone()).unwrap();
+
+    rt.block_on(async {
+        let ch2 = Endpoint::from_shared(format!("http://127.0.0.1:{}", proxy2.addr().port())).unwrap().connect().await.unwrap();
+        let mut g2 = Grpc::new(ch2);
+        g2.ready().await.unwrap();
+        let resp: StageArtifactsResponse = g2
+            .unary(
+                tonic::Request::new(StageArtifactsRequest {
+                    build_id: "mid_build_1".into(),
+                    artifacts: vec![StageArtifact {
+                        path: "restarted.o".into(),
+                        locator: Some(blob_to_locator_any(blob)),
+                    }],
+                }),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StageArtifacts"),
+                ProstCodec::<StageArtifactsRequest, StageArtifactsResponse>::default(),
+            )
+            .await
+            .expect("StageArtifacts with neg-dentry hit must succeed after mid-build host proxy restart")
+            .into_inner();
+        assert_eq!(resp.responses.len(), 1);
+        assert_eq!(resp.responses[0].status.as_ref().unwrap().code, 0);
+    });
+
+    assert!(core.lookup(vdir, b"restarted.o").is_ok());
+    core.check_invariants().unwrap();
+    proxy2.shutdown();
+    ros.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}
