@@ -338,6 +338,43 @@ impl CasStore {
         Ok(true)
     }
 
+    /// Structurally network-free local-only read (D24): takes NO `Fetcher` and never hashes
+    /// unverified disk files on the caller's thread. Returns `FsError::WouldBlock` if the blob
+    /// is not currently verified in memory or cannot be opened locally.
+    pub fn read_slice_local_only(
+        &self,
+        blob: BlobId,
+        offset: u64,
+        len: usize,
+    ) -> Result<Vec<u8>, FsError> {
+        if offset >= blob.size || len == 0 {
+            return Ok(Vec::new());
+        }
+        if !self.is_verified_in_mem(blob) {
+            return Err(FsError::WouldBlock);
+        }
+        let avail = (blob.size - offset).min(len as u64) as usize;
+        let f = match self.open_cached_blob(blob) {
+            Ok(f) => f,
+            Err(FsError::NotFound) => {
+                self.verified.write().unwrap().remove(&blob);
+                return Err(FsError::WouldBlock);
+            }
+            Err(e) => return Err(e),
+        };
+        self.touch_lru(&blob.hex());
+        let mut out = vec![0u8; avail];
+        let mut done = 0usize;
+        while done < avail {
+            let n = f.read_at(&mut out[done..], offset + done as u64).map_err(io_err)?;
+            if n == 0 {
+                return Err(FsError::IntegrityMismatch);
+            }
+            done += n;
+        }
+        Ok(out)
+    }
+
     pub fn read_slice(
         &self,
         blob: BlobId,
@@ -345,14 +382,14 @@ impl CasStore {
         len: usize,
         fetcher: &dyn Fetcher,
     ) -> Result<Vec<u8>, FsError> {
+        // D25: Short-circuit zero-length and EOF reads BEFORE disk/network hydration!
+        if offset >= blob.size || len == 0 {
+            return Ok(Vec::new());
+        }
         for attempt in 0..2 {
             if !self.contains_verified(blob)? {
                 let fetched = fetcher.fetch(blob)?;
                 self.put_verified(blob, &fetched)?;
-            }
-            if offset >= blob.size || len == 0 {
-                self.touch_lru(&blob.hex());
-                return Ok(Vec::new());
             }
             let avail = (blob.size - offset).min(len as u64) as usize;
             let f = match self.open_cached_blob(blob) {

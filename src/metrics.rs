@@ -126,6 +126,7 @@ pub struct ExtensionMetrics {
     pub vfs_expected_errnos: AtomicU64,
     pub cas_fetch_errors: AtomicU64,
     pub cas_integrity_mismatches: AtomicU64,
+    pub cache_revoke_errors: AtomicU64,
     last_vfs_error: Mutex<String>,
     // 4. Saturation
     pub inflight_vfs_ops: AtomicI64,
@@ -158,6 +159,7 @@ impl ExtensionMetrics {
             vfs_expected_errnos: AtomicU64::new(0),
             cas_fetch_errors: AtomicU64::new(0),
             cas_integrity_mismatches: AtomicU64::new(0),
+            cache_revoke_errors: AtomicU64::new(0),
             last_vfs_error: Mutex::new(String::new()),
             inflight_vfs_ops: AtomicI64::new(0),
             inflight_cas_fetches: AtomicI64::new(0),
@@ -278,6 +280,10 @@ impl ExtensionMetrics {
         let _ = writeln!(out, "# HELP bazelfs_cas_integrity_mismatches_total SHA-256 verification failures (must be 0).");
         let _ = writeln!(out, "# TYPE bazelfs_cas_integrity_mismatches_total counter");
         let _ = writeln!(out, "bazelfs_cas_integrity_mismatches_total {}", self.cas_integrity_mismatches.load(Ordering::Relaxed));
+
+        let _ = writeln!(out, "# HELP bazelfs_cache_revoke_errors_total Failed FSKit setCacheState(.revoke) calls on out-of-band replacement.");
+        let _ = writeln!(out, "# TYPE bazelfs_cache_revoke_errors_total counter");
+        let _ = writeln!(out, "bazelfs_cache_revoke_errors_total {}", self.cache_revoke_errors.load(Ordering::Relaxed));
 
         // --- GOLDEN SIGNAL 4: SATURATION ---
         let _ = writeln!(out, "# HELP bazelfs_inflight_vfs_ops Concurrent VFS operations currently executing.");

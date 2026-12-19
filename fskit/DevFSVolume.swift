@@ -22,6 +22,14 @@ private final class ItemShard: @unchecked Sendable {
     var map: [UInt64: DevFSItem] = [:]
 }
 
+/// Sharded per-inode FIFO gate for async remote hydration (D20/D21/D22/D26).
+/// Entries exist ONLY while an inode has an active async hydration op — zero permanent per-inode memory.
+@available(macOS 27.0, *)
+private final class AsyncInodeShard: @unchecked Sendable {
+    let lock = NSLock()
+    var inFlight: [UInt64: [() -> Void]] = [:]
+}
+
 /// Native macOS 27.0 FSKit V3 Volume adapter over the exact same verified Rust `src/tcb/`.
 /// Implements:
 /// - `FSVolume.Handler` (core VFS operations)
@@ -39,6 +47,8 @@ public final class DevFSVolume: FSVolume,
     public let handle: OpaquePointer
     public let rosPort: UInt16
     private let itemShards: [ItemShard] = (0..<16).map { _ in ItemShard() }
+    private let asyncShards: [AsyncInodeShard] = (0..<16).map { _ in AsyncInodeShard() }
+    private let hydrationSem = DispatchSemaphore(value: 16)
     private let remoteReadQueue = DispatchQueue(
         label: "app.fskit.bazel.remote-read",
         qos: .userInitiated,
@@ -92,6 +102,65 @@ public final class DevFSVolume: FSVolume,
         itemShards[Int(ino & 15)]
     }
 
+    @inline(__always)
+    private func asyncShard(for ino: UInt64) -> AsyncInodeShard {
+        asyncShards[Int(ino & 15)]
+    }
+
+    /// Executes `trySync` synchronously on the caller's XPC thread unless an async hydration op is
+    /// already in flight for `ino` (FIFO ordering) or `trySync` returns `EAGAIN` (needs remote/lock
+    /// hydration). Dispatches `asyncWork` onto `remoteReadQueue` bounded by `hydrationSem` (16 permits).
+    private func runLocalOrHydrate(
+        ino: UInt64,
+        trySync: () -> Bool,
+        asyncWork: @escaping () -> Void
+    ) {
+        let s = asyncShard(for: ino)
+        s.lock.lock()
+        if s.inFlight[ino] != nil {
+            s.inFlight[ino]!.append(asyncWork)
+            s.lock.unlock()
+            return
+        }
+        s.lock.unlock()
+
+        if trySync() {
+            return
+        }
+
+        s.lock.lock()
+        if s.inFlight[ino] != nil {
+            s.inFlight[ino]!.append(asyncWork)
+            s.lock.unlock()
+            return
+        }
+        s.inFlight[ino] = []
+        s.lock.unlock()
+
+        remoteReadQueue.async { [self] in
+            self.drainAsyncQueue(for: ino, firstWork: asyncWork)
+        }
+    }
+
+    private func drainAsyncQueue(for ino: UInt64, firstWork: @escaping () -> Void) {
+        var next: (() -> Void)? = firstWork
+        while let work = next {
+            hydrationSem.wait()
+            work()
+            hydrationSem.signal()
+            let s = asyncShard(for: ino)
+            s.lock.lock()
+            if var queue = s.inFlight[ino], !queue.isEmpty {
+                next = queue.removeFirst()
+                s.inFlight[ino] = queue
+            } else {
+                s.inFlight.removeValue(forKey: ino)
+                next = nil
+            }
+            s.lock.unlock()
+        }
+    }
+
     private func cachedItem(for ino: UInt64) -> DevFSItem? {
         let s = shard(for: ino)
         s.lock.lock()
@@ -108,6 +177,7 @@ public final class DevFSVolume: FSVolume,
                 coherencyType: .noCache,
                 action: .revoke
             ) {
+                devfs_record_revoke_error(handle)
                 devfsLog.warning("setCacheState(.revoke) on replaced ino=\(replacedIno) failed: \(err.localizedDescription, privacy: .public)")
             }
         }
@@ -318,24 +388,47 @@ public final class DevFSVolume: FSVolume,
             return
         }
         let setMode = newAttributes.isValid(.mode)
+        let modeVal = setMode ? newAttributes.mode : 0
         let setSize = newAttributes.isValid(.size)
+        let sizeVal = setSize ? newAttributes.size : 0
         let setMtime = newAttributes.isValid(.modifyTime)
-        var attr = DevFsAttr()
-        let rc = devfs_setattr(
-            handle,
-            di.ino,
-            setMode, setMode ? newAttributes.mode : 0,
-            setSize, setSize ? newAttributes.size : 0,
-            setMtime,
-            setMtime ? UInt32(max(0, newAttributes.modifyTime.tv_sec)) : 0,
-            setMtime ? UInt32(max(0, newAttributes.modifyTime.tv_nsec)) : 0,
-            &attr
+        let mtimeSec = setMtime ? UInt32(max(0, newAttributes.modifyTime.tv_sec)) : 0
+        let mtimeNsec = setMtime ? UInt32(max(0, newAttributes.modifyTime.tv_nsec)) : 0
+        runLocalOrHydrate(
+            ino: di.ino,
+            trySync: {
+                var attr = DevFsAttr()
+                let rc = devfs_setattr_local_only(
+                    handle, di.ino,
+                    setMode, modeVal,
+                    setSize, sizeVal,
+                    setMtime, mtimeSec, mtimeNsec,
+                    &attr
+                )
+                if rc == EAGAIN { return false }
+                if rc != 0 {
+                    reply(nil, Self.posixError(rc))
+                } else {
+                    reply(FSSetAttributesResult(attributes: Self.toFSAttributes(attr), freeSpace: .noUpdate), nil)
+                }
+                return true
+            },
+            asyncWork: { [self, di] in
+                var attr = DevFsAttr()
+                let rc = devfs_setattr(
+                    self.handle, di.ino,
+                    setMode, modeVal,
+                    setSize, sizeVal,
+                    setMtime, mtimeSec, mtimeNsec,
+                    &attr
+                )
+                if rc != 0 {
+                    reply(nil, Self.posixError(rc))
+                } else {
+                    reply(FSSetAttributesResult(attributes: Self.toFSAttributes(attr), freeSpace: .noUpdate), nil)
+                }
+            }
         )
-        if rc != 0 {
-            reply(nil, Self.posixError(rc))
-            return
-        }
-        reply(FSSetAttributesResult(attributes: Self.toFSAttributes(attr), freeSpace: .noUpdate), nil)
     }
 
     public func createItem(
@@ -471,11 +564,10 @@ public final class DevFSVolume: FSVolume,
             return
         }
         var targetAttr = DevFsAttr()
-        let isDir = (devfs_getattr(handle, target.ino, &targetAttr) == 0 && targetAttr.ftype == 2)
         var dirAttr = DevFsAttr()
         let rc = name.data.withUnsafeBytes { raw -> Int32 in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return EINVAL }
-            return devfs_remove(handle, dir.ino, base, raw.count, isDir, &dirAttr)
+            return devfs_remove_expected(handle, dir.ino, base, raw.count, target.ino, &targetAttr, &dirAttr)
         }
         if rc != 0 {
             reply(nil, Self.posixError(rc))
@@ -507,32 +599,47 @@ public final class DevFSVolume: FSVolume,
             reply(nil, Self.posixError(EINVAL))
             return
         }
-        var overAttr = DevFsAttr()
-        let hasOver = (overItem as? DevFSItem).map { devfs_getattr(handle, $0.ino, &overAttr) == 0 } ?? false
+        let hasExpectedDst: Bool
+        let expectedDst: UInt64
+        if let ov = overItem {
+            guard let ovItem = ov as? DevFSItem else {
+                reply(nil, Self.posixError(EINVAL))
+                return
+            }
+            hasExpectedDst = true
+            expectedDst = ovItem.ino
+        } else {
+            hasExpectedDst = false
+            expectedDst = 0
+        }
+        var itemAttr = DevFsAttr()
+        var sAttr = DevFsAttr()
+        var dAttr = DevFsAttr()
+        var hasReplaced = false
+        var replacedAttr = DevFsAttr()
         let rc = sourceName.data.withUnsafeBytes { sRaw -> Int32 in
             destinationName.data.withUnsafeBytes { dRaw -> Int32 in
                 guard let sb = sRaw.bindMemory(to: UInt8.self).baseAddress,
                       let db = dRaw.bindMemory(to: UInt8.self).baseAddress else { return EINVAL }
-                return devfs_rename(handle, sDir.ino, sb, sRaw.count, dDir.ino, db, dRaw.count)
+                return devfs_rename_expected(
+                    handle,
+                    sDir.ino, sb, sRaw.count, di.ino,
+                    dDir.ino, db, dRaw.count, hasExpectedDst, expectedDst,
+                    &itemAttr, &sAttr, &dAttr, &hasReplaced, &replacedAttr
+                )
             }
         }
         if rc != 0 {
             reply(nil, Self.posixError(rc))
             return
         }
-        var itemAttr = DevFsAttr()
-        var sAttr = DevFsAttr()
-        var dAttr = DevFsAttr()
-        _ = devfs_getattr(handle, di.ino, &itemAttr)
-        _ = devfs_getattr(handle, sDir.ino, &sAttr)
-        _ = devfs_getattr(handle, dDir.ino, &dAttr)
         reply(
             FSRenameItemResult(
                 newName: destinationName,
                 renamedItemAttributes: Self.toFSAttributes(itemAttr),
                 sourceDirectoryAttributes: Self.toFSAttributes(sAttr),
                 destinationDirectoryAttributes: Self.toFSAttributes(dAttr),
-                overItemAttributes: hasOver ? Self.toFSAttributes(overAttr) : nil,
+                overItemAttributes: hasReplaced ? Self.toFSAttributes(replacedAttr) : nil,
                 freeSpace: .noUpdate
             ),
             nil
@@ -554,7 +661,71 @@ public final class DevFSVolume: FSVolume,
         }
         var curCookie = cookie.rawValue
         var lastError: Int32 = 0
-        // C25: Stack-allocated 64-entry scratch buffer avoids 84 KiB heap alloc per readdir callback.
+
+        if attributes == nil {
+            // D5/D6/D7: Names-only fast path omits 14-field Attr copies, emits `.`/`..` per FSVolume.h:1009-1017,
+            // and reports the directory's live revision without mixing two revisions into one reply.
+            var firstVerifier: UInt64 = 0
+            withUnsafeTemporaryAllocation(of: DevFsNameEntry.self, capacity: 64) { rawEntries in
+                while true {
+                    var count = 0
+                    var eof = false
+                    var batchVerifier: UInt64 = 1
+                    let rc = devfs_readdir_names(
+                        handle,
+                        dir.ino,
+                        curCookie,
+                        true,
+                        rawEntries.baseAddress,
+                        rawEntries.count,
+                        &count,
+                        &eof,
+                        &batchVerifier
+                    )
+                    if rc != 0 {
+                        lastError = rc
+                        return
+                    }
+                    if firstVerifier == 0 {
+                        firstVerifier = batchVerifier
+                    } else if batchVerifier != firstVerifier {
+                        break
+                    }
+                    if count == 0 {
+                        break
+                    }
+                    var filled = false
+                    for i in 0..<count {
+                        var e = rawEntries[i]
+                        let nameData = withUnsafeBytes(of: &e.name) { Data($0.prefix(Int(e.name_len))) }
+                        let fsName = FSFileName(data: nameData)
+                        let fits = packer.packEntry(
+                            name: fsName,
+                            itemType: Self.toFSItemType(e.ftype),
+                            itemID: FSItem.Identifier(e.ino),
+                            nextCookie: FSDirectoryCookie(e.cookie),
+                            attributes: nil
+                        )
+                        if !fits {
+                            filled = true
+                            break
+                        }
+                        curCookie = e.cookie
+                    }
+                    if filled || eof {
+                        break
+                    }
+                }
+            }
+            if lastError != 0 {
+                reply(nil, Self.posixError(lastError))
+                return
+            }
+            reply(FSEnumerateDirectoryResult(verifier: firstVerifier == 0 ? 1 : firstVerifier), nil)
+            return
+        }
+
+        // Attributes requested: omit `.`/`..` per FSVolume.h:1009-1017 and return full attributes.
         withUnsafeTemporaryAllocation(of: DevFsDirEntry.self, capacity: 64) { rawEntries in
             while true {
                 var count = 0
@@ -580,7 +751,7 @@ public final class DevFSVolume: FSVolume,
                     var e = rawEntries[i]
                     let nameData = withUnsafeBytes(of: &e.name) { Data($0.prefix(Int(e.name_len))) }
                     let fsName = FSFileName(data: nameData)
-                    let entryAttrs = attributes != nil ? Self.toFSAttributes(e.attr) : nil
+                    let entryAttrs = Self.toFSAttributes(e.attr)
                     let fits = packer.packEntry(
                         name: fsName,
                         itemType: Self.toFSItemType(e.attr.ftype),
@@ -619,26 +790,40 @@ public final class DevFSVolume: FSVolume,
             reply(nil, Self.posixError(EINVAL))
             return
         }
-        let execRead = {
-            var actuallyRead = 0
-            var attr = DevFsAttr()
-            let rc: Int32 = buffer.withUnsafeMutableBytes { raw in
-                let cap = min(length, raw.count)
-                let ptr = raw.bindMemory(to: UInt8.self).baseAddress
-                return devfs_read(self.handle, di.ino, UInt64(offset), ptr, cap, &actuallyRead, &attr)
+        let uOffset = UInt64(offset)
+        runLocalOrHydrate(
+            ino: di.ino,
+            trySync: {
+                var actuallyRead = 0
+                var attr = DevFsAttr()
+                let rc: Int32 = buffer.withUnsafeMutableBytes { raw in
+                    let cap = min(length, raw.count)
+                    let ptr = raw.bindMemory(to: UInt8.self).baseAddress
+                    return devfs_read_local_only(handle, di.ino, uOffset, ptr, cap, &actuallyRead, &attr)
+                }
+                if rc == EAGAIN { return false }
+                if rc != 0 {
+                    reply(nil, Self.posixError(rc))
+                } else {
+                    reply(FSReadFileResult(bytesRead: actuallyRead, itemAttributes: Self.toFSAttributes(attr)), nil)
+                }
+                return true
+            },
+            asyncWork: { [self, di, buffer] in
+                var actuallyRead = 0
+                var attr = DevFsAttr()
+                let rc: Int32 = buffer.withUnsafeMutableBytes { raw in
+                    let cap = min(length, raw.count)
+                    let ptr = raw.bindMemory(to: UInt8.self).baseAddress
+                    return devfs_read(self.handle, di.ino, uOffset, ptr, cap, &actuallyRead, &attr)
+                }
+                if rc != 0 {
+                    reply(nil, Self.posixError(rc))
+                } else {
+                    reply(FSReadFileResult(bytesRead: actuallyRead, itemAttributes: Self.toFSAttributes(attr)), nil)
+                }
             }
-            if rc != 0 {
-                reply(nil, Self.posixError(rc))
-                return
-            }
-            reply(FSReadFileResult(bytesRead: actuallyRead, itemAttributes: Self.toFSAttributes(attr)), nil)
-        }
-        if devfs_is_read_local(handle, di.ino) {
-            execRead()
-        } else {
-            // Never block FSKit's XPC queue on remote TLS BuildBuddy fetches; run concurrently!
-            remoteReadQueue.async(execute: execRead)
-        }
+        )
     }
 
     public func write(
@@ -651,23 +836,51 @@ public final class DevFSVolume: FSVolume,
             reply(nil, Self.posixError(EINVAL))
             return
         }
-        var written = 0
-        var attr = DevFsAttr()
-        let rc: Int32 = contents.withUnsafeBytes { raw in
-            let ptr = raw.bindMemory(to: UInt8.self).baseAddress
-            return devfs_write(handle, di.ino, UInt64(offset), ptr, raw.count, &written, &attr)
-        }
-        if rc != 0 {
-            reply(nil, Self.posixError(rc))
-            return
-        }
-        reply(
-            FSWriteFileResult(
-                bytesWritten: written,
-                itemAttributes: Self.toFSAttributes(attr),
-                freeSpace: .noUpdate
-            ),
-            nil
+        let uOffset = UInt64(offset)
+        runLocalOrHydrate(
+            ino: di.ino,
+            trySync: {
+                var written = 0
+                var attr = DevFsAttr()
+                let rc: Int32 = contents.withUnsafeBytes { raw in
+                    let ptr = raw.bindMemory(to: UInt8.self).baseAddress
+                    return devfs_write_local_only(handle, di.ino, uOffset, ptr, raw.count, &written, &attr)
+                }
+                if rc == EAGAIN { return false }
+                if rc != 0 {
+                    reply(nil, Self.posixError(rc))
+                } else {
+                    reply(
+                        FSWriteFileResult(
+                            bytesWritten: written,
+                            itemAttributes: Self.toFSAttributes(attr),
+                            freeSpace: .noUpdate
+                        ),
+                        nil
+                    )
+                }
+                return true
+            },
+            asyncWork: { [self, di, contents] in
+                var written = 0
+                var attr = DevFsAttr()
+                let rc: Int32 = contents.withUnsafeBytes { raw in
+                    let ptr = raw.bindMemory(to: UInt8.self).baseAddress
+                    return devfs_write(self.handle, di.ino, uOffset, ptr, raw.count, &written, &attr)
+                }
+                if rc != 0 {
+                    reply(nil, Self.posixError(rc))
+                } else {
+                    reply(
+                        FSWriteFileResult(
+                            bytesWritten: written,
+                            itemAttributes: Self.toFSAttributes(attr),
+                            freeSpace: .noUpdate
+                        ),
+                        nil
+                    )
+                }
+            }
         )
     }
 

@@ -80,7 +80,7 @@ fi
 echo "==> Verifying codesign & bundle/team identifiers BEFORE touching $APP_DST..."
 codesign --verify --deep --strict "$STAGE_APP"
 STAGE_TEAM="$(codesign -dvv "$STAGE_APP" 2>&1 | awk -F= '/^TeamIdentifier=/{print $2}')"
-STAGE_AUTH="$(codesign -dvv "$STAGE_APP" 2>&1 | awk -F= '/^Authority=/{print $2; exit}')"
+STAGE_AUTH="$(codesign -dvv "$STAGE_APP" 2>&1 | awk -F= '/^Authority=/ && !seen {print $2; seen=1}')"
 STAGE_BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$STAGE_APP/Contents/Info.plist")"
 STAGE_EXT_BID="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$STAGE_APP/Contents/Extensions/BazelFSExtension.appex/Contents/Info.plist")"
 
@@ -93,7 +93,7 @@ if [[ "$STAGE_BID" != "$EXPECTED_BUNDLE_ID" || "$STAGE_EXT_BID" != "$EXPECTED_EX
   exit 1
 fi
 if [[ -d "$APP_DST" ]]; then
-  PREV_AUTH="$(codesign -dvv "$APP_DST" 2>&1 | awk -F= '/^Authority=/{print $2; exit}' || true)"
+  PREV_AUTH="$(codesign -dvv "$APP_DST" 2>&1 | awk -F= '/^Authority=/ && !seen {print $2; seen=1}' || true)"
   if [[ -n "$PREV_AUTH" && "$PREV_AUTH" != "$STAGE_AUTH" && "${DEVFS_ALLOW_CERT_SWITCH:-0}" != "1" ]]; then
     echo "ERROR: Signing Authority changed ('$PREV_AUTH' -> '$STAGE_AUTH')." >&2
     echo "       Switching certs invalidates macOS FSKit approval. Set DEVFS_ALLOW_CERT_SWITCH=1 to override." >&2
@@ -102,10 +102,6 @@ if [[ -d "$APP_DST" ]]; then
 fi
 
 LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Frameworks/LaunchServices.framework/Support/lsregister"
-# Unregister xcodebuild's DerivedData staging copy BEFORE rsync/rm so LaunchServices & fskit_agent
-# never see a dangling bookmark ("could not resolve URL while initializing a bundle record!").
-"$LSREGISTER" -u "$STAGE_APP/Contents/Extensions/BazelFSExtension.appex" 2>/dev/null || true
-"$LSREGISTER" -u "$STAGE_APP" 2>/dev/null || true
 
 DEPLOY_START_EPOCH="$(date +%s)"
 echo "==> Updating $APP_DST in place (preserving bundle identity & fskitd approval)..."
@@ -113,9 +109,11 @@ mkdir -p "$APP_DST"
 rsync -a --delete "$STAGE_APP/" "$APP_DST/"
 codesign --verify --deep --strict "$APP_DST"
 
-# Remove staged duplicate so LaunchServices/fskitd only sees /Applications/bazel.fskit.app
+# Register /Applications/bazel.fskit.app recursively (-R -trusted) BEFORE unregistering/removing
+# the DerivedData staging copy so fskit_agent never sees 0 registered copies of BazelFSExtension.appex.
+"$LSREGISTER" -f -R -trusted "$APP_DST" 2>/dev/null || true
+"$LSREGISTER" -u "$STAGE_APP" 2>/dev/null || true
 rm -rf "$STAGE_APP"
-"$LSREGISTER" -f "$APP_DST" 2>/dev/null || true
 
 echo "==> Restarting LaunchAgent gui/$(id -u)/app.fskit.bazel..."
 launchctl kickstart -k "gui/$(id -u)/app.fskit.bazel" || open "$APP_DST"

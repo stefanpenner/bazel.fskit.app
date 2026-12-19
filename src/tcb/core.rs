@@ -21,7 +21,7 @@ const ROOT_VIEW: ViewId = 0;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FsError {
     NotFound, AlreadyExists, NotDir, IsDir, NotEmpty, ReadOnly, CrossDevice,
-    InvalidInput, PermissionDenied, Stale, NotSupported, IntegrityMismatch, Io(String),
+    InvalidInput, PermissionDenied, Stale, NotSupported, WouldBlock, IntegrityMismatch, Io(String),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -52,6 +52,20 @@ pub struct SetAttr {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DirListEntry { pub name: Vec<u8>, pub ino: InodeId, pub cookie: u64, pub attr: Attr }
+
+/// Lightweight directory entry for names-only enumeration (`attributes == nil`),
+/// avoiding full 14-field `Attr` construction and sharing `Arc<[u8]>` names (D5/D7).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DirNameEntry { pub name: Arc<[u8]>, pub ino: InodeId, pub ftype: FileType, pub cookie: u64 }
+
+/// Atomic attribute snapshot returned by `rename_expected` under the single mutation lock (C26/D15-D16).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RenameAttrs {
+    pub item: Attr,
+    pub src_dir: Attr,
+    pub dst_dir: Attr,
+    pub replaced: Option<Attr>,
+}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PathStat {
@@ -834,13 +848,35 @@ impl FsCore {
         Ok((bytes, offset.saturating_add(len_read) >= attr.size, attr))
     }
 
-    /// Centralized per-inode CoW materializer (B01, B02, B09): acquires `write_lock` outside `State` lock.
-    /// Small dirty files (<=256 KiB) stay in RAM within global 256 MiB cap; larger/excess spill to APFS.
+    /// Structurally network-free local-only read (C27/D24): never invokes `Fetcher` and never
+    /// hashes unverified disk blobs. Returns `FsError::WouldBlock` if remote/disk hydration is needed.
+    pub fn read_local_only(&self, ino: InodeId, offset: u64, len: usize) -> Result<(Vec<u8>, bool, Attr), FsError> {
+        let (snap, attr) = {
+            let st = self.state.read().unwrap();
+            let n = st.require_live(ino)?;
+            let InodeKind::File { state, .. } = &n.kind else { return Err(FsError::IsDir); };
+            (state.clone(), n.attr())
+        };
+        let bytes = match snap {
+            FileState::Immutable(blob) => self.cas.read_slice_local_only(blob, offset, len)?,
+            FileState::Dirty { backing, size } => backing.pread(offset, len, size)?,
+        };
+        let len_read = bytes.len() as u64;
+        Ok((bytes, offset.saturating_add(len_read) >= attr.size, attr))
+    }
+
+    /// Centralized per-inode CoW materializer (B01, B02, B09, C27/D19-D23):
+    /// - Acquires `write_lock` outside `State` lock (`try_lock` when `local_only` so XPC never stalls on TLS).
+    /// - Skips fetching source bytes when `full_overwrite_at_zero` covers the entire immutable blob (D23).
+    /// - Small dirty files (<=256 KiB) stay in RAM within global 256 MiB cap; larger/excess spill to APFS.
+    #[allow(clippy::too_many_arguments)]
     fn with_dirty_file<R>(
         &self,
         ino: InodeId,
         target_end: u64,
         copy_prefix_limit: Option<u64>,
+        full_overwrite_at_zero: bool,
+        local_only: bool,
         f: impl FnOnce(&Backing, u64) -> Result<(u64, R), FsError>,
         meta_update: impl FnOnce(&mut Inode),
     ) -> Result<(R, Attr), FsError> {
@@ -863,7 +899,15 @@ impl FsCore {
                 }
             }
         };
-        let _wl = wlock.lock().unwrap(); // Serializes CoW + mutations per inode (B02)
+        let _wl = if local_only {
+            match wlock.try_lock() {
+                Ok(g) => g,
+                Err(std::sync::TryLockError::WouldBlock) => return Err(FsError::WouldBlock),
+                Err(std::sync::TryLockError::Poisoned(e)) => e.into_inner(),
+            }
+        } else {
+            wlock.lock().unwrap()
+        };
 
         let cur = {
             let st = self.state.read().unwrap();
@@ -896,7 +940,22 @@ impl FsCore {
                 }
             }
             FileState::Immutable(blob) => {
-                let copy_len = copy_prefix_limit.map(|lim| lim.min(blob.size)).unwrap_or(blob.size);
+                // D23: Full overwrite from offset 0 (>= old blob size) needs 0 source bytes!
+                let copy_len = if full_overwrite_at_zero && target_end >= blob.size {
+                    0
+                } else {
+                    copy_prefix_limit.map(|lim| lim.min(blob.size)).unwrap_or(blob.size)
+                };
+                // Fetch/verify prefix BEFORE allocating backing so WouldBlock leaves zero side effects.
+                let prefix = if copy_len > 0 {
+                    if local_only {
+                        Some(self.cas.read_slice_local_only(blob, 0, copy_len as usize)?)
+                    } else {
+                        Some(self.cas.read_slice(blob, 0, copy_len as usize, self.fetcher.as_ref())?)
+                    }
+                } else {
+                    None
+                };
                 let final_est = target_end.max(copy_len);
                 let fits_ram = final_est <= INLINE_DIRTY_LIMIT
                     && self.dirty_budget.mem_bytes().saturating_add(final_est) <= MAX_TOTAL_DIRTY_MEM;
@@ -909,9 +968,8 @@ impl FsCore {
                         Arc::clone(&self.dirty_budget),
                     )?)
                 };
-                if copy_len > 0 {
-                    let prefix = self.cas.read_slice(blob, 0, copy_len as usize, self.fetcher.as_ref())?;
-                    backing.write_all(&prefix)?;
+                if let Some(bytes) = prefix {
+                    backing.write_all(&bytes)?;
                 }
                 (backing, blob.size, true)
             }
@@ -931,10 +989,20 @@ impl FsCore {
     }
 
     pub fn write(&self, ino: InodeId, offset: u64, data: &[u8]) -> Result<(usize, Attr), FsError> {
+        self.write_inner(ino, offset, data, false)
+    }
+
+    /// Structurally network-free local-only write (C27): returns `WouldBlock` if remote CoW hydration
+    /// is needed or if another worker currently holds the per-inode `write_lock`.
+    pub fn write_local_only(&self, ino: InodeId, offset: u64, data: &[u8]) -> Result<(usize, Attr), FsError> {
+        self.write_inner(ino, offset, data, true)
+    }
+
+    fn write_inner(&self, ino: InodeId, offset: u64, data: &[u8], local_only: bool) -> Result<(usize, Attr), FsError> {
         let end = offset.checked_add(data.len() as u64).ok_or(FsError::InvalidInput)?;
         if end > MAX_FILE_SIZE { return Err(FsError::InvalidInput); }
         self.with_dirty_file(
-            ino, end, None,
+            ino, end, None, offset == 0, local_only,
             |backing, old_size| {
                 let n = if data.is_empty() { 0 } else { backing.pwrite(offset, data)? };
                 Ok((old_size.max(offset + n as u64), n))
@@ -944,13 +1012,23 @@ impl FsCore {
     }
 
     pub fn setattr(&self, ino: InodeId, set: SetAttr) -> Result<Attr, FsError> {
+        self.setattr_inner(ino, set, false)
+    }
+
+    /// Structurally network-free local-only `setattr` (C27/D22-D23): `truncate(0)` and metadata-only
+    /// updates complete immediately; non-zero resize on an unhydrated immutable file returns `WouldBlock`.
+    pub fn setattr_local_only(&self, ino: InodeId, set: SetAttr) -> Result<Attr, FsError> {
+        self.setattr_inner(ino, set, true)
+    }
+
+    fn setattr_inner(&self, ino: InodeId, set: SetAttr, local_only: bool) -> Result<Attr, FsError> {
         if let Some(new_size) = set.size {
             if new_size > MAX_FILE_SIZE { return Err(FsError::InvalidInput); }
             let is_file = matches!(self.state.read().unwrap().require_live(ino)?.kind, InodeKind::File { .. });
             if is_file {
                 // Fast path: truncate(0) passes copy_prefix_limit = Some(0) -> ZERO upstream fetch!
                 let ((), attr) = self.with_dirty_file(
-                    ino, new_size, Some(new_size),
+                    ino, new_size, Some(new_size), false, local_only,
                     |backing, _| { backing.set_len(new_size)?; Ok((new_size, ())) },
                     |node| apply_meta_attrs(node, &set, true),
                 )?;
@@ -1022,6 +1100,50 @@ impl FsCore {
         Ok(st.attach_child(Some(&self.neg_entries), dir_ino, name, child, false, now))
     }
 
+    /// Identity-validated atomic remove/rmdir (C26/D14): verifies `cino == expected_ino` and derives
+    /// file-vs-dir type under the single mutation write lock, returning `(removed_attr, parent_attr, was_dir)`.
+    pub fn remove_expected(
+        &self,
+        dir_ino: InodeId,
+        name: &[u8],
+        expected_ino: Option<InodeId>,
+    ) -> Result<(Attr, Attr, bool), FsError> {
+        validate_component(name)?;
+        let (detached_neg, removed_node, target_attr, parent_attr, was_dir) = {
+            let mut st = self.state.write().unwrap();
+            let (view_id, d) = st.require_writable_dir(dir_ino)?;
+            let cino = d.entries.get(name).ok_or(FsError::NotFound)?.0;
+            if let Some(exp) = expected_ino
+                && cino != exp
+            {
+                return Err(FsError::Stale);
+            }
+            let target = st.require_live(cino)?;
+            let target_attr = target.attr();
+            let was_dir = match &target.kind {
+                InodeKind::Dir(cd) if !cd.entries.is_empty() => return Err(FsError::NotEmpty),
+                InodeKind::Dir(_) => true,
+                _ => false,
+            };
+            let parent = st.inodes.get_mut(&dir_ino).unwrap();
+            if let InodeKind::Dir(d) = &mut parent.kind { d.remove(name); }
+            if was_dir { parent.nlink = parent.nlink.saturating_sub(1); }
+            parent.touch_data(TimeSpec::now());
+            let parent_attr = parent.attr();
+            st.mark_view_mutated(view_id);
+            let detached_neg = {
+                let mut neg = self.neg_entries.lock().unwrap();
+                let det = if was_dir { neg.detach_dir(cino) } else { None };
+                neg.insert(dir_ino, name);
+                det
+            };
+            (detached_neg, st.inodes.remove(&cino), target_attr, parent_attr, was_dir)
+        };
+        self.purge_detached_neg_dir(detached_neg);
+        drop(removed_node);
+        Ok((target_attr, parent_attr, was_dir))
+    }
+
     pub fn remove(&self, dir_ino: InodeId, name: &[u8]) -> Result<Attr, FsError> {
         validate_component(name)?;
         let (removed, attr) = {
@@ -1073,34 +1195,66 @@ impl FsCore {
     }
 
     pub fn rename(&self, from_dir: InodeId, from_name: &[u8], to_dir: InodeId, to_name: &[u8]) -> Result<(), FsError> {
+        self.rename_expected(from_dir, from_name, None, to_dir, to_name, None).map(|_| ())
+    }
+
+    /// Identity-validated atomic rename returning final attributes in one lock (C26/D15-D16).
+    /// - `expected_src`: if `Some(id)`, rejects stale rename if `from_dir/from_name` is no longer `id`.
+    /// - `expected_dst`: if `Some(opt_id)`, rejects stale rename if `to_dir/to_name` does not match `opt_id`.
+    pub fn rename_expected(
+        &self,
+        from_dir: InodeId,
+        from_name: &[u8],
+        expected_src: Option<InodeId>,
+        to_dir: InodeId,
+        to_name: &[u8],
+        expected_dst: Option<Option<InodeId>>,
+    ) -> Result<RenameAttrs, FsError> {
         validate_component(from_name)?;
         validate_component(to_name)?;
-        let (replaced, detached_neg) = {
+        let (attrs, replaced, detached_neg) = {
             let mut st = self.state.write().unwrap();
             let (fvid, fd) = st.require_writable_dir(from_dir)?;
             let src_ino = fd.entries.get(from_name).ok_or(FsError::NotFound)?.0;
+            if let Some(exp_src) = expected_src
+                && src_ino != exp_src
+            {
+                return Err(FsError::Stale);
+            }
             let (tvid, td) = st.require_writable_dir(to_dir)?;
             if fvid != tvid { return Err(FsError::CrossDevice); } // B25
             let dst_opt = td.entries.get(to_name).map(|&(i, _)| i);
-            if from_dir == to_dir && from_name == to_name { return Ok(()); }
+            if (from_dir == to_dir && from_name == to_name) || dst_opt == Some(src_ino) {
+                let item = st.require_live(src_ino)?.attr();
+                let s_attr = st.require_live(from_dir)?.attr();
+                let d_attr = st.require_live(to_dir)?.attr();
+                return Ok(RenameAttrs { item, src_dir: s_attr, dst_dir: d_attr, replaced: None });
+            }
+            if let Some(exp_dst) = expected_dst
+                && dst_opt != exp_dst
+            {
+                return Err(FsError::Stale);
+            }
             let src_is_dir = matches!(st.require_live(src_ino)?.kind, InodeKind::Dir(_));
             if src_is_dir && st.is_ancestor(src_ino, to_dir) { return Err(FsError::InvalidInput); } // B26
             let mut dst_is_dir = false;
+            let mut replaced_attr = None;
             if let Some(dst_ino) = dst_opt {
-                if dst_ino == src_ino { return Ok(()); }
-                match &st.require_live(dst_ino)?.kind {
+                let dnode = st.require_live(dst_ino)?;
+                match &dnode.kind {
                     InodeKind::Dir(_) if !src_is_dir => return Err(FsError::IsDir),
                     InodeKind::Dir(dd) if !dd.entries.is_empty() => return Err(FsError::NotEmpty),
                     InodeKind::Dir(_) => dst_is_dir = true,
                     _ if src_is_dir => return Err(FsError::NotDir),
                     _ => {}
                 }
+                replaced_attr = Some(dnode.attr());
             }
             let now = TimeSpec::now();
             let fnode = st.inodes.get_mut(&from_dir).unwrap();
             if let InodeKind::Dir(d) = &mut fnode.kind { d.remove(from_name); }
             if src_is_dir && from_dir != to_dir { fnode.nlink = fnode.nlink.saturating_sub(1); }
-            fnode.touch_data(now);
+            if from_dir != to_dir { fnode.touch_data(now); }
 
             let removed_dst = dst_opt.and_then(|dst_ino| {
                 let tnode = st.inodes.get_mut(&to_dir).unwrap();
@@ -1134,11 +1288,15 @@ impl FsCore {
                 neg.insert(from_dir, from_name);
                 det
             };
-            (removed_dst, detached_neg)
+            // Capture final surviving attributes AFTER the complete mutation (D16).
+            let item = st.require_live(src_ino)?.attr();
+            let s_attr = st.require_live(from_dir)?.attr();
+            let d_attr = if from_dir == to_dir { s_attr } else { st.require_live(to_dir)?.attr() };
+            (RenameAttrs { item, src_dir: s_attr, dst_dir: d_attr, replaced: replaced_attr }, removed_dst, detached_neg)
         };
         self.purge_detached_neg_dir(detached_neg);
         drop(replaced);
-        Ok(())
+        Ok(attrs)
     }
 
     pub fn readdir(&self, dir_ino: InodeId, cookie: u64, max_entries: usize) -> Result<(Vec<DirListEntry>, bool, Attr), FsError> {
@@ -1154,6 +1312,54 @@ impl FsCore {
             out.push(DirListEntry { name: name.to_vec(), ino: cino, cookie: c, attr: cattr });
         }
         Ok((out, iter.next().is_none(), dir.attr()))
+    }
+
+    /// Names-only bounded directory snapshot (`attributes == nil`), avoiding full `Attr` construction
+    /// and emitting synthetic `.` (cookie 1) and `..` (cookie 2) when `include_dots` is true (D5/D7).
+    /// Real entries shift by `+2` when `include_dots` is true so B20 monotonic continuation is exact.
+    pub fn readdir_names(
+        &self,
+        dir_ino: InodeId,
+        cookie: u64,
+        max_entries: usize,
+        include_dots: bool,
+    ) -> Result<(Vec<DirNameEntry>, bool, u64), FsError> {
+        let st = self.state.read().unwrap();
+        let dir = st.require_live(dir_ino)?;
+        let InodeKind::Dir(d) = &dir.kind else { return Err(FsError::NotDir); };
+        let mut out = Vec::with_capacity(max_entries.min(d.by_cookie.len() + 2));
+        if include_dots {
+            if cookie < 1 && out.len() < max_entries {
+                out.push(DirNameEntry { name: Arc::from(&b"."[..]), ino: dir_ino, ftype: FileType::Dir, cookie: 1 });
+            }
+            if cookie < 2 && out.len() < max_entries {
+                out.push(DirNameEntry { name: Arc::from(&b".."[..]), ino: d.parent, ftype: FileType::Dir, cookie: 2 });
+            }
+        }
+        let cookie_shift = if include_dots { 2u64 } else { 0u64 };
+        let raw_cookie = cookie.saturating_sub(cookie_shift);
+        let mut iter = d.by_cookie.range((Bound::Excluded(raw_cookie), Bound::Unbounded));
+        while out.len() < max_entries {
+            let Some((&c, name)) = iter.next() else { break; };
+            let cino = d.entries[name].0;
+            let ftype = match &st.require_live(cino)?.kind {
+                InodeKind::Dir(_) => FileType::Dir,
+                InodeKind::File { .. } => FileType::Reg,
+                InodeKind::Symlink { .. } => FileType::Symlink,
+            };
+            out.push(DirNameEntry {
+                name: Arc::clone(name),
+                ino: cino,
+                ftype,
+                cookie: c.saturating_add(cookie_shift),
+            });
+        }
+        let eof = if include_dots && out.last().is_some_and(|e| e.cookie < 2) {
+            false
+        } else {
+            iter.next().is_none()
+        };
+        Ok((out, eof, dir.rev.max(1)))
     }
 
     /// Mechanical structural invariant checker (L2).

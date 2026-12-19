@@ -73,6 +73,15 @@ pub struct DevFsDirEntry {
     pub name: [u8; 256],
 }
 
+#[repr(C)]
+pub struct DevFsNameEntry {
+    pub cookie: u64,
+    pub ino: u64,
+    pub ftype: u32,
+    pub name_len: u32,
+    pub name: [u8; 256],
+}
+
 fn to_c_attr(a: Attr) -> DevFsAttr {
     DevFsAttr {
         ino: a.ino,
@@ -95,6 +104,7 @@ fn to_errno(e: FsError) -> i32 {
         FsError::IsDir => 21,
         FsError::InvalidInput => 22,
         FsError::ReadOnly => 30,
+        FsError::WouldBlock => 35, // EAGAIN on macOS
         FsError::NotSupported => 45,
         FsError::NotEmpty => 66,
         FsError::Stale => 70,
@@ -272,6 +282,45 @@ pub unsafe extern "C" fn devfs_setattr(
     })
 }
 
+/// Structurally network-free local-only `setattr` (returns `EAGAIN` = 35 if hydration/lock is needed).
+///
+/// # Safety
+/// `h` must be a live handle and `out_attr`, if non-null, must be valid for writes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn devfs_setattr_local_only(
+    h: *const DevFsHandle, ino: u64,
+    set_mode: bool, mode: u32,
+    set_size: bool, size: u64,
+    set_mtime: bool, mtime_sec: u32, mtime_nsec: u32,
+    out_attr: *mut DevFsAttr,
+) -> i32 {
+    if h.is_null() { return 22; }
+    let handle = unsafe { &*h };
+    let sa = SetAttr {
+        mode: set_mode.then_some(mode),
+        size: set_size.then_some(size),
+        atime: None,
+        mtime: set_mtime.then_some(TimeSpec { sec: mtime_sec, nsec: mtime_nsec }),
+    };
+    let t0 = handle.metrics.begin_vfs();
+    match handle.core.setattr_local_only(ino, sa) {
+        Ok(a) => {
+            unsafe { write_attr(out_attr, a) };
+            handle.metrics.end_vfs(2, t0, 0);
+            0
+        }
+        Err(FsError::WouldBlock) => {
+            handle.metrics.inflight_vfs_ops.fetch_sub(1, Ordering::Relaxed);
+            35
+        }
+        Err(e) => {
+            let rc = to_errno(e);
+            handle.metrics.end_vfs(2, t0, rc);
+            rc
+        }
+    }
+}
+
 /// Looks up `name[..name_len]` inside `dir_ino`.
 ///
 /// # Safety
@@ -384,6 +433,33 @@ pub unsafe extern "C" fn devfs_remove(
     })
 }
 
+/// Identity-validated atomic remove/rmdir returning both target & parent attrs in one lock (C26/D14).
+///
+/// # Safety
+/// `h` must be live, `name` valid for `name_len` bytes, and `out_target_attr`/`out_dir_attr` writable.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn devfs_remove_expected(
+    h: *const DevFsHandle, dir_ino: u64, name: *const u8, name_len: usize, expected_ino: u64,
+    out_target_attr: *mut DevFsAttr, out_dir_attr: *mut DevFsAttr,
+) -> i32 {
+    if h.is_null() || name.is_null() || out_target_attr.is_null() || out_dir_attr.is_null() { return 22; }
+    let (handle, name_b) = (unsafe { &*h }, unsafe { slice::from_raw_parts(name, name_len) });
+    let exp = (expected_ino != 0).then_some(expected_ino);
+    let t0 = handle.metrics.begin_vfs();
+    match handle.core.remove_expected(dir_ino, name_b, exp) {
+        Ok((t_attr, d_attr, was_dir)) => {
+            unsafe { write_attr(out_target_attr, t_attr); write_attr(out_dir_attr, d_attr); }
+            handle.metrics.end_vfs(if was_dir { 13 } else { 7 }, t0, 0);
+            0
+        }
+        Err(e) => {
+            let rc = to_errno(e);
+            handle.metrics.end_vfs(7, t0, rc);
+            rc
+        }
+    }
+}
+
 /// Atomically renames an entry within the same view.
 ///
 /// # Safety
@@ -398,6 +474,51 @@ pub unsafe extern "C" fn devfs_rename(
     let handle = unsafe { &*h };
     let (fn_b, tn_b) = (unsafe { slice::from_raw_parts(from_name, from_len) }, unsafe { slice::from_raw_parts(to_name, to_len) });
     record_vfs(handle, 8, || handle.core.rename(from_dir, fn_b, to_dir, tn_b).map_or_else(to_errno, |()| 0))
+}
+
+/// Identity-validated atomic rename returning all final attrs + explicit replacement flag in one lock (C26/D15-D18).
+///
+/// # Safety
+/// `h` must be live, name buffers valid for their lengths, and all output pointers writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn devfs_rename_expected(
+    h: *const DevFsHandle,
+    from_dir: u64, from_name: *const u8, from_len: usize, expected_src: u64,
+    to_dir: u64, to_name: *const u8, to_len: usize, has_expected_dst: bool, expected_dst: u64,
+    out_item_attr: *mut DevFsAttr, out_src_dir_attr: *mut DevFsAttr, out_dst_dir_attr: *mut DevFsAttr,
+    out_has_replaced: *mut bool, out_replaced_attr: *mut DevFsAttr,
+) -> i32 {
+    if h.is_null() || from_name.is_null() || to_name.is_null()
+        || out_item_attr.is_null() || out_src_dir_attr.is_null()
+        || out_dst_dir_attr.is_null() || out_has_replaced.is_null() || out_replaced_attr.is_null()
+    {
+        return 22;
+    }
+    let handle = unsafe { &*h };
+    let (fn_b, tn_b) = (
+        unsafe { slice::from_raw_parts(from_name, from_len) },
+        unsafe { slice::from_raw_parts(to_name, to_len) },
+    );
+    let exp_src = (expected_src != 0).then_some(expected_src);
+    let exp_dst = Some(if has_expected_dst && expected_dst != 0 { Some(expected_dst) } else { None });
+    record_vfs(handle, 8, || match handle.core.rename_expected(from_dir, fn_b, exp_src, to_dir, tn_b, exp_dst) {
+        Ok(res) => {
+            unsafe {
+                write_attr(out_item_attr, res.item);
+                write_attr(out_src_dir_attr, res.src_dir);
+                write_attr(out_dst_dir_attr, res.dst_dir);
+                if let Some(repl) = res.replaced {
+                    *out_has_replaced = true;
+                    write_attr(out_replaced_attr, repl);
+                } else {
+                    *out_has_replaced = false;
+                }
+            }
+            0
+        }
+        Err(e) => to_errno(e),
+    })
 }
 
 /// Reads up to `len` bytes from `ino` at `offset` into `buf`.
@@ -430,6 +551,43 @@ pub unsafe extern "C" fn devfs_read(
     })
 }
 
+/// Structurally network-free local-only read (returns `EAGAIN` = 35 if hydration is needed, C27/D24).
+///
+/// # Safety
+/// `h` must be live, `buf` writable for `len` bytes when `len > 0`, `out_read` writable, and `out_attr` writable if non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn devfs_read_local_only(
+    h: *const DevFsHandle, ino: u64, offset: u64, buf: *mut u8, len: usize,
+    out_read: *mut usize, out_attr: *mut DevFsAttr,
+) -> i32 {
+    if h.is_null() || out_read.is_null() { return 22; }
+    let handle = unsafe { &*h };
+    let t0 = handle.metrics.begin_vfs();
+    match handle.core.read_local_only(ino, offset, len) {
+        Ok((bytes, _, a)) => {
+            let n = bytes.len().min(len);
+            if n > 0 && !buf.is_null() { unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), buf, n) }; }
+            unsafe { *out_read = n; write_attr(out_attr, a); }
+            handle.metrics.vfs_bytes_read.fetch_add(n as u64, Ordering::Relaxed);
+            handle.metrics.cas_reads_local.fetch_add(1, Ordering::Relaxed);
+            handle.metrics.end_vfs(9, t0, 0);
+            0
+        }
+        Err(FsError::WouldBlock) => {
+            handle.metrics.inflight_vfs_ops.fetch_sub(1, Ordering::Relaxed);
+            35
+        }
+        Err(e) => {
+            if matches!(e, FsError::IntegrityMismatch) {
+                handle.metrics.cas_integrity_mismatches.fetch_add(1, Ordering::Relaxed);
+            }
+            let rc = to_errno(e);
+            handle.metrics.end_vfs(9, t0, rc);
+            rc
+        }
+    }
+}
+
 /// Writes `len` bytes from `buf` into `ino` at `offset` (triggering CoW on immutable files).
 ///
 /// # Safety
@@ -450,6 +608,38 @@ pub unsafe extern "C" fn devfs_write(
         }
         Err(e) => to_errno(e),
     })
+}
+
+/// Structurally network-free local-only write (returns `EAGAIN` = 35 if CoW hydration/lock is needed, C27).
+///
+/// # Safety
+/// `h` must be live, `buf` readable for `len` bytes when `len > 0`, `out_written` writable, and `out_attr` writable if non-null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn devfs_write_local_only(
+    h: *const DevFsHandle, ino: u64, offset: u64, buf: *const u8, len: usize,
+    out_written: *mut usize, out_attr: *mut DevFsAttr,
+) -> i32 {
+    if h.is_null() || out_written.is_null() { return 22; }
+    let handle = unsafe { &*h };
+    let data = if len == 0 || buf.is_null() { &[] } else { unsafe { slice::from_raw_parts(buf, len) } };
+    let t0 = handle.metrics.begin_vfs();
+    match handle.core.write_local_only(ino, offset, data) {
+        Ok((n, a)) => {
+            unsafe { *out_written = n; write_attr(out_attr, a); }
+            handle.metrics.vfs_bytes_written.fetch_add(n as u64, Ordering::Relaxed);
+            handle.metrics.end_vfs(10, t0, 0);
+            0
+        }
+        Err(FsError::WouldBlock) => {
+            handle.metrics.inflight_vfs_ops.fetch_sub(1, Ordering::Relaxed);
+            35
+        }
+        Err(e) => {
+            let rc = to_errno(e);
+            handle.metrics.end_vfs(10, t0, rc);
+            rc
+        }
+    }
 }
 
 /// Lists up to `max_entries` directory entries starting strictly after `cookie`.
@@ -480,6 +670,54 @@ pub unsafe extern "C" fn devfs_readdir(
         }
         Err(e) => to_errno(e),
     })
+}
+
+/// Names-only bounded directory enumeration (`attributes == nil`), emitting `.` and `..` when `include_dots`
+/// is true and returning the directory's live revision as `out_verifier` (D5/D7).
+///
+/// # Safety
+/// `h` must be live, `out_entries` writable for `max_entries` elements, and `out_count`/`out_eof`/`out_verifier` writable.
+#[unsafe(no_mangle)]
+#[allow(clippy::too_many_arguments)]
+pub unsafe extern "C" fn devfs_readdir_names(
+    h: *const DevFsHandle, dir_ino: u64, cookie: u64, include_dots: bool,
+    out_entries: *mut DevFsNameEntry, max_entries: usize,
+    out_count: *mut usize, out_eof: *mut bool, out_verifier: *mut u64,
+) -> i32 {
+    if h.is_null() || out_entries.is_null() || out_count.is_null() || out_eof.is_null() { return 22; }
+    let handle = unsafe { &*h };
+    record_vfs(handle, 11, || match handle.core.readdir_names(dir_ino, cookie, max_entries, include_dots) {
+        Ok((entries, eof, rev)) => {
+            let slice = unsafe { slice::from_raw_parts_mut(out_entries, max_entries) };
+            let mut count = 0usize;
+            for e in entries.into_iter().take(max_entries) {
+                let mut name = [0u8; 256];
+                let nlen = e.name.len().min(255);
+                name[..nlen].copy_from_slice(&e.name[..nlen]);
+                let ftype = match e.ftype { FileType::Reg => 1, FileType::Dir => 2, FileType::Symlink => 3 };
+                slice[count] = DevFsNameEntry { cookie: e.cookie, ino: e.ino, ftype, name_len: nlen as u32, name };
+                count += 1;
+            }
+            unsafe {
+                *out_count = count;
+                *out_eof = eof;
+                if !out_verifier.is_null() { *out_verifier = rev; }
+            }
+            0
+        }
+        Err(e) => to_errno(e),
+    })
+}
+
+/// Records a failed FSKit `setCacheState(.revoke)` call in Prometheus telemetry (D3).
+///
+/// # Safety
+/// `h` must be null or a live handle from [`devfs_open_with_ros`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn devfs_record_revoke_error(h: *const DevFsHandle) {
+    if !h.is_null() {
+        unsafe { &*h }.metrics.cache_revoke_errors.fetch_add(1, Ordering::Relaxed);
+    }
 }
 
 /// Returns `true` if reading `ino` will not block on a remote CAS network fetch.
@@ -579,6 +817,94 @@ mod tests {
                 if eof || count == 0 { break; }
             }
             assert_eq!(seen, 501, "paginated C-ABI readdir must return all 500 created + 1 staged files");
+            devfs_close(h);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn ffi_c_abi_cycle2_expected_local_only_and_readdir_names() {
+        let dir = std::env::temp_dir().join(format!("devfs_ffi_c2_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let c_cas = CString::new(dir.to_str().unwrap()).unwrap();
+        let c_mnt = CString::new("/tmp/devfs_mnt_test_c2").unwrap();
+        let mut bound_port: u16 = 0;
+
+        unsafe {
+            let h = devfs_open_with_ros(
+                c_cas.as_ptr(), c_mnt.as_ptr(), 0,
+                std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null(),
+                501, 20, &mut bound_port,
+            );
+            assert!(!h.is_null() && bound_port > 0);
+            let root = devfs_root_ino(h);
+            let vid = (&*h).core.create_view(b"v_c2").unwrap();
+            let mut vattr = std::mem::zeroed::<DevFsAttr>();
+            assert_eq!(devfs_lookup(h, root, b"v_c2".as_ptr(), 4, &mut vattr), 0);
+
+            // 1. C27: Uncached remote blob returns EAGAIN (35) on local-only read, partial write, & non-zero truncate.
+            let blob = devfs::tcb::cas::BlobId::from_bytes(b"remote_only_payload_12345");
+            let imm_ino = (&*h).core.stage_file_tracked(vid, b"rem.bin", blob, false).unwrap().ino;
+            let mut rbuf = [0u8; 32];
+            let mut nread = 0usize;
+            let mut attr = std::mem::zeroed::<DevFsAttr>();
+            assert_eq!(devfs_read_local_only(h, imm_ino, 0, rbuf.as_mut_ptr(), 16, &mut nread, &mut attr), 35);
+            // EOF read succeeds locally with 0 bytes!
+            assert_eq!(devfs_read_local_only(h, imm_ino, 100, rbuf.as_mut_ptr(), 16, &mut nread, &mut attr), 0);
+            assert_eq!(nread, 0);
+            // Partial write returns EAGAIN (35), leaving inode immutable.
+            let mut written = 0usize;
+            assert_eq!(devfs_write_local_only(h, imm_ino, 4, b"x".as_ptr(), 1, &mut written, &mut attr), 35);
+            // Non-zero truncate returns EAGAIN (35).
+            assert_eq!(devfs_setattr_local_only(h, imm_ino, false, 0, true, 5, false, 0, 0, &mut attr), 35);
+            // Full overwrite from offset 0 succeeds locally!
+            let full = vec![b'Z'; blob.size as usize + 4];
+            assert_eq!(devfs_write_local_only(h, imm_ino, 0, full.as_ptr(), full.len(), &mut written, &mut attr), 0);
+            assert_eq!(written, full.len());
+            assert_eq!(attr.size, full.len() as u64);
+
+            // 2. C26: Identity-validated remove & rename reject stale expected inodes (ESTALE = 70).
+            let mut target_attr = std::mem::zeroed::<DevFsAttr>();
+            let mut dir_attr = std::mem::zeroed::<DevFsAttr>();
+            assert_eq!(devfs_remove_expected(h, vattr.ino, b"rem.bin".as_ptr(), 7, imm_ino + 999, &mut target_attr, &mut dir_attr), 70);
+            let mut item_a = std::mem::zeroed::<DevFsAttr>();
+            let mut src_a = std::mem::zeroed::<DevFsAttr>();
+            let mut dst_a = std::mem::zeroed::<DevFsAttr>();
+            let mut repl_a = std::mem::zeroed::<DevFsAttr>();
+            let mut has_repl = true;
+            assert_eq!(
+                devfs_rename_expected(
+                    h, vattr.ino, b"rem.bin".as_ptr(), 7, imm_ino,
+                    vattr.ino, b"ren.bin".as_ptr(), 7, false, 0,
+                    &mut item_a, &mut src_a, &mut dst_a, &mut has_repl, &mut repl_a
+                ),
+                0
+            );
+            assert!(!has_repl);
+            assert_eq!(item_a.ino, imm_ino);
+
+            // 3. D5/D7: devfs_readdir_names emits `.` and `..` and returns nonzero verifier.
+            let mut names: [DevFsNameEntry; 16] = std::mem::zeroed();
+            let (mut count, mut eof, mut verifier) = (0usize, false, 0u64);
+            assert_eq!(
+                devfs_readdir_names(h, vattr.ino, 0, true, names.as_mut_ptr(), 16, &mut count, &mut eof, &mut verifier),
+                0
+            );
+            assert!(eof && verifier >= 1 && count == 3);
+            assert_eq!(&names[0].name[..names[0].name_len as usize], b".");
+            assert_eq!(names[0].ino, vattr.ino);
+            assert_eq!(&names[1].name[..names[1].name_len as usize], b"..");
+            assert_eq!(names[1].ino, root);
+            assert_eq!(&names[2].name[..names[2].name_len as usize], b"ren.bin");
+            assert_eq!(names[2].ino, imm_ino);
+
+            // 4. D3: revoke error metric hook increments.
+            devfs_record_revoke_error(h);
+            assert_eq!((&*h).metrics.cache_revoke_errors.load(Ordering::Relaxed), 1);
+
+            assert_eq!(devfs_remove_expected(h, vattr.ino, b"ren.bin".as_ptr(), 7, imm_ino, &mut target_attr, &mut dir_attr), 0);
+            assert_eq!(target_attr.ino, imm_ino);
             devfs_close(h);
         }
         let _ = std::fs::remove_dir_all(&dir);

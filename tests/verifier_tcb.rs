@@ -842,3 +842,197 @@ fn core_c22_drop_small_view_does_not_scan_large_view() {
     core.drop_view(big_vid).unwrap();
     core.check_invariants().unwrap();
 }
+
+// ============================================================================
+// Cycle 2 Adversarial Verifiers (C26/D14-D16, C27/D23-D25, D5/D7)
+// ============================================================================
+
+#[test]
+fn c26_d14_remove_expected_rejects_replaced_inode_and_returns_atomic_attrs() {
+    let dir = CleanupDir(tmp_dir("c26_d14"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let core = FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20);
+    let vid = core.create_view(b"v").unwrap();
+    let (vdir, _) = core.lookup(core.root_ino(), b"v").unwrap();
+    let b1 = cas.put_bytes(b"first_v1").unwrap();
+    let b2 = cas.put_bytes(b"second_v2_longer").unwrap();
+
+    // Lookup sees inode A; ROS replaces "x" with inode B.
+    let ino_a = core.stage_file_tracked(vid, b"x", b1, false).unwrap().ino;
+    let ino_b = core.stage_file_tracked(vid, b"x", b2, false).unwrap().ino;
+    assert_ne!(ino_a, ino_b);
+
+    // D14: Removing stale inode A MUST fail and MUST NOT delete inode B!
+    assert_eq!(core.remove_expected(vdir, b"x", Some(ino_a)).unwrap_err(), FsError::Stale);
+    let (live_ino, live_attr) = core.lookup(vdir, b"x").unwrap();
+    assert_eq!(live_ino, ino_b);
+    assert_eq!(live_attr.size, b2.size);
+
+    // Removing the live inode B succeeds atomically and returns both target & parent attrs.
+    let (removed_attr, parent_attr, was_dir) = core.remove_expected(vdir, b"x", Some(ino_b)).unwrap();
+    assert!(!was_dir);
+    assert_eq!(removed_attr.ino, ino_b);
+    assert_eq!(removed_attr.size, b2.size);
+    assert_eq!(parent_attr.ino, vdir);
+    assert_eq!(core.lookup(vdir, b"x").unwrap_err(), FsError::NotFound);
+
+    // Also verifies rmdir path atomically derives was_dir == true and decrements parent nlink.
+    let (sub, _) = core.mkdir(vdir, b"sub", 0o755).unwrap();
+    let (rm_dir_attr, p_after, was_dir2) = core.remove_expected(vdir, b"sub", Some(sub)).unwrap();
+    assert!(was_dir2);
+    assert_eq!(rm_dir_attr.ino, sub);
+    assert_eq!(rm_dir_attr.ftype, FileType::Dir);
+    assert_eq!(p_after.nlink, 2);
+    core.check_invariants().unwrap();
+}
+
+#[test]
+fn c26_d15_d16_rename_expected_validates_identities_and_edge_cases() {
+    let dir = CleanupDir(tmp_dir("c26_d15"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let core = FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20);
+    let vid = core.create_view(b"v").unwrap();
+    let (vdir, _) = core.lookup(core.root_ino(), b"v").unwrap();
+    let b1 = cas.put_bytes(b"src_data").unwrap();
+    let b2 = cas.put_bytes(b"dst_old").unwrap();
+    let b3 = cas.put_bytes(b"dst_new_replacement").unwrap();
+
+    let src_ino = core.stage_file_tracked(vid, b"src", b1, false).unwrap().ino;
+    let dst_old = core.stage_file_tracked(vid, b"dst", b2, false).unwrap().ino;
+    let dst_new = core.stage_file_tracked(vid, b"dst", b3, false).unwrap().ino;
+
+    // D15: Stale expected destination (dst_old) MUST fail without deleting dst_new!
+    assert_eq!(
+        core.rename_expected(vdir, b"src", Some(src_ino), vdir, b"dst", Some(Some(dst_old))).unwrap_err(),
+        FsError::Stale
+    );
+    assert_eq!(core.lookup(vdir, b"dst").unwrap().0, dst_new);
+
+    // Stale expected source MUST fail without mutating namespace.
+    assert_eq!(
+        core.rename_expected(vdir, b"src", Some(999_999), vdir, b"dst", Some(Some(dst_new))).unwrap_err(),
+        FsError::Stale
+    );
+    assert_eq!(core.lookup(vdir, b"src").unwrap().0, src_ino);
+
+    // Self-rename (same dir, same name) succeeds with zero replacement.
+    let self_res = core.rename_expected(vdir, b"src", Some(src_ino), vdir, b"src", Some(Some(src_ino))).unwrap();
+    assert!(self_res.replaced.is_none());
+    assert_eq!(self_res.item.ino, src_ino);
+    assert_eq!(self_res.src_dir, self_res.dst_dir);
+
+    // Valid same-dir rename over dst_new returns identical final src_dir/dst_dir attrs + exact replaced attr.
+    let res = core.rename_expected(vdir, b"src", Some(src_ino), vdir, b"dst", Some(Some(dst_new))).unwrap();
+    assert_eq!(res.item.ino, src_ino);
+    assert_eq!(res.src_dir, res.dst_dir, "D16: same-dir rename must return identical final parent attrs");
+    let repl = res.replaced.expect("must report displaced destination attrs");
+    assert_eq!(repl.ino, dst_new);
+    assert_eq!(repl.size, b3.size);
+
+    // Same-parent directory rename over empty directory decrements parent nlink by 1.
+    let (da, _) = core.mkdir(vdir, b"da", 0o755).unwrap();
+    let (db, _) = core.mkdir(vdir, b"db", 0o755).unwrap();
+    assert_eq!(core.getattr(vdir).unwrap().nlink, 4);
+    let dres = core.rename_expected(vdir, b"da", Some(da), vdir, b"db", Some(Some(db))).unwrap();
+    assert_eq!(dres.src_dir.nlink, 3);
+    assert_eq!(dres.dst_dir.nlink, 3);
+    assert_eq!(dres.replaced.unwrap().ino, db);
+    core.check_invariants().unwrap();
+}
+
+#[test]
+fn c27_d23_d24_d25_locality_eof_and_full_overwrite_zero_remote_fetches() {
+    let dir = CleanupDir(tmp_dir("c27_d23_d25"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let fetcher = Arc::new(MapFetcher::new(Duration::ZERO));
+    let id = fetcher.insert(vec![b'X'; 8192]);
+
+    let core = FsCore::new(Arc::clone(&cas), fetcher.clone(), 501, 20);
+    let vid = core.create_view(b"v").unwrap();
+    let f_eof = core.stage_file_tracked(vid, b"eof.bin", id, false).unwrap().ino;
+    let f_over = core.stage_file_tracked(vid, b"overwrite.bin", id, false).unwrap().ino;
+
+    // D25: Zero-length and EOF reads on an unhydrated immutable file MUST fetch 0 bytes!
+    let (b0, _, _) = core.read(f_eof, 0, 0).unwrap();
+    assert!(b0.is_empty());
+    let (b_eof, is_eof, _) = core.read(f_eof, 8192, 4096).unwrap();
+    assert!(b_eof.is_empty() && is_eof);
+    let (b_past, is_eof2, _) = core.read(f_eof, 999_999, 4096).unwrap();
+    assert!(b_past.is_empty() && is_eof2);
+    assert_eq!(fetcher.fetch_count(), 0, "D25: EOF/zero-len reads must NOT fetch remote blob!");
+
+    // D24: read_local_only on unhydrated blob returns WouldBlock with 0 network fetches!
+    assert_eq!(core.read_local_only(f_eof, 0, 16).unwrap_err(), FsError::WouldBlock);
+    assert_eq!(fetcher.fetch_count(), 0, "D24: read_local_only must NEVER invoke fetcher!");
+
+    // D23: Full overwrite from offset 0 (>= old size) MUST perform 0 remote fetches!
+    let replacement = vec![b'Y'; 10_000];
+    let (written, attr) = core.write_local_only(f_over, 0, &replacement).unwrap();
+    assert_eq!(written, replacement.len());
+    assert_eq!(attr.size, replacement.len() as u64);
+    assert_eq!(fetcher.fetch_count(), 0, "D23: full overwrite from offset 0 must NOT fetch old blob!");
+    assert_eq!(core.read_local_only(f_over, 0, replacement.len()).unwrap().0, replacement);
+
+    // Partial write to unhydrated immutable file returns WouldBlock from write_local_only (never blocks XPC).
+    assert_eq!(core.write_local_only(f_eof, 100, b"patch").unwrap_err(), FsError::WouldBlock);
+    assert_eq!(fetcher.fetch_count(), 0);
+
+    // Non-zero size setattr on unhydrated immutable file returns WouldBlock from setattr_local_only,
+    // while truncate(0) completes locally with 0 fetches!
+    assert_eq!(
+        core.setattr_local_only(f_eof, SetAttr { size: Some(100), ..Default::default() }).unwrap_err(),
+        FsError::WouldBlock
+    );
+    assert_eq!(fetcher.fetch_count(), 0);
+    let tr = core.setattr_local_only(f_eof, SetAttr { size: Some(0), ..Default::default() }).unwrap();
+    assert_eq!(tr.size, 0);
+    assert_eq!(fetcher.fetch_count(), 0);
+    core.check_invariants().unwrap();
+}
+
+#[test]
+fn d5_d7_readdir_names_emits_dot_dotdot_and_preserves_b20_pagination() {
+    let dir = CleanupDir(tmp_dir("d5_d7"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let core = FsCore::new(cas, Arc::new(NoopFetcher), 501, 20);
+    let _vid = core.create_view(b"v").unwrap();
+    let (vdir, _) = core.lookup(core.root_ino(), b"v").unwrap();
+    let (sub, _) = core.mkdir(vdir, b"sub", 0o755).unwrap();
+    for i in 0..10 {
+        core.create(sub, format!("f_{i:02}").as_bytes(), 0o644).unwrap();
+    }
+
+    // Names-only mode (include_dots = true) emits "." (cookie 1) and ".." (cookie 2),
+    // then real entries with monotonic cookies > 2, and paginates 1 entry at a time cleanly!
+    let mut cookie = 0u64;
+    let mut names = Vec::new();
+    let mut seen_revs = Vec::new();
+    loop {
+        let (batch, eof, rev) = core.readdir_names(sub, cookie, 1, true).unwrap();
+        assert!(rev > 0, "D5: directory verifier rev must be nonzero");
+        seen_revs.push(rev);
+        for e in &batch {
+            names.push(e.name.clone());
+            // Delete the first real file right after reading it to verify B20 monotonic continuation!
+            if e.name.as_ref() == b"f_00" {
+                core.remove(sub, b"f_00").unwrap();
+            }
+            cookie = e.cookie;
+        }
+        if eof || batch.is_empty() {
+            break;
+        }
+    }
+    assert_eq!(names[0].as_ref(), b".");
+    assert_eq!(names[1].as_ref(), b"..");
+    assert_eq!(names.len(), 12, "expected . + .. + 10 files even with live deletion during pagination");
+    assert!(seen_revs.last().unwrap() > seen_revs.first().unwrap(), "dir.rev must advance on mutation");
+
+    // Root directory "." and ".." both identify ROOT_INO.
+    let (root_dots, _, _) = core.readdir_names(core.root_ino(), 0, 2, true).unwrap();
+    assert_eq!(root_dots[0].name.as_ref(), b".");
+    assert_eq!(root_dots[0].ino, core.root_ino());
+    assert_eq!(root_dots[1].name.as_ref(), b"..");
+    assert_eq!(root_dots[1].ino, core.root_ino());
+    core.check_invariants().unwrap();
+}

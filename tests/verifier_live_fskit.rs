@@ -15,7 +15,6 @@ use devfs::ros::{
     StageArtifact, StageArtifactsRequest, StageArtifactsResponse, StartBuildRequest,
     StartBuildResponse,
 };
-use devfs::tcb::cas::BlobId;
 
 #[test]
 #[ignore]
@@ -24,12 +23,22 @@ fn live_fskit_tree_neg_dentry_0555_large_batch_and_readdir_delete() {
     let mnt = std::env::var("BAZELFS_MNT")
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(&home).join(".bazel/mnt"));
+    let cas_root = std::env::var("BAZELFS_CAS")
+        .map(PathBuf::from)
+        .unwrap_or_else(|_| PathBuf::from(&home).join(".bazel/cas"));
     assert!(mnt.exists(), "mnt missing");
 
+    let cas = devfs::tcb::cas::CasStore::open(&cas_root).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let ob_id = format!("live_probe_{}", std::process::id());
-    let blob1 = BlobId::from_bytes(b"hello_live_1");
-    let blob2 = BlobId::from_bytes(b"hello_live_2");
+    let blob1_bytes = b"hello_live_1".to_vec();
+    let blob2_bytes = b"hello_live_2".to_vec();
+    let blob_big_a = vec![0x41u8; 32 * 1024];
+    let blob_big_b: Vec<u8> = (0..(32 * 1024)).map(|i| ((i * 7 + 3) % 251) as u8).collect();
+    let blob1 = cas.put_bytes(&blob1_bytes).unwrap();
+    let blob2 = cas.put_bytes(&blob2_bytes).unwrap();
+    let blob_a = cas.put_bytes(&blob_big_a).unwrap();
+    let blob_b = cas.put_bytes(&blob_big_b).unwrap();
 
     rt.block_on(async {
         let ch = Endpoint::from_shared("http://127.0.0.1:8980").unwrap().connect().await.unwrap();
@@ -142,29 +151,38 @@ fn live_fskit_tree_neg_dentry_0555_large_batch_and_readdir_delete() {
             .count();
         assert_eq!(missing, 0, "all 250 staged artifacts must be visible via VFS");
 
-        // 4. Replace an existing positive-cached file via StageArtifacts
+        // 4. D2: Replace existing positive-cached files via StageArtifacts and verify EVERY BYTE
+        // (larger -> smaller, same-length A -> B, smaller -> larger, and multi-page 32 KiB A -> B!).
         let repl_path = view_root.join("repl_dir/target.bin");
         fs::create_dir_all(view_root.join("repl_dir")).unwrap();
         fs::write(&repl_path, b"old_local_contents_12345").unwrap();
         assert_eq!(fs::read(&repl_path).unwrap(), b"old_local_contents_12345");
-        grpc.ready().await.unwrap();
-        let stage_repl: StageArtifactsResponse = grpc
-            .unary(
-                tonic::Request::new(StageArtifactsRequest {
-                    build_id: format!("{ob_id}-b1"),
-                    artifacts: vec![StageArtifact {
-                        path: "repl_dir/target.bin".into(),
-                        locator: Some(blob_to_locator_any(blob1)),
-                    }],
-                }),
-                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StageArtifacts"),
-                ProstCodec::<StageArtifactsRequest, StageArtifactsResponse>::default(),
-            )
-            .await
-            .unwrap()
-            .into_inner();
-        assert_eq!(stage_repl.responses[0].status.as_ref().unwrap().code, 0);
-        assert_eq!(fs::metadata(&repl_path).unwrap().len(), blob1.size);
+        for (stage_name, target_blob, expected_bytes) in [
+            ("larger->smaller", blob1, blob1_bytes.as_slice()),
+            ("same-length A->B", blob2, blob2_bytes.as_slice()),
+            ("smaller->32KiB", blob_a, blob_big_a.as_slice()),
+            ("32KiB multi-page A->B", blob_b, blob_big_b.as_slice()),
+        ] {
+            grpc.ready().await.unwrap();
+            let stage_repl: StageArtifactsResponse = grpc
+                .unary(
+                    tonic::Request::new(StageArtifactsRequest {
+                        build_id: format!("{ob_id}-b1"),
+                        artifacts: vec![StageArtifact {
+                            path: "repl_dir/target.bin".into(),
+                            locator: Some(blob_to_locator_any(target_blob)),
+                        }],
+                    }),
+                    PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StageArtifacts"),
+                    ProstCodec::<StageArtifactsRequest, StageArtifactsResponse>::default(),
+                )
+                .await
+                .unwrap()
+                .into_inner();
+            assert_eq!(stage_repl.responses[0].status.as_ref().unwrap().code, 0, "{stage_name} failed");
+            assert_eq!(fs::metadata(&repl_path).unwrap().len(), expected_bytes.len() as u64, "{stage_name} len");
+            assert_eq!(fs::read(&repl_path).unwrap(), expected_bytes, "D2: stale cached bytes after {stage_name}!");
+        }
 
         // 4b. 20x forced tree-artifact directory rebuild cycle (delete -> ENOENT probe -> re-stage -> immediate lstat + readdir).
         // Guards against macOS 27 FSKit V3 leaving stale negative dentries on rebuilt declare_directory trees.
