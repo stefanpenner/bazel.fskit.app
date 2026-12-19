@@ -115,12 +115,49 @@ entry = {
     },
     "fs": fs_data,
     "tcb": tcb_data,
+    "deltas_vs_apfs": {},
     "fh_hash_churn": {
         "rounds": rounds,
         "max_100k_churn_ms": max((r["churn_100k_ms"] for r in rounds), default=None),
         "avg_lookup_us": round(sum(r["lookup_1k_ms"] for r in rounds) / len(rounds), 3) if rounds else None,
     },
 }
+
+def compute_deltas_vs_apfs(e):
+    eb = e["fs"]["bazelfs"]
+    ea = e["fs"]["apfs"]
+    def pair(kb, ka=None):
+        ka = ka or kb
+        vb, va = eb.get(kb), ea.get(ka)
+        if vb is None or va is None:
+            return None
+        return {"delta": round(vb - va, 3), "ratio": round(vb / max(va, 1e-6), 3)}
+    out = {
+        "ls15_warm_ms": pair("ls15_warm_ms"),
+        "eza15_warm_ms": pair("eza15_warm_ms"),
+        "ls500_warm_ms": pair("ls500_warm_ms"),
+        "eza500_warm_ms": pair("eza500_warm_ms"),
+        "find_warm_ms": pair("find_warm_ms"),
+        "lstat_1k_warm_us": pair("lstat_1k_warm_us"),
+        "lstat_1k_cold_us": pair("lstat_1k_cold_us"),
+        "readdir_500_us": pair("readdir_500_us"),
+        "create_write_us": pair("create_write_us"),
+        "unlink_us": pair("unlink_us"),
+        "rmdir_us": pair("rmdir_us"),
+        "read_1m_warm_ms": pair("read_1m_warm_ms"),
+        "stage_vs_apfs_ms": {
+            "delta": round(e["fs"]["stage_artifacts_ms"] - e["fs"]["apfs_materialize_ms"], 3),
+            "speedup": round(e["fs"]["apfs_materialize_ms"] / max(e["fs"]["stage_artifacts_ms"], 1e-6), 2),
+        },
+    }
+    if eb.get("digest_1m_xattr_us") is not None and ea.get("digest_1m_sha256_us") is not None:
+        out["digest_1m_us"] = {
+            "delta": round(eb["digest_1m_xattr_us"] - ea["digest_1m_sha256_us"], 3),
+            "speedup": round(ea["digest_1m_sha256_us"] / max(eb["digest_1m_xattr_us"], 1e-6), 2),
+        }
+    return out
+
+entry["deltas_vs_apfs"] = compute_deltas_vs_apfs(entry)
 
 existing = []
 if os.path.exists(history_jsonl):
@@ -163,6 +200,21 @@ if gate and os.path.exists(budgets_path):
         val = observed_abs.get(key)
         if val is not None and val > limit:
             gate_failures.append(f"ABSOLUTE CEILING: {key} = {val:.2f} > limit {limit:.2f}")
+
+    # Enforce explicit FSKit-vs-APFS gap ceilings (delta & ratio bounds).
+    gap = budgets.get("apfs_gap_ceilings", {})
+    dv = entry["deltas_vs_apfs"]
+    if "ls15_warm_delta_ms" in gap and dv["ls15_warm_ms"]["delta"] > gap["ls15_warm_delta_ms"]:
+        gate_failures.append(f"APFS GAP: ls15_warm delta = +{dv['ls15_warm_ms']['delta']:.2f} ms > limit +{gap['ls15_warm_delta_ms']:.2f} ms")
+    if "ls500_warm_delta_ms" in gap and dv["ls500_warm_ms"]["delta"] > gap["ls500_warm_delta_ms"]:
+        gate_failures.append(f"APFS GAP: ls500_warm delta = +{dv['ls500_warm_ms']['delta']:.2f} ms > limit +{gap['ls500_warm_delta_ms']:.2f} ms")
+    for k, gkey in [("find_warm_ms", "find_warm_ratio_max"), ("readdir_500_us", "readdir_500_ratio_max"), ("unlink_us", "unlink_ratio_max"), ("rmdir_us", "rmdir_ratio_max")]:
+        if gkey in gap and dv[k]["ratio"] > gap[gkey]:
+            gate_failures.append(f"APFS GAP: {k} ratio vs APFS = {dv[k]['ratio']:.2f}x > limit {gap[gkey]:.2f}x")
+    if "stage_speedup_vs_apfs_min" in gap and dv["stage_vs_apfs_ms"]["speedup"] < gap["stage_speedup_vs_apfs_min"]:
+        gate_failures.append(f"APFS GAP: StageArtifacts speedup vs APFS = {dv['stage_vs_apfs_ms']['speedup']:.1f}x < min {gap['stage_speedup_vs_apfs_min']:.1f}x")
+    if "digest_speedup_vs_apfs_min" in gap and dv.get("digest_1m_us") and dv["digest_1m_us"]["speedup"] < gap["digest_speedup_vs_apfs_min"]:
+        gate_failures.append(f"APFS GAP: devfs.sha256 speedup vs APFS = {dv['digest_1m_us']['speedup']:.1f}x < min {gap['digest_speedup_vs_apfs_min']:.1f}x")
 
     # Relative regression check vs rolling median of recent clean history runs.
     # For FSKit vs APFS ops, require BOTH raw regression AND APFS-normalized ratio regression
@@ -218,19 +270,25 @@ def fmt_delta(cur, old, lower_is_better=True):
     tag = "faster" if good else "slower"
     return f" ({sign}{pct:.1f}% {tag})"
 
-print("\n=== Per-Commit Summary ===")
+def fmt_signed(val, unit, decimals=2):
+    sign = "+" if val >= 0 else ""
+    return f"{sign}{val:.{decimals}f} {unit}"
+
+print("\n=== Per-Commit Summary (FSKit vs Raw APFS Delta) ===")
 b = entry["fs"]["bazelfs"]
 a = entry["fs"]["apfs"]
+dv = entry["deltas_vs_apfs"]
 pb = prev["fs"]["bazelfs"] if prev else None
 print(f"Commit : {entry['commit_short']} ({entry['commit_subject']}){' [dirty]' if entry['dirty'] else ''}")
 print(f"System : macOS {entry['env']['macos_version']} ({entry['env']['macos_build']}) | {entry['env']['cpu']} | vnodes={entry['env']['vnodes_num']}/{entry['env']['vnodes_max']}")
-print(f"  /bin/ls top15 (warm)   : {b['ls15_warm_ms']:.2f} ms (APFS {a['ls15_warm_ms']:.2f} ms){fmt_delta(b['ls15_warm_ms'], pb['ls15_warm_ms'] if pb else None)}")
-print(f"  find 10.6k (warm)      : {b['find_warm_ms']:.2f} ms (APFS {a['find_warm_ms']:.2f} ms){fmt_delta(b['find_warm_ms'], pb['find_warm_ms'] if pb else None)}")
-print(f"  lstat 1k warm / cold   : {b['lstat_1k_warm_us']:.2f} / {b['lstat_1k_cold_us']:.1f} us (APFS {a['lstat_1k_warm_us']:.2f} / {a['lstat_1k_cold_us']:.1f} us)")
-print(f"  rmdir (200x)           : {b['rmdir_us']:.1f} us (APFS {a['rmdir_us']:.1f} us){fmt_delta(b['rmdir_us'], pb['rmdir_us'] if pb else None)}")
-print(f"  StageArtifacts 10.5k   : {entry['fs']['stage_artifacts_ms']:.2f} ms (APFS write {entry['fs']['apfs_materialize_ms']:.2f} ms)")
-if b.get("digest_1m_xattr_us") is not None:
-    print(f"  1 MiB digest (xattr)   : {b['digest_1m_xattr_us']:.1f} us (APFS sha256 {a['digest_1m_sha256_us']:.1f} us)")
+print(f"  /bin/ls top15 (warm)   : {b['ls15_warm_ms']:.2f} ms vs APFS {a['ls15_warm_ms']:.2f} ms | Δ={fmt_signed(dv['ls15_warm_ms']['delta'], 'ms')} ({dv['ls15_warm_ms']['ratio']:.2f}x){fmt_delta(b['ls15_warm_ms'], pb['ls15_warm_ms'] if pb else None)}")
+print(f"  find 10.6k (warm)      : {b['find_warm_ms']:.2f} ms vs APFS {a['find_warm_ms']:.2f} ms | Δ={fmt_signed(dv['find_warm_ms']['delta'], 'ms', 1)} ({dv['find_warm_ms']['ratio']:.2f}x){fmt_delta(b['find_warm_ms'], pb['find_warm_ms'] if pb else None)}")
+print(f"  lstat 1k warm / cold   : {b['lstat_1k_warm_us']:.2f} / {b['lstat_1k_cold_us']:.1f} us vs APFS {a['lstat_1k_warm_us']:.2f} / {a['lstat_1k_cold_us']:.1f} us | Δ={fmt_signed(dv['lstat_1k_warm_us']['delta'], 'us')} / {fmt_signed(dv['lstat_1k_cold_us']['delta'], 'us', 1)}")
+print(f"  readdir 500-entry      : {b['readdir_500_us']:.1f} us vs APFS {a['readdir_500_us']:.1f} us | Δ={fmt_signed(dv['readdir_500_us']['delta'], 'us', 1)} ({dv['readdir_500_us']['ratio']:.2f}x) [TCB {entry['tcb']['readdir_500_us']:.1f} us, FSKit IPC {b['readdir_500_us']-entry['tcb']['readdir_500_us']:.1f} us]")
+print(f"  unlink / rmdir (200x)  : {b['unlink_us']:.1f} / {b['rmdir_us']:.1f} us vs APFS {a['unlink_us']:.1f} / {a['rmdir_us']:.1f} us | Δ={fmt_signed(dv['unlink_us']['delta'], 'us', 1)} / {fmt_signed(dv['rmdir_us']['delta'], 'us', 1)} ({dv['rmdir_us']['ratio']:.2f}x){fmt_delta(b['rmdir_us'], pb['rmdir_us'] if pb else None)}")
+print(f"  StageArtifacts 10.5k   : {entry['fs']['stage_artifacts_ms']:.2f} ms vs APFS {entry['fs']['apfs_materialize_ms']:.2f} ms | Δ={fmt_signed(dv['stage_vs_apfs_ms']['delta'], 'ms', 1)} ({dv['stage_vs_apfs_ms']['speedup']:.1f}x faster) [TCB {entry['tcb']['stage_10k_ms']:.2f} ms]")
+if dv.get("digest_1m_us") is not None:
+    print(f"  1 MiB digest (xattr)   : {b['digest_1m_xattr_us']:.1f} us vs APFS {a['digest_1m_sha256_us']:.1f} us | Δ={fmt_signed(dv['digest_1m_us']['delta'], 'us', 1)} ({dv['digest_1m_us']['speedup']:.1f}x faster)")
 if entry["fh_hash_churn"]["max_100k_churn_ms"] is not None:
     print(f"  FSFileHandle 600k churn: max {entry['fh_hash_churn']['max_100k_churn_ms']:.1f} ms/100k | {entry['fh_hash_churn']['avg_lookup_us']:.3f} us/lookup")
 t = entry["tcb"]
@@ -275,44 +333,85 @@ if record:
             f"{e['fs']['stage_artifacts_ms']:.1f} ms | {tcb_s10k} | {xattr} | {churn} |"
         )
 
+    lines += [
+        "",
+        "## Delta vs Raw APFS (`bazelfs − APFS` & Ratio) by Commit",
+        "",
+        "| Date (UTC) | Commit | `/bin/ls` 15 Δ (ratio) | `find` 10.6k Δ (ratio) | `lstat` 1k warm Δ | `readdir` 500 Δ (ratio) | `unlink` Δ (ratio) | `rmdir` Δ (ratio) | `Stage` 10.5k Δ (speedup) | `devfs.sha256` Δ (speedup) |",
+        "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
+    ]
+    for e in existing:
+        ed = e.get("deltas_vs_apfs") or compute_deltas_vs_apfs(e)
+        date = e["timestamp_utc"][:10]
+        sha = f"`{e['commit_short']}`{'*' if e.get('dirty') else ''}"
+        dig = f"{fmt_signed(ed['digest_1m_us']['delta'], 'µs', 0)} (**{ed['digest_1m_us']['speedup']:.1f}×**)" if ed.get("digest_1m_us") else "—"
+        lines.append(
+            f"| {date} | {sha} | "
+            f"{fmt_signed(ed['ls15_warm_ms']['delta'], 'ms')} ({ed['ls15_warm_ms']['ratio']:.2f}×) | "
+            f"{fmt_signed(ed['find_warm_ms']['delta'], 'ms', 1)} ({ed['find_warm_ms']['ratio']:.2f}×) | "
+            f"{fmt_signed(ed['lstat_1k_warm_us']['delta'], 'µs')} | "
+            f"{fmt_signed(ed['readdir_500_us']['delta'], 'µs', 0)} ({ed['readdir_500_us']['ratio']:.2f}×) | "
+            f"{fmt_signed(ed['unlink_us']['delta'], 'µs', 0)} ({ed['unlink_us']['ratio']:.2f}×) | "
+            f"{fmt_signed(ed['rmdir_us']['delta'], 'µs', 0)} ({ed['rmdir_us']['ratio']:.2f}×) | "
+            f"{fmt_signed(ed['stage_vs_apfs_ms']['delta'], 'ms', 1)} (**{ed['stage_vs_apfs_ms']['speedup']:.1f}×**) | "
+            f"{dig} |"
+        )
+
     latest = existing[-1]
     lb = latest["fs"]["bazelfs"]
     la = latest["fs"]["apfs"]
+    lt = latest.get("tcb") or {}
     lines += [
         "",
-        f"## Latest Commit (`{latest['commit_short']}`): `bazelfs` vs APFS",
+        f"## Latest Commit (`{latest['commit_short']}`): `bazelfs` vs Raw APFS (+ TCB / FSKit IPC Breakdown)",
         "",
         f"> {latest['commit_subject']} — macOS {latest['env']['macos_version']} ({latest['env']['macos_build']}), {latest['env']['cpu']}, `kern.num_vnodes = {latest['env']['vnodes_num']} / {latest['env']['vnodes_max']}`",
         "",
-        "| Operation | `bazelfs` (FSKit V3) | APFS (native) | Ratio (`bazelfs / APFS`) |",
-        "|---|---:|---:|---:|",
-        f"| `/bin/ls` top 15 (cold / warm) | {lb['ls15_cold_ms']:.2f} / {lb['ls15_warm_ms']:.2f} ms | {la['ls15_cold_ms']:.2f} / {la['ls15_warm_ms']:.2f} ms | {lb['ls15_warm_ms']/max(la['ls15_warm_ms'],1e-6):.2f}× |",
+        "| Operation | `bazelfs` (FSKit V3) | Raw APFS | Δ (`bazelfs − APFS`) | Ratio / Speedup |",
+        "|---|---:|---:|---:|---:|",
+        f"| `/bin/ls` top 15 (cold / warm) | {lb['ls15_cold_ms']:.2f} / {lb['ls15_warm_ms']:.2f} ms | {la['ls15_cold_ms']:.2f} / {la['ls15_warm_ms']:.2f} ms | {fmt_signed(lb['ls15_warm_ms']-la['ls15_warm_ms'], 'ms')} | {lb['ls15_warm_ms']/max(la['ls15_warm_ms'],1e-6):.2f}× |",
     ]
     if lb.get("eza15_warm_ms") is not None and la.get("eza15_warm_ms") is not None:
         lines.append(
-            f"| `eza -la` top 15 (cold / warm) | {lb['eza15_cold_ms']:.2f} / {lb['eza15_warm_ms']:.2f} ms | {la['eza15_cold_ms']:.2f} / {la['eza15_warm_ms']:.2f} ms | {lb['eza15_warm_ms']/max(la['eza15_warm_ms'],1e-6):.2f}× |"
+            f"| `eza -la` top 15 (cold / warm) | {lb['eza15_cold_ms']:.2f} / {lb['eza15_warm_ms']:.2f} ms | {la['eza15_cold_ms']:.2f} / {la['eza15_warm_ms']:.2f} ms | {fmt_signed(lb['eza15_warm_ms']-la['eza15_warm_ms'], 'ms')} | {lb['eza15_warm_ms']/max(la['eza15_warm_ms'],1e-6):.2f}× |"
         )
     lines.append(
-        f"| `/bin/ls` flat 500 (cold / warm) | {lb['ls500_cold_ms']:.2f} / {lb['ls500_warm_ms']:.2f} ms | {la['ls500_cold_ms']:.2f} / {la['ls500_warm_ms']:.2f} ms | {lb['ls500_warm_ms']/max(la['ls500_warm_ms'],1e-6):.2f}× |"
+        f"| `/bin/ls` flat 500 (cold / warm) | {lb['ls500_cold_ms']:.2f} / {lb['ls500_warm_ms']:.2f} ms | {la['ls500_cold_ms']:.2f} / {la['ls500_warm_ms']:.2f} ms | {fmt_signed(lb['ls500_warm_ms']-la['ls500_warm_ms'], 'ms')} | {lb['ls500_warm_ms']/max(la['ls500_warm_ms'],1e-6):.2f}× |"
     )
     if lb.get("eza500_warm_ms") is not None and la.get("eza500_warm_ms") is not None:
         lines.append(
-            f"| `eza -la` flat 500 (cold / warm) | {lb['eza500_cold_ms']:.2f} / {lb['eza500_warm_ms']:.2f} ms | {la['eza500_cold_ms']:.2f} / {la['eza500_warm_ms']:.2f} ms | {lb['eza500_warm_ms']/max(la['eza500_warm_ms'],1e-6):.2f}× |"
+            f"| `eza -la` flat 500 (cold / warm) | {lb['eza500_cold_ms']:.2f} / {lb['eza500_warm_ms']:.2f} ms | {la['eza500_cold_ms']:.2f} / {la['eza500_warm_ms']:.2f} ms | {fmt_signed(lb['eza500_warm_ms']-la['eza500_warm_ms'], 'ms')} | {lb['eza500_warm_ms']/max(la['eza500_warm_ms'],1e-6):.2f}× |"
         )
     lines += [
-        f"| `find` {lb['find_entries']} entries (cold / warm) | {lb['find_cold_ms']:.1f} / {lb['find_warm_ms']:.1f} ms | {la['find_cold_ms']:.1f} / {la['find_warm_ms']:.1f} ms | {lb['find_warm_ms']/max(la['find_warm_ms'],1e-6):.2f}× |",
-        f"| `lstat` 1k warm | {lb['lstat_1k_warm_us']:.2f} µs | {la['lstat_1k_warm_us']:.2f} µs | {lb['lstat_1k_warm_us']/max(la['lstat_1k_warm_us'],1e-6):.2f}× |",
-        f"| `lstat` 1k cold / 10k cold | {lb['lstat_1k_cold_us']:.1f} / {lb['lstat_10k_cold_us']:.1f} µs | {la['lstat_1k_cold_us']:.1f} / {la['lstat_10k_cold_us']:.1f} µs | {lb['lstat_1k_cold_us']/max(la['lstat_1k_cold_us'],1e-6):.1f}× |",
-        f"| `readdir` 500-entry dir | {lb['readdir_500_us']:.1f} µs | {la['readdir_500_us']:.1f} µs | {lb['readdir_500_us']/max(la['readdir_500_us'],1e-6):.2f}× |",
-        f"| `create + write(128 B)` | {lb['create_write_us']:.1f} µs | {la['create_write_us']:.1f} µs | {lb['create_write_us']/max(la['create_write_us'],1e-6):.2f}× |",
-        f"| `mkdir` / `unlink` / `rmdir` | {lb['mkdir_us']:.1f} / {lb['unlink_us']:.1f} / {lb['rmdir_us']:.1f} µs | {la['mkdir_us']:.1f} / {la['unlink_us']:.1f} / {la['rmdir_us']:.1f} µs | {lb['rmdir_us']/max(la['rmdir_us'],1e-6):.2f}× (rmdir) |",
-        f"| `read` 1 MiB (cold / warm) | {lb['read_1m_cold_ms']:.2f} / {lb['read_1m_warm_ms']:.2f} ms ({lb['read_1m_warm_mibs']:.0f} MiB/s) | {la['read_1m_cold_ms']:.2f} / {la['read_1m_warm_ms']:.2f} ms ({la['read_1m_warm_mibs']:.0f} MiB/s) | {lb['read_1m_warm_ms']/max(la['read_1m_warm_ms'],1e-6):.2f}× |",
-        f"| Stage {latest['fs']['staged_count']} files vs APFS write | {latest['fs']['stage_artifacts_ms']:.1f} ms | {latest['fs']['apfs_materialize_ms']:.1f} ms | **{latest['fs']['apfs_materialize_ms']/max(latest['fs']['stage_artifacts_ms'],1e-6):.1f}× faster** |",
+        f"| `find` {lb['find_entries']} entries (cold / warm) | {lb['find_cold_ms']:.1f} / {lb['find_warm_ms']:.1f} ms | {la['find_cold_ms']:.1f} / {la['find_warm_ms']:.1f} ms | {fmt_signed(lb['find_warm_ms']-la['find_warm_ms'], 'ms', 1)} | {lb['find_warm_ms']/max(la['find_warm_ms'],1e-6):.2f}× |",
+        f"| `lstat` 1k warm | {lb['lstat_1k_warm_us']:.2f} µs | {la['lstat_1k_warm_us']:.2f} µs | {fmt_signed(lb['lstat_1k_warm_us']-la['lstat_1k_warm_us'], 'µs')} | {lb['lstat_1k_warm_us']/max(la['lstat_1k_warm_us'],1e-6):.2f}× |",
+        f"| `lstat` 1k cold / 10k cold | {lb['lstat_1k_cold_us']:.1f} / {lb['lstat_10k_cold_us']:.1f} µs | {la['lstat_1k_cold_us']:.1f} / {la['lstat_10k_cold_us']:.1f} µs | {fmt_signed(lb['lstat_1k_cold_us']-la['lstat_1k_cold_us'], 'µs', 1)} | {lb['lstat_1k_cold_us']/max(la['lstat_1k_cold_us'],1e-6):.1f}× |",
+        f"| `readdir` 500-entry dir | {lb['readdir_500_us']:.1f} µs | {la['readdir_500_us']:.1f} µs | {fmt_signed(lb['readdir_500_us']-la['readdir_500_us'], 'µs', 1)} | {lb['readdir_500_us']/max(la['readdir_500_us'],1e-6):.2f}× |",
+        f"| `create + write(128 B)` | {lb['create_write_us']:.1f} µs | {la['create_write_us']:.1f} µs | {fmt_signed(lb['create_write_us']-la['create_write_us'], 'µs', 1)} | {lb['create_write_us']/max(la['create_write_us'],1e-6):.2f}× |",
+        f"| `mkdir` / `unlink` / `rmdir` | {lb['mkdir_us']:.1f} / {lb['unlink_us']:.1f} / {lb['rmdir_us']:.1f} µs | {la['mkdir_us']:.1f} / {la['unlink_us']:.1f} / {la['rmdir_us']:.1f} µs | {fmt_signed(lb['rmdir_us']-la['rmdir_us'], 'µs', 1)} (rmdir) | {lb['rmdir_us']/max(la['rmdir_us'],1e-6):.2f}× (rmdir) |",
+        f"| `read` 1 MiB (cold / warm) | {lb['read_1m_cold_ms']:.2f} / {lb['read_1m_warm_ms']:.2f} ms ({lb['read_1m_warm_mibs']:.0f} MiB/s) | {la['read_1m_cold_ms']:.2f} / {la['read_1m_warm_ms']:.2f} ms ({la['read_1m_warm_mibs']:.0f} MiB/s) | {fmt_signed(lb['read_1m_warm_ms']-la['read_1m_warm_ms'], 'ms')} | {lb['read_1m_warm_ms']/max(la['read_1m_warm_ms'],1e-6):.2f}× |",
+        f"| Stage {latest['fs']['staged_count']} files vs APFS write | {latest['fs']['stage_artifacts_ms']:.1f} ms | {latest['fs']['apfs_materialize_ms']:.1f} ms | **{fmt_signed(latest['fs']['stage_artifacts_ms']-latest['fs']['apfs_materialize_ms'], 'ms', 1)}** | **{latest['fs']['apfs_materialize_ms']/max(latest['fs']['stage_artifacts_ms'],1e-6):.1f}× faster** |",
     ]
     if lb.get("digest_1m_xattr_us") is not None:
         lines.append(
-            f"| 1 MiB Bazel SHA-256 digest | {lb['digest_1m_xattr_us']:.1f} µs (`devfs.sha256` xattr) | {la['digest_1m_sha256_us']:.1f} µs (`read+sha256`) | **{la['digest_1m_sha256_us']/max(lb['digest_1m_xattr_us'],1e-6):.1f}× faster** |"
+            f"| 1 MiB Bazel SHA-256 digest | {lb['digest_1m_xattr_us']:.1f} µs (`devfs.sha256` xattr) | {la['digest_1m_sha256_us']:.1f} µs (`read+sha256`) | **{fmt_signed(lb['digest_1m_xattr_us']-la['digest_1m_sha256_us'], 'µs', 1)}** | **{la['digest_1m_sha256_us']/max(lb['digest_1m_xattr_us'],1e-6):.1f}× faster** |"
         )
+    if lt:
+        fskit_lookup_ipc = max(0.0, lb["lstat_1k_cold_us"] - lt["lookup_pub_us"])
+        fskit_readdir_ipc = max(0.0, lb["readdir_500_us"] - lt["readdir_500_us"])
+        fskit_read1m_ipc = max(0.0, lb["read_1m_cold_ms"] * 1000.0 - lt["read_1m_into_us"])
+        ros_proto_ipc = max(0.0, latest["fs"]["stage_artifacts_ms"] - lt["stage_10k_ms"])
+        lines += [
+            "",
+            "### Where the Gap to Raw APFS Lives (Rust TCB vs macOS FSKit / gRPC IPC)",
+            "",
+            "| Operation | Rust TCB | macOS FSKit / gRPC IPC | Total `bazelfs` | Raw APFS | TCB Share of `bazelfs` |",
+            "|---|---:|---:|---:|---:|---:|",
+            f"| Cold `lstat` (1 lookup) | {lt['lookup_pub_us']:.2f} µs | {fskit_lookup_ipc:.1f} µs | {lb['lstat_1k_cold_us']:.1f} µs | {la['lstat_1k_cold_us']:.1f} µs | {lt['lookup_pub_us']/max(lb['lstat_1k_cold_us'],1e-6)*100.0:.2f}% |",
+            f"| `readdir` 500-entry dir | {lt['readdir_500_us']:.1f} µs | {fskit_readdir_ipc:.1f} µs | {lb['readdir_500_us']:.1f} µs | {la['readdir_500_us']:.1f} µs | {lt['readdir_500_us']/max(lb['readdir_500_us'],1e-6)*100.0:.1f}% |",
+            f"| Cold `read` 1 MiB (local CAS) | {lt['read_1m_into_us']:.1f} µs | {fskit_read1m_ipc:.1f} µs | {lb['read_1m_cold_ms']*1000.0:.1f} µs | {la['read_1m_cold_ms']*1000.0:.1f} µs | {lt['read_1m_into_us']/max(lb['read_1m_cold_ms']*1000.0,1e-6)*100.0:.1f}% |",
+            f"| Stage ~10k files | {lt['stage_10k_ms']:.2f} ms | {ros_proto_ipc:.2f} ms (gRPC+proxy) | {latest['fs']['stage_artifacts_ms']:.2f} ms | {latest['fs']['apfs_materialize_ms']:.2f} ms | {lt['stage_10k_ms']/max(latest['fs']['stage_artifacts_ms'],1e-6)*100.0:.1f}% |",
+        ]
     lines.append("")
     with open(history_md, "w") as f:
         f.write("\n".join(lines))
