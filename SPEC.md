@@ -9,7 +9,7 @@
 
 ## 2. Minimal Rust Structural TCB (`src/tcb/`, `#![forbid(unsafe_code)]`, `std` + `sha2` only)
 Total Rust TCB: **2,437 LOC** across three files:
-1. **`src/tcb/cas.rs` (552 LOC)** — SHA-256 + size verified immutable blob store (`~/.bazel/cas/blobs`), atomic write-temp-rename publish, bounded 16-entry read-only FD cache, startup sweep of orphaned `dirty/`/`tmp/` files from dead PIDs, true-LRU disk GC cap (default 10 GiB, 85% hysteresis; APFS enumeration outside `last_access` lock), direct `read_slice_into` / structurally network-free `read_slice_local_into` (D24/M3), and EOF/zero-len short-circuit before disk/network I/O (D25).
+1. **`src/tcb/cas.rs` (552 LOC)** — SHA-256 + size verified immutable blob store (`~/.bazel/cas/blobs`), atomic write-temp-rename publish, bounded 16-entry read-only FD cache, startup sweep of orphaned `dirty/`/`tmp/` files from dead PIDs, true-LRU disk GC cap (default 25 GiB, 85% hysteresis; APFS enumeration outside `last_access` lock), direct `read_slice_into` / structurally network-free `read_slice_local_into` (D24/M3), and EOF/zero-len short-circuit before disk/network I/O (D25).
 2. **`src/tcb/core.rs` (1,750 LOC)** — In-memory inode/view tree:
    - Two file states only: `Immutable(BlobId)` (0 bytes on disk until read) or `Dirty { backing: Arc<Backing>, size }` (`Mem` <= 256 KiB within global 256 MiB cap, auto-spilling to APFS `~/.bazel/cas/dirty/`).
    - Direct `read_into` (eliminates intermediate read-result `Vec<u8>` + FFI copy; explicit zero-fill over unread dirty suffix, M3/E25–E28); per-inode `write_lock` outside `State` lock with `*_local_only` returning `WouldBlock` (`EAGAIN`) and zero-fetch CoW full overwrite from offset 0 (C27/D19–D25).

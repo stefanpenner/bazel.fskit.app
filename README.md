@@ -39,7 +39,7 @@ If you run Bazel on macOS with a remote cache or RBE—especially with multiple 
 
 | Feature / Metric | Plain APFS (`bazel-out/`) | Loopback NFSv3 (`-o nonegnamecache`) | `bazel.fskit.app` (FSKit V3) |
 |---|---:|---:|---:|
-| Multi-worktree `bazel-out/` disk (~17 worktrees) | **57 GB** (accumulated) | ~0.3–4.5 GB (shared CAS) | **0.3–4.75 GB** shared CAS (10 GB LRU cap) |
+| Multi-worktree `bazel-out/` disk (~17 worktrees) | **57 GB** (accumulated) | ~0.3–4.5 GB (shared CAS) | **0.3–4.75 GB** shared CAS (25 GiB LRU cap) |
 | Network bytes fetched for untouched outputs | 100% per worktree | **0 B** | **0 B** (**99.0–100%** avoided; `154.5 GiB` saved in 65 min) |
 | Incremental edit → rebuild → test (`InitialOutputPathContents`) | ~1.6 s | ~1.5–1.8 s *(est.)* | **1.36–1.58 s** |
 | Clean 542-action remote-cache build (`starlift-analysis`, `--disk_cache=`) | **21.4 s** (`CP 2.3 s`) | ~21–23 s *(est.)* | **27.8 s** (`+6.4 s` / 1.3×; **7.3 s** warm analysis) |
@@ -49,7 +49,7 @@ If you run Bazel on macOS with a remote cache or RBE—especially with multiple 
 | AppleDouble `._*` sidecar spam | **0** | **Yes** (`._*` per file) | **0** |
 | Requires `sudo` / sleep hangs | No / No | **Yes (`sudo mount_nfs`) / Yes** | **No / No** |
 
-**Why the disk footprint drops by orders of magnitude (no compression):** blobs in `~/.bazel/cas/blobs/` are stored raw/uncompressed so `pread()` stays zero-copy through macOS's unified buffer cache. The reduction is purely **(1) lazy hydration**—remote outputs that no local process ever reads stay as ~1 KB metadata pointers in RAM (0 bytes on disk)—multiplied by **(2) cross-worktree SHA-256 deduplication** across all ~17 worktrees. *(Note: the 57 GB APFS baseline was accumulated across weeks of building many targets; `~/.bazel/cas/blobs/` grows only as unique blobs are actually read, capped at 10 GiB LRU.)*
+**Why the disk footprint drops by orders of magnitude (no compression):** blobs in `~/.bazel/cas/blobs/` are stored raw/uncompressed so `pread()` stays zero-copy through macOS's unified buffer cache. The reduction is purely **(1) lazy hydration**—remote outputs that no local process ever reads stay as ~1 KB metadata pointers in RAM (0 bytes on disk)—multiplied by **(2) cross-worktree SHA-256 deduplication** across all ~17 worktrees. *(Note: the 57 GB APFS baseline was accumulated across weeks of building many targets; `~/.bazel/cas/blobs/` grows only as unique blobs are actually read, capped at 25 GiB LRU.)*
 
 ### Honest trade-offs & what's still missing
 
@@ -59,7 +59,7 @@ If you run Bazel on macOS with a remote cache or RBE—especially with multiple 
   3. **macOS global vnode ceiling (`kern.maxvnodes = 263,168`) on large multi-worktree fleets**: once 5+ worktrees hold >263k combined inodes, `kern.num_vnodes` hits 100% and every vnode-allocating FSKit op slows **~6×** (`0.35 ms → 2.23 ms`) inside synchronous XNU vnode reclamation. `bazel.fskit --status` flags this live (`XNU vnodes (OS)`), and using `--nobuild_runfile_links` (or raising `kern.maxvnodes` on 32–128 GB Macs) prevents it.
 - **Requires a remote cache or RBE endpoint.** Bazel rejects `--experimental_remote_output_service` if both `--remote_cache` and `--remote_executor` are empty—repos without a remote cache (or `--config=offline`) must pass `--config=apfs` (or clear the flag in their repo `.bazelrc`).
 - **Single remote-cache config per mount (`~/.bazel/cas/config.json`).** Works out of the box with any REv2 `ByteStream/Read` server—**BuildBuddy**, **NativeLink**, **Buildbarn**, **EngFlow**, `bazel-remote`—including custom auth headers and mTLS (`tls_client_cert`/`tls_client_key`). If a single machine switches between multiple *different* remote caches (e.g., BuildBuddy Cloud + a separate LAN mTLS RBE cluster), per-endpoint dynamic routing isn't implemented yet; opt those configs out via `--experimental_remote_output_service=`.
-- **Automatic CAS disk LRU GC cap (default 10 GiB, configurable via `BAZELFS_CAS_MAX_BYTES`)**: `~/.bazel/cas/blobs/` automatically evicts the coldest blobs down to 85% hysteresis while keeping recently read blobs hot; re-reading an evicted blob seamlessly re-fetches and SHA-256-verifies from the remote cache.
+- **Automatic CAS disk LRU GC cap (default 25 GiB, configurable via `BAZELFS_CAS_MAX_BYTES`)**: `~/.bazel/cas/blobs/` automatically evicts the coldest blobs down to 85% hysteresis while keeping recently read blobs hot; re-reading an evicted blob seamlessly re-fetches and SHA-256-verifies from the remote cache.
 - **Fast incremental builds (`InitialOutputPathContents`)**: if no external process mutates `bazel-out/` between `FinalizeBuild` and the next `StartBuild`, `bazel.fskit.app` reports the prior clean `build_id` so Bazel skips scanning unchanged outputs.
 - **No hardlinks (`ENOTSUP`)** and **ephemeral mount views**: unmounting/rebooting drops in-memory view trees cleanly (`ESTALE`), while `~/.bazel/cas/blobs/` persists on disk.
 
@@ -177,6 +177,12 @@ readlink -f bazel-out
 Built-in lock-free telemetry (`src/metrics.rs`) covering **Latency**, **Traffic & Savings**, **Errors**, and **Saturation & Memory** across VFS ops, Bazel ROS RPCs, remote CAS ByteStream fetches, dirty RAM spills, and XNU negative-dentry invalidations:
 
 - **macOS menu-bar status item** (runs automatically under `--serve`; zero background polling—refreshes on click; disable with `BAZELFS_NO_MENUBAR=1`): shows live `Network avoided %`, CAS disk/hit rate, active worktree views, error count, plus 1-click **Open Mount Folder**, **Open Prometheus Metrics**, **Copy `~/.bazelrc` Snippet**, and **Check for Updates…**.
+- **CAS Cache Cap** under the CAS status line shows the active cap. Choose 10, 25 (default), 50, 100 or 200 GiB, or enter a whole number from 1 to 1024 GiB with **Custom…**. The extension saves the selection in `<cas_root>/cas-cap-gib` and immediately runs LRU collection when shrinking below current usage. **Run GC Now** checks the current cap without clearing the cache. A positive `BAZELFS_CAS_MAX_BYTES` in the store process takes precedence and prevents menu changes.
+- **Loopback controls** on the metrics port forward to the mounted extension. The active limit appears in `bazelfs_cas_max_bytes` and the legacy `bazelfs_cas_max_disk_bytes` gauge.
+  ```bash
+  curl -fsS -X POST 'http://127.0.0.1:9108/config/cas-cap?gib=25'
+  curl -fsS -X POST http://127.0.0.1:9108/config/gc
+  ```
 - **Terminal dashboard** (best way to check in days later):
   ```bash
   /Applications/bazel.fskit.app/Contents/MacOS/bazel.fskit --status

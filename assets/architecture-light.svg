@@ -90,7 +90,7 @@
 
   <text x="382" y="338" class="mono code-sm" fill="#116329">cas.rs</text>
   <text x="440" y="338" class="sans body" fill="#656d76">SHA-256 + size verified blob store,</text>
-  <text x="440" y="354" class="sans body" fill="#656d76">atomic rename, 16-FD cache, 10 GiB LRU</text>
+  <text x="440" y="354" class="sans body" fill="#656d76">atomic rename, 16-FD cache, 25 GiB LRU</text>
 
   <text x="382" y="378" class="mono code-sm" fill="#116329">neg.rs</text>
   <text x="440" y="378" class="sans body" fill="#656d76">524k FIFO NegTracker + causal bust_seq</text>

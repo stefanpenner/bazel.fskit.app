@@ -23,10 +23,29 @@ use tonic::server::{Grpc, NamedService, UnaryService};
 use tonic::transport::Server;
 use tonic::{codec::ProstCodec, Status};
 
-use crate::metrics::{fetch_local_http, spawn_http_metrics_server, ExtensionMetrics, ProxyMetrics};
+use crate::metrics::{proxy_http, spawn_http_metrics_server, ExtensionMetrics, ProxyMetrics};
 use crate::ros::bytestream_fetcher::RemoteCasFetcher;
 use crate::tcb::cas::{BlobId, CasStore, Fetcher};
 use crate::tcb::core::{FsCore, InodeId, NegHit, PathStat, StageFileItem, ViewId};
+
+// BatchStat can exceed tonic's default on both sides of the proxy, in either direction.
+const GRPC_MESSAGE_LIMIT: usize = 64 * 1024 * 1024;
+
+fn grpc_server<Out, In>() -> Grpc<ProstCodec<Out, In>>
+where
+    Out: Message + 'static,
+    In: Message + Default + 'static,
+{
+    Grpc::new(ProstCodec::default())
+        .max_decoding_message_size(GRPC_MESSAGE_LIMIT)
+        .max_encoding_message_size(GRPC_MESSAGE_LIMIT)
+}
+
+fn grpc_client(channel: tonic::transport::Channel) -> tonic::client::Grpc<tonic::transport::Channel> {
+    tonic::client::Grpc::new(channel)
+        .max_decoding_message_size(GRPC_MESSAGE_LIMIT)
+        .max_encoding_message_size(GRPC_MESSAGE_LIMIT)
+}
 
 // ============================================================================
 // Wire Messages matching Bazel 9.3+ `proto/bazel_output_service*.proto`
@@ -732,13 +751,13 @@ impl tonic::codegen::Service<Request<BoxBody>> for BazelRosService {
     fn call(&mut self, req: Request<BoxBody>) -> Self::Future {
         let svc = self.clone();
         match req.uri().path() {
-            "/bazel_output_service.BazelOutputService/Clean" => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(CleanSvc(svc), req).await) }),
-            "/bazel_output_service.BazelOutputService/StartBuild" => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(StartBuildSvc(svc), req).await) }),
-            "/bazel_output_service.BazelOutputService/StageArtifacts" => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(StageArtifactsSvc(svc), req).await) }),
-            STAGE_INTERNAL_PATH => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(StageArtifactsInternalSvc(svc), req).await) }),
-            "/bazel_output_service.BazelOutputService/FinalizeArtifacts" => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(FinalizeArtifactsSvc(svc), req).await) }),
-            "/bazel_output_service.BazelOutputService/FinalizeBuild" => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(FinalizeBuildSvc(svc), req).await) }),
-            "/bazel_output_service.BazelOutputService/BatchStat" => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(BatchStatSvc(svc), req).await) }),
+            "/bazel_output_service.BazelOutputService/Clean" => Box::pin(async move { Ok(grpc_server().unary(CleanSvc(svc), req).await) }),
+            "/bazel_output_service.BazelOutputService/StartBuild" => Box::pin(async move { Ok(grpc_server().unary(StartBuildSvc(svc), req).await) }),
+            "/bazel_output_service.BazelOutputService/StageArtifacts" => Box::pin(async move { Ok(grpc_server().unary(StageArtifactsSvc(svc), req).await) }),
+            STAGE_INTERNAL_PATH => Box::pin(async move { Ok(grpc_server().unary(StageArtifactsInternalSvc(svc), req).await) }),
+            "/bazel_output_service.BazelOutputService/FinalizeArtifacts" => Box::pin(async move { Ok(grpc_server().unary(FinalizeArtifactsSvc(svc), req).await) }),
+            "/bazel_output_service.BazelOutputService/FinalizeBuild" => Box::pin(async move { Ok(grpc_server().unary(FinalizeBuildSvc(svc), req).await) }),
+            "/bazel_output_service.BazelOutputService/BatchStat" => Box::pin(async move { Ok(grpc_server().unary(BatchStatSvc(svc), req).await) }),
             _ => Box::pin(async move { Ok(Status::unimplemented("unknown BazelOutputService method").into_http()) }),
         }
     }
@@ -959,7 +978,7 @@ impl RosVfsProxy {
         Req: prost::Message + Default + 'static,
         Resp: prost::Message + Default + 'static,
     {
-        let mut client = tonic::client::Grpc::new(self.upstream.clone());
+        let mut client = grpc_client(self.upstream.clone());
         client.ready().await.map_err(|e| Box::new(Status::unavailable(format!("upstream FSKit ROS unavailable: {e}"))))?;
         client
             .unary(tonic::Request::new(req), tonic::codegen::http::uri::PathAndQuery::from_static(path), ProstCodec::default())
@@ -1276,12 +1295,12 @@ impl tonic::codegen::Service<Request<BoxBody>> for RosVfsProxy {
     fn call(&mut self, req: Request<BoxBody>) -> Self::Future {
         let svc = self.clone();
         match req.uri().path() {
-            "/bazel_output_service.BazelOutputService/Clean" => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(ProxyCleanSvc(svc), req).await) }),
-            "/bazel_output_service.BazelOutputService/StartBuild" => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(ProxyStartBuildSvc(svc), req).await) }),
-            "/bazel_output_service.BazelOutputService/StageArtifacts" => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(ProxyStageArtifactsSvc(svc), req).await) }),
-            "/bazel_output_service.BazelOutputService/FinalizeArtifacts" => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(ProxyFinalizeArtifactsSvc(svc), req).await) }),
-            "/bazel_output_service.BazelOutputService/FinalizeBuild" => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(ProxyFinalizeBuildSvc(svc), req).await) }),
-            "/bazel_output_service.BazelOutputService/BatchStat" => Box::pin(async move { Ok(Grpc::new(ProstCodec::default()).unary(ProxyBatchStatSvc(svc), req).await) }),
+            "/bazel_output_service.BazelOutputService/Clean" => Box::pin(async move { Ok(grpc_server().unary(ProxyCleanSvc(svc), req).await) }),
+            "/bazel_output_service.BazelOutputService/StartBuild" => Box::pin(async move { Ok(grpc_server().unary(ProxyStartBuildSvc(svc), req).await) }),
+            "/bazel_output_service.BazelOutputService/StageArtifacts" => Box::pin(async move { Ok(grpc_server().unary(ProxyStageArtifactsSvc(svc), req).await) }),
+            "/bazel_output_service.BazelOutputService/FinalizeArtifacts" => Box::pin(async move { Ok(grpc_server().unary(ProxyFinalizeArtifactsSvc(svc), req).await) }),
+            "/bazel_output_service.BazelOutputService/FinalizeBuild" => Box::pin(async move { Ok(grpc_server().unary(ProxyFinalizeBuildSvc(svc), req).await) }),
+            "/bazel_output_service.BazelOutputService/BatchStat" => Box::pin(async move { Ok(grpc_server().unary(ProxyBatchStatSvc(svc), req).await) }),
             _ => Box::pin(async move { Ok(Status::unimplemented("unknown BazelOutputService method").into_http()) }),
         }
     }
@@ -1356,18 +1375,8 @@ pub fn run_ros_vfs_proxy(
     if metrics_port != 0 {
         let m_clone = Arc::clone(&metrics);
         let cas_clone = cas_root.clone();
-        let _ = spawn_http_metrics_server(metrics_port, move |path| match path {
-            "/healthz" => if fetch_local_http(ext_metrics_port, "/healthz").is_some() {
-                (200, "text/plain; charset=utf-8", "ok\n".into())
-            } else {
-                (503, "text/plain; charset=utf-8", "fskit extension unreachable\n".into())
-            },
-            "/metrics" | "/" => {
-                let mut body = m_clone.render_prometheus(cas_clone.as_deref());
-                if let Some(ext) = fetch_local_http(ext_metrics_port, "/metrics") { body.push_str(&ext); }
-                (200, "text/plain; version=0.0.4; charset=utf-8", body)
-            }
-            _ => (404, "text/plain; charset=utf-8", "not found\n".into()),
+        let _ = spawn_http_metrics_server(metrics_port, move |method, path| {
+            proxy_http(method, path, ext_metrics_port, &m_clone, cas_clone.as_deref())
         });
     }
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build()?;

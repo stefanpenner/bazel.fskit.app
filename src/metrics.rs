@@ -11,7 +11,7 @@ use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use crate::tcb::core::FsCore;
+use crate::tcb::core::{FsCore, FsError};
 
 /// Standard latency buckets in seconds (10 us -> 10 s), tuned for VFS, gRPC ROS, and remote CAS fetches.
 pub const LATENCY_BUCKETS_SECS: &[f64] = &[
@@ -318,6 +318,11 @@ impl ExtensionMetrics {
         let _ = writeln!(out, "# TYPE bazelfs_cas_verified_blobs gauge");
         let _ = writeln!(out, "bazelfs_cas_verified_blobs {}", snap.cas_verified_blobs);
 
+        let _ = writeln!(out, "# HELP bazelfs_cas_max_bytes Configured LRU disk cap for shared CAS blobs.");
+        let _ = writeln!(out, "# TYPE bazelfs_cas_max_bytes gauge");
+        let _ = writeln!(out, "bazelfs_cas_max_bytes {}", snap.cas_max_disk_bytes);
+
+        // Keep the original gauge for older hosts and dashboards.
         let _ = writeln!(out, "# HELP bazelfs_cas_max_disk_bytes Configured LRU disk cap for shared CAS blobs.");
         let _ = writeln!(out, "# TYPE bazelfs_cas_max_disk_bytes gauge");
         let _ = writeln!(out, "bazelfs_cas_max_disk_bytes {}", snap.cas_max_disk_bytes);
@@ -550,7 +555,7 @@ fn scan_cas_disk(cas_root: &Path) -> (u64, u64) {
 /// Spawns a tiny non-blocking HTTP/1.1 Prometheus server on `127.0.0.1:<port>` serving `/metrics` and `/healthz`.
 pub fn spawn_http_metrics_server<F>(port: u16, render: F) -> std::io::Result<SocketAddr>
 where
-    F: Fn(&str) -> (u16, &'static str, String) + Send + Sync + 'static,
+    F: Fn(&str, &str) -> HttpReply + Send + Sync + 'static,
 {
     let listener = TcpListener::bind(("127.0.0.1", port))?;
     let addr = listener.local_addr()?;
@@ -568,25 +573,43 @@ where
 
 fn handle_http_conn<F>(mut stream: TcpStream, render: &F)
 where
-    F: Fn(&str) -> (u16, &'static str, String),
+    F: Fn(&str, &str) -> HttpReply,
 {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
-    let mut req_buf = [0u8; 1024];
-    let n = match stream.read(&mut req_buf) {
-        Ok(n) if n > 0 => n,
-        _ => return,
+    // Control requests are bodyless. Wait for complete, bounded headers even over split reads.
+    let mut buf = [0u8; 8192];
+    let mut used = 0;
+    let (status, ctype, body) = loop {
+        let Ok(n) = stream.read(&mut buf[used..]) else { return };
+        if n == 0 { return; }
+        used += n;
+        let mut headers = [httparse::EMPTY_HEADER; 48];
+        let mut req = httparse::Request::new(&mut headers);
+        match req.parse(&buf[..used]) {
+            Ok(httparse::Status::Partial) => continue,
+            Err(_) => break (400, TEXT, "invalid HTTP request\n".into()),
+            Ok(httparse::Status::Complete(_)) => {}
+        }
+        let method = req.method.unwrap_or_default();
+        if method == "POST" {
+            // No browser-originated mutations or non-loopback Host headers.
+            let expected = format!("127.0.0.1:{}", stream.local_addr().unwrap().port());
+            let local = req.headers.iter().any(|h| h.name.eq_ignore_ascii_case("host")
+                && (h.value == b"127.0.0.1" || h.value == expected.as_bytes()));
+            if !local || req.headers.iter().any(|h| h.name.eq_ignore_ascii_case("origin")) {
+                break (403, TEXT, "local requests only\n".into());
+            }
+        }
+        break render(method, req.path.unwrap_or_default());
     };
-    let req_line = std::str::from_utf8(&req_buf[..n])
-        .unwrap_or("")
-        .lines()
-        .next()
-        .unwrap_or("");
-    let path = req_line.split_whitespace().nth(1).unwrap_or("/");
-    let (status, ctype, body) = render(path);
     let reason = match status {
         200 => "OK",
+        400 => "Bad Request",
+        403 => "Forbidden",
         404 => "Not Found",
+        409 => "Conflict",
+        500 => "Internal Server Error",
         503 => "Service Unavailable",
         _ => "Error",
     };
@@ -599,13 +622,123 @@ where
 
 /// Fetches a local HTTP/1.1 endpoint (e.g., `127.0.0.1:9109/metrics`) with a short timeout.
 pub fn fetch_local_http(port: u16, path: &str) -> Option<String> {
+    let (status, body) = local_http(port, "GET", path)?;
+    (status == 200).then_some(body)
+}
+
+fn local_http(port: u16, method: &str, path: &str) -> Option<(u16, String)> {
     let addr: SocketAddr = format!("127.0.0.1:{port}").parse().ok()?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(500)).ok()?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-    let req = format!("GET {path} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+    let timeout = if method == "POST" { 30 } else { 2 };
+    stream.set_read_timeout(Some(Duration::from_secs(timeout))).ok()?;
+    let req = format!("{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
     stream.write_all(req.as_bytes()).ok()?;
     let mut raw = String::new();
     stream.read_to_string(&mut raw).ok()?;
-    let (_, body) = raw.split_once("\r\n\r\n")?;
-    Some(body.to_string())
+    let (head, body) = raw.split_once("\r\n\r\n")?;
+    Some((head.split_whitespace().nth(1)?.parse().ok()?, body.to_string()))
+}
+
+pub type HttpReply = (u16, &'static str, String);
+const TEXT: &str = "text/plain; charset=utf-8";
+const PROM: &str = "text/plain; version=0.0.4; charset=utf-8";
+
+/// The extension alone owns the live store and writes the cap before acknowledging it.
+pub fn extension_http(method: &str, path: &str, metrics: &ExtensionMetrics, core: &FsCore) -> HttpReply {
+    match (method, path) {
+        ("GET", "/healthz") => (200, TEXT, "ok\n".into()),
+        ("GET", "/metrics" | "/") => (200, PROM, metrics.render_prometheus(core)),
+        ("POST", "/config/gc") => {
+            let (blobs, bytes) = core.cas().run_gc();
+            (200, TEXT, format!("evicted_blobs={blobs} freed_bytes={bytes}\n"))
+        }
+        ("POST", p) if p.split('?').next() == Some("/config/cas-cap") => {
+            let gib = p.strip_prefix("/config/cas-cap?gib=")
+                .and_then(|v| v.parse::<u64>().ok()).unwrap_or(0);
+            match core.cas().set_cap_gib(gib) {
+                Ok(()) => (200, TEXT, format!("cap_gib={gib}\n")),
+                Err(FsError::InvalidInput) => (400, TEXT, "Expected ?gib=1 through 1024.\n".into()),
+                Err(FsError::PermissionDenied) => (409, TEXT, "BAZELFS_CAS_MAX_BYTES overrides the cache cap.\n".into()),
+                Err(_) => (500, TEXT, "Could not save the cache cap.\n".into()),
+            }
+        }
+        _ => (404, TEXT, "not found\n".into()),
+    }
+}
+
+pub(crate) fn proxy_http(
+    method: &str, path: &str, ext_port: u16, metrics: &ProxyMetrics, cas_root: Option<&Path>,
+) -> HttpReply {
+    let unavailable = || (503, TEXT, "fskit extension unreachable\n".into());
+    match (method, path) {
+        ("GET", "/healthz") => match fetch_local_http(ext_port, path) {
+            Some(body) => (200, TEXT, body),
+            None => unavailable(),
+        },
+        ("GET", "/metrics" | "/") => {
+            let mut body = metrics.render_prometheus(cas_root);
+            if let Some(ext) = fetch_local_http(ext_port, "/metrics") { body.push_str(&ext); }
+            (200, PROM, body)
+        }
+        ("POST", p) if matches!(p.split('?').next(), Some("/config/cas-cap" | "/config/gc")) => {
+            match local_http(ext_port, "POST", p) {
+                Some((status, body)) => (status, TEXT, body),
+                None => unavailable(),
+            }
+        }
+        _ => (404, TEXT, "not found\n".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::tcb::cas::{CasStore, NoopFetcher};
+    use std::fs;
+
+    #[test]
+    fn live_cas_controls_through_proxy() {
+        let root = std::env::temp_dir().join(format!("devfs-http-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let store = Arc::new(CasStore::open_with_override(&root, None).unwrap());
+        let core = Arc::new(FsCore::new(store.clone(), Arc::new(NoopFetcher), 501, 20));
+        let weak = Arc::downgrade(&core);
+        let metrics = ExtensionMetrics::new();
+        let ext = spawn_http_metrics_server(0, move |method, path| {
+            extension_http(method, path, &metrics, &weak.upgrade().unwrap())
+        }).unwrap();
+        let proxy_metrics = ProxyMetrics::new();
+        let proxy = spawn_http_metrics_server(0, move |method, path| {
+            proxy_http(method, path, ext.port(), &proxy_metrics, None)
+        }).unwrap();
+        let request = |method, path: &str| local_http(proxy.port(), method, path).unwrap();
+        assert_eq!(request("GET", "/config/cas-cap?gib=1").0, 404);
+        for invalid in ["0", "1025", "18446744073709551616", "-1", "1.5", ""] {
+            assert_eq!(request("POST", &format!("/config/cas-cap?gib={invalid}")).0, 400);
+        }
+        assert_eq!(store.max_disk_bytes(), 25 << 30);
+        assert!(!root.join("cas-cap-gib").exists());
+
+        // A sparse file exercises a real over-cap scan without writing a GiB of data.
+        let shard = root.join("blobs/aa");
+        fs::create_dir(&shard).unwrap();
+        let blob = shard.join("a".repeat(64));
+        let create_blob = || fs::File::create(&blob).unwrap().set_len(2 << 30).unwrap();
+        create_blob();
+        assert_eq!(request("POST", "/config/cas-cap?gib=1").0, 200);
+        assert!(!blob.exists());
+        assert_eq!(store.evicted_stats(), (1, 2 << 30));
+        assert_eq!(fs::read_to_string(root.join("cas-cap-gib")).unwrap(), "1\n");
+        let metrics = fetch_local_http(proxy.port(), "/metrics").unwrap();
+        for gauge in ["bazelfs_cas_max_bytes", "bazelfs_cas_max_disk_bytes"] {
+            assert!(metrics.lines().any(|l| l == format!("{gauge} 1073741824")));
+        }
+        create_blob();
+        assert_eq!(request("POST", "/config/gc").0, 200);
+        assert!(!blob.exists());
+        assert_eq!(store.evicted_stats(), (2, 4 << 30));
+        assert_eq!(request("POST", "/config/cas-cap?gib=50").0, 200);
+        assert_eq!(store.max_disk_bytes(), 50 << 30);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

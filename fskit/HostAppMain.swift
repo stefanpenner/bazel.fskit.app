@@ -39,6 +39,11 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
     private let mountRoot: String
     private let listenPort: UInt16
     private let metricsPort: UInt16
+    private let extMetricsPort: UInt16
+    private let capFile: URL
+    private let capMenu = NSMenu(title: "CAS Cache Cap")
+    private let presets = [10, 25, 50, 100, 200]
+    private var controlPending = false
     private let updater: SPUStandardUpdaterController?
 
     private let headerItem = NSMenuItem(title: "bazel.fskit.app", action: nil, keyEquivalent: "")
@@ -47,10 +52,12 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
     private let casItem = NSMenuItem(title: "CAS: —", action: nil, keyEquivalent: "")
     private let healthItem = NSMenuItem(title: "Views: —", action: nil, keyEquivalent: "")
 
-    init(mountRoot: String, listenPort: UInt16, metricsPort: UInt16, updater: SPUStandardUpdaterController?) {
+    init(mountRoot: String, casRoot: String, listenPort: UInt16, metricsPort: UInt16, extMetricsPort: UInt16, updater: SPUStandardUpdaterController?) {
         self.mountRoot = mountRoot
         self.listenPort = listenPort
         self.metricsPort = metricsPort
+        self.extMetricsPort = extMetricsPort
+        self.capFile = URL(fileURLWithPath: casRoot).appendingPathComponent("cas-cap-gib")
         self.updater = updater
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
@@ -75,6 +82,17 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
         menu.addItem(mountInfoItem)
         menu.addItem(netItem)
         menu.addItem(casItem)
+        let capItem = menu.addItem(withTitle: capMenu.title, action: nil, keyEquivalent: "")
+        capItem.submenu = capMenu
+        for gib in presets {
+            let title = gib == 25 ? "25 GiB (Default)" : "\(gib) GiB"
+            let item = capMenu.addItem(withTitle: title, action: #selector(selectCap(_:)), keyEquivalent: "")
+            item.tag = gib
+            item.target = self
+        }
+        capMenu.addItem(withTitle: "Custom…", action: #selector(customCap), keyEquivalent: "").target = self
+        capMenu.addItem(.separator())
+        capMenu.addItem(withTitle: "Run GC Now", action: #selector(runGC), keyEquivalent: "").target = self
         menu.addItem(healthItem)
         menu.addItem(.separator())
 
@@ -109,7 +127,8 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
         guard let body = DevFSHostApp.fetchMetrics(port: metricsPort, path: "/metrics") else {
             headerItem.title = "bazel.fskit.app v\(ver)  [OFFLINE]"
             netItem.title = "Metrics unreachable on :\(metricsPort)"
-            casItem.title = ""
+            updateCapChecks(bytes: 0)
+            casItem.title = "CAS: unavailable"
             healthItem.title = ""
             return
         }
@@ -118,9 +137,10 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
         let netBytes = DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_network_fetch_bytes_total")
         let casLocal = DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_reads_total", labelMatch: "source=\"local\"")
         let casRemote = DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_reads_total", labelMatch: "source=\"remote\"")
-        let casBlobs = UInt64(DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_blobs"))
+        let casBlobs = UInt64(DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_disk_blobs"))
         let casBytes = DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_disk_bytes")
-        let casCap = DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_max_bytes")
+        let casCap = DevFSHostApp.casCapBytes(lines)
+        updateCapChecks(bytes: casCap)
         let views = UInt64(DevFSHostApp.parseMetricValue(lines, name: "bazelfs_active_views"))
         let errs = UInt64(
             DevFSHostApp.sumMetric(lines, name: "bazelfs_vfs_errors_total")
@@ -142,6 +162,92 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
         let capStr = casCap > 0 ? " / \(DevFSHostApp.fmtBytes(casCap))" : ""
         casItem.title = String(format: "CAS: %llu blobs (%@%@) • %.1f%% local hit", casBlobs, DevFSHostApp.fmtBytes(casBytes), capStr, hitPct)
         healthItem.title = "Active views: \(views) • Errors: \(errs)"
+    }
+
+    private func updateCapChecks(bytes: Double) {
+        let gib = bytes / 1_073_741_824
+        let custom = gib > 0 && !presets.contains(where: { Double($0) == gib })
+        for item in capMenu.items {
+            if item.tag > 0 {
+                item.state = Double(item.tag) == gib ? .on : .off
+            } else if item.action == #selector(customCap) {
+                item.state = custom ? .on : .off
+            }
+        }
+    }
+
+    @objc private func selectCap(_ sender: NSMenuItem) {
+        submitControl(gib: sender.tag)
+    }
+
+    @objc private func customCap() {
+        let alert = NSAlert()
+        alert.messageText = "Custom CAS Cache Cap"
+        alert.informativeText = "Enter a whole number from 1 to 1024 GiB."
+        let field = NSTextField(frame: NSRect(x: 0, y: 0, width: 200, height: 24))
+        field.placeholderString = "GiB"
+        alert.accessoryView = field
+        alert.window.initialFirstResponder = field
+        alert.addButton(withTitle: "Apply")
+        alert.addButton(withTitle: "Cancel")
+        while alert.runModal() == .alertFirstButtonReturn {
+            if let gib = Int(field.stringValue.trimmingCharacters(in: .whitespacesAndNewlines)),
+               (1...1024).contains(gib) {
+                submitControl(gib: gib)
+                return
+            }
+            alert.informativeText = "Invalid cap. Enter a whole number from 1 to 1024 GiB."
+            field.selectText(nil)
+        }
+    }
+
+    @objc private func runGC() {
+        submitControl(gib: nil)
+    }
+
+    private func showNotice(_ message: String) {
+        let alert = NSAlert()
+        alert.messageText = "CAS Cache"
+        alert.informativeText = message
+        alert.runModal()
+    }
+
+    private func submitControl(gib: Int?) {
+        guard !controlPending else { NSSound.beep(); return }
+        controlPending = true
+        Task {
+            defer { controlPending = false }
+            let path = gib.map { "/config/cas-cap?gib=\($0)" } ?? "/config/gc"
+            // The extension can be ready before the host proxy has bound its port.
+            for port in [metricsPort, extMetricsPort] where port != 0 {
+                guard let url = URL(string: "http://127.0.0.1:\(port)\(path)") else { continue }
+                var request = URLRequest(url: url, timeoutInterval: 35)
+                request.httpMethod = "POST"
+                do {
+                    let (data, response) = try await URLSession.shared.data(for: request)
+                    let status = (response as? HTTPURLResponse)?.statusCode
+                    if status == 503 || status == 404 { continue }
+                    guard status == 200 else {
+                        showNotice(String(decoding: data, as: UTF8.self))
+                        return
+                    }
+                    if let gib { updateCapChecks(bytes: Double(gib) * 1_073_741_824) }
+                    return
+                } catch let error as URLError where error.code == .cannotConnectToHost {
+                    continue
+                } catch {
+                    showNotice(error.localizedDescription)
+                    return
+                }
+            }
+            guard let gib else { showNotice("GC requires a running FSKit extension."); return }
+            do {
+                try "\(gib)\n".write(to: capFile, atomically: true, encoding: .utf8)
+                showNotice("Live controls are unavailable. Saved \(gib) GiB for the next mount.")
+            } catch {
+                showNotice("Could not save the cap. \(error.localizedDescription)")
+            }
+        }
     }
 
     @objc private func openMountFolder() {
@@ -327,6 +433,8 @@ struct DevFSHostApp {
             MainActor.assumeIsolated {
                 runBackgroundAppLoop(
                     mountRoot: mountRoot,
+                    casRoot: casRoot,
+                    extMetricsPort: extMetricsPort,
                     listenPort: listenPort,
                     metricsPort: metricsPort,
                     enableAutoUpdate: enableAutoUpdate,
@@ -361,6 +469,8 @@ struct DevFSHostApp {
     @MainActor
     private static func runBackgroundAppLoop(
         mountRoot: String,
+        casRoot: String,
+        extMetricsPort: UInt16,
         listenPort: UInt16,
         metricsPort: UInt16,
         enableAutoUpdate: Bool,
@@ -386,7 +496,8 @@ struct DevFSHostApp {
             controller = c
         }
         let menuBar = enableMenuBar
-            ? MenuBarController(mountRoot: mountRoot, listenPort: listenPort, metricsPort: metricsPort, updater: controller)
+            ? MenuBarController(mountRoot: mountRoot, casRoot: casRoot, listenPort: listenPort,
+                                metricsPort: metricsPort, extMetricsPort: extMetricsPort, updater: controller)
             : nil
         withExtendedLifetime((delegate, controller, menuBar)) {
             app.run()
@@ -406,6 +517,11 @@ struct DevFSHostApp {
         task.resume()
         _ = sem.wait(timeout: .now() + 2.5)
         return result
+    }
+
+    fileprivate static func casCapBytes(_ lines: [String]) -> Double {
+        let cap = parseMetricValue(lines, name: "bazelfs_cas_max_bytes")
+        return cap > 0 ? cap : parseMetricValue(lines, name: "bazelfs_cas_max_disk_bytes")
     }
 
     fileprivate static func parseMetricValue(_ lines: [String], name: String, labelMatch: String? = nil) -> Double {
@@ -571,7 +687,7 @@ struct DevFSHostApp {
         let dirtySpills = UInt64(parseMetricValue(lines, name: "bazelfs_dirty_spills_total"))
         let casDiskBlobs = UInt64(parseMetricValue(lines, name: "bazelfs_cas_disk_blobs"))
         let casDiskBytes = parseMetricValue(lines, name: "bazelfs_cas_disk_bytes")
-        let casMaxBytes = parseMetricValue(lines, name: "bazelfs_cas_max_disk_bytes")
+        let casMaxBytes = casCapBytes(lines)
         let casEvictedBlobs = UInt64(parseMetricValue(lines, name: "bazelfs_cas_evicted_blobs_total"))
         let casEvictedBytes = parseMetricValue(lines, name: "bazelfs_cas_evicted_bytes_total")
         let rss = liveProcessRSSBytes()

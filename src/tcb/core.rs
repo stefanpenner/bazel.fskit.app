@@ -522,6 +522,8 @@ impl FsCore {
 
     pub fn root_ino(&self) -> InodeId { ROOT_INO }
 
+    pub(crate) fn cas(&self) -> &CasStore { &self.cas }
+
     pub fn telemetry_snapshot(&self) -> CoreSnapshot {
         let st = self.state.read().unwrap();
         let neg = self.neg_entries.lock().unwrap();

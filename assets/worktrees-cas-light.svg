@@ -116,7 +116,7 @@
   <text x="872" y="135" text-anchor="middle" class="mono code-sm" fill="#116329">~/.bazel/cas/blobs/</text>
   <text x="780" y="164" class="sans body" fill="#656d76">Uncompressed raw blobs read</text>
   <text x="780" y="181" class="sans body" fill="#656d76">zero-copy via macOS UBC.</text>
-  <text x="780" y="203" class="sans body" fill="#656d76">10 GiB LRU cap (85% GC);</text>
+  <text x="780" y="203" class="sans body" fill="#656d76">25 GiB LRU cap (85% GC);</text>
   <text x="780" y="220" class="sans body" fill="#656d76">evicted blobs auto-heal on read.</text>
 
   <!-- Arrow from Remote up to Local CAS (verify & persist) -->

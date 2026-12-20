@@ -12,7 +12,12 @@ use sha2::{Digest, Sha256};
 use crate::tcb::core::FsError;
 
 pub const MAX_FILE_SIZE: u64 = 16 * 1024 * 1024 * 1024; // 16 GiB logical cap (B36)
-pub const DEFAULT_MAX_CAS_BYTES: u64 = 10 * 1024 * 1024 * 1024; // 10 GiB default LRU CAS disk cap
+const GIB: u64 = 1024 * 1024 * 1024;
+pub const DEFAULT_MAX_CAS_BYTES: u64 = 25 * GIB;
+
+fn cap_bytes(gib: u64) -> Option<u64> {
+    (1..=1024).contains(&gib).then(|| gib * GIB)
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
 pub struct BlobId {
@@ -74,6 +79,8 @@ pub struct CasStore {
     dirty_dir: PathBuf,
     tmp_seq: AtomicU64,
     hash_ops: AtomicU64,
+    cap_path: PathBuf,
+    cap_from_env: bool,
     max_disk_bytes: AtomicU64,
     approx_disk_bytes: AtomicU64,
     publishes: AtomicU64,
@@ -91,7 +98,12 @@ pub struct CasStore {
 
 impl CasStore {
     pub fn open(root: impl AsRef<Path>) -> Result<Self, FsError> {
-        let root = root.as_ref();
+        let env_cap = std::env::var("BAZELFS_CAS_MAX_BYTES").ok()
+            .and_then(|s| s.parse::<u64>().ok()).filter(|&v| v > 0);
+        Self::open_with_override(root.as_ref(), env_cap)
+    }
+
+    pub(crate) fn open_with_override(root: &Path, env_cap: Option<u64>) -> Result<Self, FsError> {
         let (blobs_dir, tmp_dir, dirty_dir) =
             (root.join("blobs"), root.join("tmp"), root.join("dirty"));
         for d in [&blobs_dir, &tmp_dir, &dirty_dir] {
@@ -115,17 +127,19 @@ impl CasStore {
             }
         }
         let initial_bytes = scan_blobs_bytes(&blobs_dir);
-        let max_bytes = std::env::var("BAZELFS_CAS_MAX_BYTES")
-            .ok()
-            .and_then(|s| s.parse::<u64>().ok())
-            .filter(|&v| v > 0)
-            .unwrap_or(DEFAULT_MAX_CAS_BYTES);
+        let cap_path = root.join("cas-cap-gib");
+        let max_bytes = env_cap.or_else(|| {
+            let saved = fs::read_to_string(&cap_path).ok()?;
+            cap_bytes(saved.trim().parse().ok()?)
+        }).unwrap_or(DEFAULT_MAX_CAS_BYTES);
         let store = Self {
             blobs_dir,
             tmp_dir,
             dirty_dir,
             tmp_seq: AtomicU64::new(1),
             hash_ops: AtomicU64::new(0),
+            cap_path,
+            cap_from_env: env_cap.is_some(),
             max_disk_bytes: AtomicU64::new(max_bytes),
             approx_disk_bytes: AtomicU64::new(initial_bytes),
             publishes: AtomicU64::new(0),
@@ -154,6 +168,31 @@ impl CasStore {
         self
     }
 
+    /// Serialize persistence, publication and collection with other cap changes and GC.
+    /// No filesystem view lock is held while scanning the disk.
+    pub(crate) fn set_cap_gib(&self, gib: u64) -> Result<(), FsError> {
+        let bytes = cap_bytes(gib).ok_or(FsError::InvalidInput)?;
+        if self.cap_from_env { return Err(FsError::PermissionDenied); }
+        let _guard = self.gc_lock.lock().unwrap();
+        let (tmp, mut file) = self.create_unique_tmp()?;
+        let saved = writeln!(file, "{gib}").and_then(|_| file.sync_all());
+        drop(file);
+        if let Err(err) = saved.and_then(|_| fs::rename(&tmp, &self.cap_path)) {
+            let _ = fs::remove_file(tmp);
+            return Err(io_err(err));
+        }
+        let previous = self.max_disk_bytes.swap(bytes, Ordering::Relaxed);
+        if bytes < previous || self.approx_disk_bytes.load(Ordering::Relaxed) > bytes {
+            self.gc_locked(bytes);
+        }
+        Ok(())
+    }
+
+    pub(crate) fn run_gc(&self) -> (u64, u64) {
+        let _guard = self.gc_lock.lock().unwrap();
+        self.gc_locked(self.max_disk_bytes())
+    }
+
     pub fn evicted_stats(&self) -> (u64, u64) {
         (self.evicted_blobs.load(Ordering::Relaxed), self.evicted_bytes.load(Ordering::Relaxed))
     }
@@ -172,6 +211,10 @@ impl CasStore {
     /// and future readers seamlessly re-fetch & SHA-256-verify from upstream CAS.
     pub fn gc_to_max_bytes(&self, max_bytes: u64) -> (u64, u64) {
         let Ok(_g) = self.gc_lock.try_lock() else { return (0, 0); };
+        self.gc_locked(max_bytes)
+    }
+
+    fn gc_locked(&self, max_bytes: u64) -> (u64, u64) {
         let Ok(shards) = fs::read_dir(&self.blobs_dir) else { return (0, 0); };
         // Enumerate APFS metadata OUTSIDE `last_access` lock so concurrent immutable reads never block (C28).
         let mut disk_entries: Vec<(u64, String, PathBuf, u64)> = Vec::new();
@@ -509,8 +552,11 @@ impl CasStore {
         self.touch_lru(&id.hex());
         let approx = self.approx_disk_bytes.fetch_add(id.size, Ordering::Relaxed) + id.size;
         let max_b = self.max_disk_bytes.load(Ordering::Relaxed);
-        if max_b > 0 && approx > max_b && self.publishes.fetch_add(1, Ordering::Relaxed).is_multiple_of(32) {
-            self.gc_to_max_bytes(max_b);
+        if max_b > 0 && approx > max_b && self.publishes.fetch_add(1, Ordering::Relaxed).is_multiple_of(32)
+            && let Ok(_guard) = self.gc_lock.try_lock()
+        {
+            // A live cap change may have completed since the initial threshold check.
+            self.gc_locked(self.max_disk_bytes());
         }
         Ok(())
     }
@@ -549,4 +595,34 @@ fn remove_corrupt(path: &Path) -> io::Result<()> {
 
 pub(crate) fn io_err(e: io::Error) -> FsError {
     FsError::Io(e.to_string())
+}
+
+#[cfg(test)]
+mod cap_tests {
+    use super::*;
+
+    #[test]
+    fn default_persisted_cap_and_environment_precedence() {
+        let root = std::env::temp_dir().join(format!("devfs-cap-{}", std::process::id()));
+        fs::create_dir(&root).unwrap();
+        let open = |env| CasStore::open_with_override(&root, env).unwrap();
+        let cas = open(None);
+        assert_eq!(cas.max_disk_bytes(), 25 * GIB);
+        cas.set_cap_gib(1024).unwrap();
+        assert_eq!(open(None).max_disk_bytes(), 1024 * GIB);
+        let overridden = open(Some(123456));
+        assert_eq!(overridden.max_disk_bytes(), 123456);
+        assert_eq!(overridden.set_cap_gib(10), Err(FsError::PermissionDenied));
+        assert_eq!(open(None).max_disk_bytes(), 1024 * GIB);
+        for invalid in ["0", "1025", "broken"] {
+            fs::write(&cas.cap_path, invalid).unwrap();
+            assert_eq!(open(None).max_disk_bytes(), 25 * GIB);
+        }
+        // A failed atomic rename must leave the live cap untouched.
+        fs::remove_file(&cas.cap_path).unwrap();
+        fs::create_dir(&cas.cap_path).unwrap();
+        assert!(cas.set_cap_gib(25).is_err());
+        assert_eq!(cas.max_disk_bytes(), 1024 * GIB);
+        fs::remove_dir_all(root).unwrap();
+    }
 }

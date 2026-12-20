@@ -182,6 +182,7 @@ dependencies = [
 name = "devfs"
 version = "0.3.0"
 dependencies = [
+ "httparse",
  "prost",
  "prost-types",
  "sha2",

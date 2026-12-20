@@ -8,7 +8,7 @@ use std::slice;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 
-use devfs::metrics::{spawn_http_metrics_server, ExtensionMetrics};
+use devfs::metrics::{extension_http, spawn_http_metrics_server, ExtensionMetrics};
 use devfs::ros::bytestream_fetcher::{RemoteCasConfig, RemoteCasFetcher};
 use devfs::ros::{BazelRosService, RosServer};
 use devfs::tcb::cas::CasStore;
@@ -20,17 +20,14 @@ static EXT_METRICS_SLOT: OnceLock<RwLock<Option<ExtMetricsTarget>>> = OnceLock::
 fn register_extension_metrics(metrics: &Arc<ExtensionMetrics>, core: &Arc<FsCore>) {
     let slot = EXT_METRICS_SLOT.get_or_init(|| {
         let cell: RwLock<Option<ExtMetricsTarget>> = RwLock::new(None);
-        let _ = spawn_http_metrics_server(9109, move |path| {
+        let _ = spawn_http_metrics_server(9109, move |method, path| {
             let pair = EXT_METRICS_SLOT
                 .get()
                 .and_then(|s| s.read().ok().and_then(|g| g.clone()))
                 .and_then(|(wm, wc)| Some((wm.upgrade()?, wc.upgrade()?)));
-            match (path, pair) {
-                ("/healthz", Some(_)) => (200, "text/plain; charset=utf-8", "ok\n".into()),
-                ("/healthz", None) => (503, "text/plain; charset=utf-8", "volume unloaded\n".into()),
-                ("/metrics" | "/", Some((m, c))) => (200, "text/plain; version=0.0.4; charset=utf-8", m.render_prometheus(&c)),
-                ("/metrics" | "/", None) => (503, "text/plain; charset=utf-8", "volume unloaded\n".into()),
-                _ => (404, "text/plain; charset=utf-8", "not found\n".into()),
+            match pair {
+                Some((m, c)) => extension_http(method, path, &m, &c),
+                None => (503, "text/plain; charset=utf-8", "volume unloaded\n".into()),
             }
         });
         cell

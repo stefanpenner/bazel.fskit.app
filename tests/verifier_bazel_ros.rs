@@ -755,3 +755,93 @@ fn ros_proxy_restart_mid_build_recovers_view_root_without_deadline_exceeded() {
     ros.shutdown();
     let _ = fs::remove_dir_all(&base);
 }
+
+#[test]
+fn batch_stat_over_five_mib_each_way_through_proxy() {
+    use devfs::ros::RosProxyServer;
+    use devfs::tcb::cas::NoopFetcher;
+
+    let base = tmp_dir("large_batch_stat");
+    let mount = base.join("mnt");
+    fs::create_dir_all(&mount).unwrap();
+    let cas = Arc::new(CasStore::open(base.join("cas")).unwrap());
+    let core = Arc::new(FsCore::new(cas, Arc::new(NoopFetcher), 501, 20));
+    let ros = RosServer::start(core, mount.clone()).unwrap();
+    let proxy = RosProxyServer::start(ros.addr().port(), mount.clone()).unwrap();
+    check_large_batch_stat(proxy.addr(), mount);
+    proxy.shutdown();
+    ros.shutdown();
+    fs::remove_dir_all(base).unwrap();
+}
+
+#[test]
+#[ignore = "requires the installed ROS proxy and mounted FSKit extension"]
+fn live_batch_stat_over_five_mib_each_way() {
+    let mount = std::env::var_os("BAZELFS_MNT").map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(std::env::var_os("HOME").unwrap()).join(".bazel/mnt"));
+    check_large_batch_stat("127.0.0.1:8980".parse().unwrap(), mount);
+}
+
+fn check_large_batch_stat(addr: SocketAddr, mount: PathBuf) {
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        let channel = Endpoint::from_shared(format!("http://{addr}")).unwrap()
+            .connect().await.unwrap();
+        let mut client = Grpc::new(channel)
+            .max_encoding_message_size(64 * 1024 * 1024)
+            .max_decoding_message_size(64 * 1024 * 1024);
+        let output_base_id = format!("large_batch_probe_{}", std::process::id());
+        let build_id = format!("{output_base_id}-b1");
+        client.ready().await.unwrap();
+        client.unary(
+            tonic::Request::new(StartBuildRequest {
+                version: 1, output_base_id: output_base_id.clone(), build_id: build_id.clone(),
+                output_path_prefix: mount.to_string_lossy().into_owned(), ..Default::default()
+            }),
+            PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StartBuild"),
+            ProstCodec::<_, StartBuildResponse>::default(),
+        ).await.unwrap();
+
+        // Repeat a single staged file so both protobufs are large without a huge tree.
+        let path = "x".repeat(160);
+        let locator = blob_to_locator_any(BlobId::from_bytes(b"large batch"));
+        client.ready().await.unwrap();
+        let staged = client.unary(
+            tonic::Request::new(StageArtifactsRequest {
+                build_id: build_id.clone(),
+                artifacts: vec![StageArtifact { path: path.clone(), locator: Some(locator.clone()) }],
+            }),
+            PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StageArtifacts"),
+            ProstCodec::<_, StageArtifactsResponse>::default(),
+        ).await.unwrap().into_inner();
+        assert_eq!(staged.responses[0].status.as_ref().unwrap().code, 0);
+
+        const COUNT: usize = 50_000;
+        let req = BatchStatRequest { build_id, paths: vec![path; COUNT] };
+        let request_bytes = req.encoded_len();
+        assert!(request_bytes > 5 * 1024 * 1024);
+        client.ready().await.unwrap();
+        let resp = client.unary(
+            tonic::Request::new(req),
+            PathAndQuery::from_static("/bazel_output_service.BazelOutputService/BatchStat"),
+            ProstCodec::<_, BatchStatResponse>::default(),
+        ).await;
+        // Remove only the probe view, even if an older deployed server rejected the RPC.
+        client.ready().await.unwrap();
+        client.unary(
+            tonic::Request::new(CleanRequest { output_base_id }),
+            PathAndQuery::from_static("/bazel_output_service.BazelOutputService/Clean"),
+            ProstCodec::<_, CleanResponse>::default(),
+        ).await.unwrap();
+        let resp = resp.expect("large BatchStat must succeed without OutOfRange").into_inner();
+        eprintln!("BatchStat request={request_bytes} bytes response={} bytes", resp.encoded_len());
+        assert!(resp.encoded_len() > 5 * 1024 * 1024);
+        assert_eq!(resp.responses.len(), COUNT);
+        for item in resp.responses {
+            let Some(BatchStatType::File(file)) = item.stat.and_then(|s| s.r#type) else {
+                panic!("expected a staged file");
+            };
+            assert_eq!(file.locator.as_ref(), Some(&locator));
+        }
+    });
+}

@@ -10,7 +10,6 @@ use std::time::{Duration, Instant};
 use prost::Message;
 use tokio::runtime::Runtime;
 use tokio_stream::StreamExt;
-use tonic::client::Grpc;
 use tonic::codec::ProstCodec;
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::metadata::{MetadataKey, MetadataValue};
@@ -193,8 +192,7 @@ impl Fetcher for RemoteCasFetcher {
         };
 
         let res = self.rt.block_on(async move {
-            let mut grpc = Grpc::new(channel)
-                .max_decoding_message_size(64 * 1024 * 1024);
+            let mut grpc = super::grpc_client(channel);
             grpc.ready()
                 .await
                 .map_err(|e| FsError::Io(format!("grpc ready: {e}")))?;

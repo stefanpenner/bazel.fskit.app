@@ -6,7 +6,7 @@ The Rust structural Trusted Computing Base (`src/tcb/`) is **2,437 LOC** of 100%
 
 1. **`src/tcb/cas.rs` (552 LOC, ~3 min)**
    - `BlobId` (`sha256` + `size` always coupled); `CasStore::open` orphan sweep; `put_verified` atomic `0444` publish.
-   - `gc_to_max_bytes`: true-LRU disk cap (10 GiB, 85% hysteresis) enumerating APFS metadata *outside* `last_access` lock (C28).
+   - `gc_to_max_bytes`: true-LRU disk cap (25 GiB, 85% hysteresis) enumerating APFS metadata *outside* `last_access` lock (C28).
    - `read_slice_into` / `read_slice_local_into`: direct reads into caller buffer with whole-blob verification + eviction retry (M3/E25–E26); structurally network-free local path (D24); EOF/zero-len short-circuit (D25).
 
 2. **`src/tcb/neg.rs` (135 LOC, ~1.5 min)**
