@@ -12,8 +12,8 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 
-use devfs::tcb::cas::{CasStore, NoopFetcher};
-use devfs::tcb::core::{FsCore, StageFileItem};
+use bazelfs::tcb::cas::{CasStore, NoopFetcher};
+use bazelfs::tcb::core::{FsCore, StageFileItem};
 
 struct CleanupDir(PathBuf);
 impl Drop for CleanupDir {
@@ -24,7 +24,7 @@ impl Drop for CleanupDir {
 
 fn tmp_dir(tag: &str) -> PathBuf {
     let p = std::env::temp_dir().join(format!(
-        "devfs_tcb_bench_{}_{}_{}",
+        "bazelfs_tcb_bench_{}_{}_{}",
         tag,
         std::process::id(),
         std::time::SystemTime::now()

@@ -1,4 +1,4 @@
-//! Mechanical Verifier for devfs TCB (CAS Integrity, Concurrency Races, Namespace Rules,
+//! Mechanical Verifier for bazelfs TCB (CAS Integrity, Concurrency Races, Namespace Rules,
 //! 1,500-Step POSIX Model Checker, FIFO NegTracker, Causal BustTracker, RAII RpcGuard).
 
 use std::collections::{BTreeMap, HashMap};
@@ -10,14 +10,14 @@ use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use devfs::tcb::cas::{BlobId, CasStore, Fetcher, NoopFetcher};
-use devfs::tcb::core::{FileType, FsCore, FsError, PathStat, SetAttr, TimeSpec};
+use bazelfs::tcb::cas::{BlobId, CasStore, Fetcher, NoopFetcher};
+use bazelfs::tcb::core::{FileType, FsCore, FsError, PathStat, SetAttr, TimeSpec};
 
 fn tmp_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "devfs_verify_{tag}_{}_{nanos}_{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)
+        "bazelfs_verify_{tag}_{}_{nanos}_{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -595,7 +595,7 @@ fn causal_bust_deps_linearize_shared_ancestors_without_global_hol() {
 
 #[test]
 fn bust_tracker_releases_independent_seq_without_waiting_on_earlier_seq() {
-    use devfs::ros::BustTracker;
+    use bazelfs::ros::BustTracker;
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     rt.block_on(async {
         let tracker = Arc::new(BustTracker::new());
@@ -610,7 +610,7 @@ fn bust_tracker_releases_independent_seq_without_waiting_on_earlier_seq() {
 
 #[test]
 fn rpc_guard_raii_never_leaks_on_cancel() {
-    use devfs::metrics::ProxyMetrics;
+    use bazelfs::metrics::ProxyMetrics;
     let m = Arc::new(ProxyMetrics::new());
     let cancel_flag = {
         let guard = m.start_rpc(2);
@@ -1133,7 +1133,7 @@ fn m1_t1_t2_t3_t5_t6_counted_ownership_open_unlinked_files_and_dirs() {
 
 #[test]
 fn m2_t8_t9_t10_stage_file_batch_equivalence_causal_deps_and_partial_errors() {
-    use devfs::tcb::core::StageFileItem;
+    use bazelfs::tcb::core::StageFileItem;
 
     let dir = CleanupDir(tmp_dir("m2_batch"));
     let cas = Arc::new(CasStore::open(&dir.0).unwrap());
@@ -1465,7 +1465,7 @@ fn idempotent_restage_respects_writable_ubc_flag_and_preserves_causal_waits() {
     // Same via stage_file_batch.
     let batch = core.stage_file_batch(
         vid,
-        &[devfs::tcb::core::StageFileItem { rel_path: b"same.rlib", blob: b1, executable: true }],
+        &[bazelfs::tcb::core::StageFileItem { rel_path: b"same.rlib", blob: b1, executable: true }],
     );
     assert!(batch.results[0].is_ok());
     assert!(batch.replaced_inos.is_empty());
@@ -1478,7 +1478,7 @@ fn idempotent_restage_respects_writable_ubc_flag_and_preserves_causal_waits() {
     assert_eq!(core.immutable_blob_id(first.ino).unwrap(), None);
     assert_eq!(
         core.stat_path(vid, b"same.rlib").unwrap(),
-        Some(devfs::tcb::core::PathStat::File { blob: None, size: b1.size })
+        Some(bazelfs::tcb::core::PathStat::File { blob: None, size: b1.size })
     );
     let forced_replace = core.stage_file_tracked(vid, b"same.rlib", b1, true).unwrap();
     assert_ne!(forced_replace.ino, first.ino, "F8: writable-opened inode must NOT be idempotently reused");
@@ -1554,7 +1554,7 @@ fn dirty_fd_cache_concurrent_miss_dedup_and_bounded_fds() {
 
 #[test]
 fn t1_t2_t5_t7_single_publisher_disk_cache_integrity_gc_and_local_only() {
-    use devfs::tcb::cas::LocalCasPromoter;
+    use bazelfs::tcb::cas::LocalCasPromoter;
     let dir = CleanupDir(tmp_dir("disk_cache_single_pub"));
     let cas_root = dir.0.join("cas");
     let dc_root = dir.0.join("bazel-disk-cache");
@@ -1725,7 +1725,7 @@ fn t1_t2_t5_t7_single_publisher_disk_cache_integrity_gc_and_local_only() {
     let v_src_root = core_src.lookup(2, b"v_src").unwrap().0;
     let _ = core_src.stage_file_batch(
         v_src,
-        &[devfs::tcb::core::StageFileItem { rel_path: b"r.bin", blob: remote_bid, executable: false }],
+        &[bazelfs::tcb::core::StageFileItem { rel_path: b"r.bin", blob: remote_bid, executable: false }],
     );
     let (ino_src, _) = core_src.lookup(v_src_root, b"r.bin").unwrap();
     let mut buf_src = vec![0u8; remote_payload.len()];
@@ -1737,7 +1737,7 @@ fn t1_t2_t5_t7_single_publisher_disk_cache_integrity_gc_and_local_only() {
 
 #[test]
 fn t18_f10_bust_tracker_new_epoch_wait_never_consumes_prior_epoch_watermark() {
-    let bt = Arc::new(devfs::ros::BustTracker::new());
+    let bt = Arc::new(bazelfs::ros::BustTracker::new());
     // Complete sequences 1..=100 in epoch 100.
     let seqs: Vec<u64> = (1..=100).collect();
     bt.complete_all(100, &seqs);

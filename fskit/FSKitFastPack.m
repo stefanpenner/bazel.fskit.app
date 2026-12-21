@@ -1,6 +1,6 @@
 #import "FSKitFastPack.h"
 
-static inline FSItemType devfs_to_fs_item_type(uint32_t ftype) {
+static inline FSItemType bazelfs_to_fs_item_type(uint32_t ftype) {
     switch (ftype) {
         case 2: return FSItemTypeDirectory;
         case 3: return FSItemTypeSymlink;
@@ -8,11 +8,11 @@ static inline FSItemType devfs_to_fs_item_type(uint32_t ftype) {
     }
 }
 
-static inline FSItemAttributes *devfs_to_fs_attributes(const DevFsAttr *a) {
+static inline FSItemAttributes *bazelfs_to_fs_attributes(const BazelFsAttr *a) {
     FSItemAttributes *attrs = [[FSItemAttributes alloc] init];
     attrs.fileID = (FSItemID)a->ino;
     attrs.parentID = (a->ino == FSItemIDRootDirectory) ? FSItemIDParentOfRoot : (FSItemID)a->parent_ino;
-    attrs.type = devfs_to_fs_item_type(a->ftype);
+    attrs.type = bazelfs_to_fs_item_type(a->ftype);
     attrs.mode = a->mode;
     attrs.linkCount = a->nlink;
     attrs.uid = a->uid;
@@ -34,8 +34,8 @@ static inline FSItemAttributes *devfs_to_fs_attributes(const DevFsAttr *a) {
     return attrs;
 }
 
-int32_t devfs_fast_enumerate_directory(
-    const DevFsHandle *handle,
+int32_t bazelfs_fast_enumerate_directory(
+    const BazelFsHandle *handle,
     uint64_t dir_ino,
     uint64_t start_cookie,
     BOOL with_attributes,
@@ -54,12 +54,12 @@ int32_t devfs_fast_enumerate_directory(
     uint64_t first_verifier = 0;
 
     if (!with_attributes) {
-        DevFsNameEntry entries[128];
+        BazelFsNameEntry entries[128];
         while (true) {
             size_t count = 0;
             bool eof = false;
             uint64_t batch_verifier = 1;
-            int32_t rc = devfs_readdir_names(
+            int32_t rc = bazelfs_readdir_names(
                 handle, dir_ino, cur_cookie, true, entries, 128, &count, &eof, &batch_verifier
             );
             if (rc != 0) {
@@ -76,7 +76,7 @@ int32_t devfs_fast_enumerate_directory(
             BOOL filled = NO;
             @autoreleasepool {
                 for (size_t i = 0; i < count; i++) {
-                    const DevFsNameEntry *e = &entries[i];
+                    const BazelFsNameEntry *e = &entries[i];
                     FSFileName *fsName;
                     if (e->name_len == 1 && e->name[0] == '.') {
                         fsName = kDotName;
@@ -86,7 +86,7 @@ int32_t devfs_fast_enumerate_directory(
                         fsName = [[FSFileName alloc] initWithBytes:(const char *)e->name length:(NSUInteger)e->name_len];
                     }
                     BOOL fits = [packer packEntryWithName:fsName
-                                                 itemType:devfs_to_fs_item_type(e->ftype)
+                                                 itemType:bazelfs_to_fs_item_type(e->ftype)
                                                    itemID:(FSItemID)e->ino
                                                nextCookie:(FSDirectoryCookie)e->cookie
                                                attributes:nil];
@@ -105,12 +105,12 @@ int32_t devfs_fast_enumerate_directory(
         return 0;
     }
 
-    DevFsDirEntry entries[64];
+    BazelFsDirEntry entries[64];
     while (true) {
         size_t count = 0;
         bool eof = false;
         uint64_t batch_verifier = 1;
-        int32_t rc = devfs_readdir(
+        int32_t rc = bazelfs_readdir(
             handle, dir_ino, cur_cookie, entries, 64, &count, &eof, &batch_verifier
         );
         if (rc != 0) {
@@ -127,11 +127,11 @@ int32_t devfs_fast_enumerate_directory(
         BOOL filled = NO;
         @autoreleasepool {
             for (size_t i = 0; i < count; i++) {
-                const DevFsDirEntry *e = &entries[i];
+                const BazelFsDirEntry *e = &entries[i];
                 FSFileName *fsName = [[FSFileName alloc] initWithBytes:(const char *)e->name length:(NSUInteger)e->name_len];
-                FSItemAttributes *attrs = devfs_to_fs_attributes(&e->attr);
+                FSItemAttributes *attrs = bazelfs_to_fs_attributes(&e->attr);
                 BOOL fits = [packer packEntryWithName:fsName
-                                             itemType:devfs_to_fs_item_type(e->attr.ftype)
+                                             itemType:bazelfs_to_fs_item_type(e->attr.ftype)
                                                itemID:(FSItemID)e->attr.ino
                                            nextCookie:(FSDirectoryCookie)e->cookie
                                            attributes:attrs];

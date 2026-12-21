@@ -6,7 +6,7 @@ set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 APP_DST="/Applications/bazel.fskit.app"
-LOCK_DIR="/tmp/devfs-deploy.lock"
+LOCK_DIR="/tmp/bazelfs-deploy.lock"
 if [[ -n "${DEVELOPMENT_TEAM:-}" ]]; then
   TEAM_ID="$DEVELOPMENT_TEAM"
 else
@@ -24,7 +24,7 @@ acquire_lock() {
     local holder=""
     holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
     if [[ -n "$holder" ]] && kill -0 "$holder" 2>/dev/null; then
-      echo "ERROR: another devfs deploy is already running (pid=$holder, lock=$LOCK_DIR)." >&2
+      echo "ERROR: another bazelfs deploy is already running (pid=$holder, lock=$LOCK_DIR)." >&2
       exit 1
     fi
     rm -rf "$LOCK_DIR"
@@ -42,18 +42,18 @@ trap cleanup EXIT
 
 cd "$REPO_ROOT"
 
-if [[ "${DEVFS_SKIP_TESTS:-0}" != "1" ]]; then
+if [[ "${BAZELFS_SKIP_TESTS:-0}" != "1" ]]; then
   echo "==> Running Rust workspace release tests & clippy..."
   cargo test --workspace --release
   cargo clippy --workspace --release --all-targets -- -D warnings
 fi
 
-echo "==> Building libdevfs_ffi.a (release)..."
-cargo build --release -p devfs-ffi
+echo "==> Building libbazelfs_ffi.a (release)..."
+cargo build --release -p bazelfs-ffi
 TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-LIB_A="$TARGET_DIR/release/libdevfs_ffi.a"
+LIB_A="$TARGET_DIR/release/libbazelfs_ffi.a"
 if [[ -z "$LIB_A" || ! -f "$LIB_A" ]]; then
-  echo "ERROR: libdevfs_ffi.a not found at $LIB_A after release build" >&2
+  echo "ERROR: libbazelfs_ffi.a not found at $LIB_A after release build" >&2
   exit 1
 fi
 
@@ -63,14 +63,14 @@ xcodegen generate
 xcodebuild -project BazelFSKit.xcodeproj -scheme bazel.fskit -configuration Release \
   -derivedDataPath build/DerivedData -allowProvisioningUpdates \
   DEVELOPMENT_TEAM="$TEAM_ID" \
-  DEVFS_FFI_LIB="$LIB_A" build
+  BAZELFS_FFI_LIB="$LIB_A" build
 
 STAGE_APP="$REPO_ROOT/fskit/build/DerivedData/Build/Products/Release/bazel.fskit.app"
 if [[ ! -d "$STAGE_APP" ]]; then
   xcodebuild -project BazelFSKit.xcodeproj -scheme bazel.fskit -configuration Release \
     -derivedDataPath build/DerivedData -allowProvisioningUpdates \
     DEVELOPMENT_TEAM="$TEAM_ID" \
-    DEVFS_FFI_LIB="$LIB_A" clean build
+    BAZELFS_FFI_LIB="$LIB_A" clean build
 fi
 if [[ ! -d "$STAGE_APP" ]]; then
   echo "ERROR: staged app missing at $STAGE_APP" >&2
@@ -94,9 +94,9 @@ if [[ "$STAGE_BID" != "$EXPECTED_BUNDLE_ID" || "$STAGE_EXT_BID" != "$EXPECTED_EX
 fi
 if [[ -d "$APP_DST" ]]; then
   PREV_AUTH="$(codesign -dvv "$APP_DST" 2>&1 | awk -F= '/^Authority=/ && !seen {print $2; seen=1}' || true)"
-  if [[ -n "$PREV_AUTH" && "$PREV_AUTH" != "$STAGE_AUTH" && "${DEVFS_ALLOW_CERT_SWITCH:-0}" != "1" ]]; then
+  if [[ -n "$PREV_AUTH" && "$PREV_AUTH" != "$STAGE_AUTH" && "${BAZELFS_ALLOW_CERT_SWITCH:-0}" != "1" ]]; then
     echo "ERROR: Signing Authority changed ('$PREV_AUTH' -> '$STAGE_AUTH')." >&2
-    echo "       Switching certs invalidates macOS FSKit approval. Set DEVFS_ALLOW_CERT_SWITCH=1 to override." >&2
+    echo "       Switching certs invalidates macOS FSKit approval. Set BAZELFS_ALLOW_CERT_SWITCH=1 to override." >&2
     exit 1
   fi
 fi

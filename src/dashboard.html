@@ -891,7 +891,7 @@
     const probeItems = [
       ["VFS cumulative I/O", `${fmtBytes(rdB)} read · ${fmtBytes(wrB)} written`],
       ["Staged artifacts / neg-busts", `${fmtInt(g.bazelfs_ros_staged_artifacts_total || 0)} files · ${fmtInt(g.bazelfs_vfs_neg_bust_paths_total || 0)} busts`],
-      ["xattr(devfs.sha256) hits", fmtInt(g.bazelfs_xattr_digest_hits_total || 0)],
+      ["xattr(bazelfs.sha256) hits", fmtInt(g.bazelfs_xattr_digest_hits_total || 0)],
       ["Expected POSIX probes", `${fmtInt(g.bazelfs_vfs_enoent_total || 0)} ENOENT · ${fmtInt(g.bazelfs_vfs_expected_errnos_total || 0)} EEXIST/EROFS/ENOTEMPTY`],
     ];
     $("probeKv").innerHTML = probeItems.map(([k, v]) => `<div class="kv-k">${esc(k)}</div><div class="kv-v num">${esc(v)}</div>`).join("");

@@ -1,4 +1,4 @@
-//! Real REv2 `google.bytestream.ByteStream/Read` gRPC client implementing `devfs::tcb::cas::Fetcher`.
+//! Real REv2 `google.bytestream.ByteStream/Read` gRPC client implementing `bazelfs::tcb::cas::Fetcher`.
 //! Completely OUTSIDE the TCB — every fetched blob is still verified by `CasStore::put_verified`.
 
 use std::fs;

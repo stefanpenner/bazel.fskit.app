@@ -1,13 +1,13 @@
 [package]
-name = "devfs-ffi"
+name = "bazelfs-ffi"
 version = "0.4.1"
 edition = "2024"
 license = "MIT"
-description = "Thin C-ABI bridge exposing devfs::tcb to Apple FSKit (Swift)"
+description = "Thin C-ABI bridge exposing bazelfs::tcb to Apple FSKit (Swift)"
 repository = "https://github.com/stefanpenner/bazel.fskit.app"
 
 [lib]
 crate-type = ["staticlib"]
 
 [dependencies]
-devfs = { path = ".." }
+bazelfs = { path = ".." }

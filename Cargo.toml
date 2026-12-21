@@ -3,7 +3,7 @@ members = [".", "ffi"]
 resolver = "3"
 
 [package]
-name = "devfs"
+name = "bazelfs"
 version = "0.4.1"
 edition = "2024"
 license = "MIT"

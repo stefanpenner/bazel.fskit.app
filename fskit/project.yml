@@ -27,13 +27,13 @@ targets:
         PRODUCT_NAME: "bazel.fskit"
         PRODUCT_BUNDLE_IDENTIFIER: app.fskit.bazel
         BAZELFS_RELEASE_BUILD: "0"
-        SWIFT_OBJC_BRIDGING_HEADER: DevFS-Bridging-Header.h
+        SWIFT_OBJC_BRIDGING_HEADER: BazelFS-Bridging-Header.h
         LD_RUNPATH_SEARCH_PATHS:
           - "$(inherited)"
           - "@executable_path/../Frameworks"
         OTHER_LDFLAGS:
           - "$(inherited)"
-          - "$(DEVFS_FFI_LIB)"
+          - "$(BAZELFS_FFI_LIB)"
           - "-framework"
           - "Security"
           - "-framework"
@@ -49,7 +49,7 @@ targets:
     type: app-extension
     platform: macOS
     sources:
-      - path: DevFSVolume.swift
+      - path: BazelFSVolume.swift
       - path: BazelFSExtension.swift
       - path: FSKitHashFix.m
       - path: FSKitFastPack.m
@@ -68,7 +68,7 @@ targets:
         SWIFT_OBJC_BRIDGING_HEADER: Extension-Bridging-Header.h
         OTHER_LDFLAGS:
           - "$(inherited)"
-          - "$(DEVFS_FFI_LIB)"
+          - "$(BAZELFS_FFI_LIB)"
           - "-framework"
           - "FSKit"
           - "-framework"

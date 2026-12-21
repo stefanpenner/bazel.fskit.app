@@ -379,7 +379,7 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
         if abs(gib - gib.rounded()) < 0.01 && gib >= 1.0 {
             return "\(Int(gib.rounded())) GiB"
         }
-        return DevFSHostApp.fmtBytes(bytes)
+        return BazelFSHostApp.fmtBytes(bytes)
     }
 
     private func updateStatusIcon(degraded: Bool, needsRemount: Bool) {
@@ -489,7 +489,7 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
         guard s.extensionOnline else {
             headerItem.attributedTitle = Self.headerAttributed("bazel.fskit.app v\(ver)", subtitle: "Not Mounted")
             headerItem.image = Self.tintedSymbol("exclamationmark.circle.fill", color: .systemOrange)
-            casItem.attributedTitle = Self.detailAttributed("CAS Cache: \(Self.fmtCount(s.casBlobs)) blobs (\(DevFSHostApp.fmtBytes(s.casBytes)))")
+            casItem.attributedTitle = Self.detailAttributed("CAS Cache: \(Self.fmtCount(s.casBlobs)) blobs (\(BazelFSHostApp.fmtBytes(s.casBytes)))")
             netItem.attributedTitle = Self.detailAttributed("FSKit extension is not mounted")
             volumeItem.attributedTitle = Self.detailAttributed("Mount: \(mountRoot)")
             updateCapChecks(bytes: 0)
@@ -498,8 +498,8 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
         }
 
         let vnodeInfo: (num: Int32, max: Int32, pct: Double)? = {
-            guard let n = DevFSHostApp.sysctlInt32("kern.num_vnodes"),
-                  let m = DevFSHostApp.sysctlInt32("kern.maxvnodes"), m > 0 else { return nil }
+            guard let n = BazelFSHostApp.sysctlInt32("kern.num_vnodes"),
+                  let m = BazelFSHostApp.sysctlInt32("kern.maxvnodes"), m > 0 else { return nil }
             return (n, m, Double(n) / Double(m) * 100.0)
         }()
         let vnodesFull = (vnodeInfo?.pct ?? 0.0) >= 95.0
@@ -521,11 +521,11 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
         let hitPct = totalReads > 0 ? (s.casLocal / totalReads) * 100.0 : 100.0
         let capStr = s.casCapBytes > 0 ? " / \(Self.fmtCap(s.casCapBytes))" : ""
         let dcSuffix = s.casDiskCacheHits > 0
-            ? " • \(Self.fmtCount(s.casDiskCacheHits)) disk-cache hits (\(DevFSHostApp.fmtBytes(s.casDiskCacheBytes)))"
+            ? " • \(Self.fmtCount(s.casDiskCacheHits)) disk-cache hits (\(BazelFSHostApp.fmtBytes(s.casDiskCacheBytes)))"
             : ""
         casItem.attributedTitle = Self.detailAttributed(String(
             format: "CAS Cache: %@%@ • %@ blobs (%.1f%% hit)%@",
-            DevFSHostApp.fmtBytes(s.casBytes),
+            BazelFSHostApp.fmtBytes(s.casBytes),
             capStr,
             Self.fmtCount(s.casBlobs),
             hitPct,
@@ -538,7 +538,7 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
             netItem.attributedTitle = Self.detailAttributed(String(
                 format: "Network Saved: %.1f%% (%@ avoided)",
                 pct,
-                DevFSHostApp.fmtBytes(avoided)
+                BazelFSHostApp.fmtBytes(avoided)
             ))
         } else {
             netItem.attributedTitle = Self.detailAttributed("Network Saved: waiting for first build")
@@ -547,7 +547,7 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
         let viewLabel = s.activeViews == 1 ? "1 view" : "\(s.activeViews) views"
         var volParts = ["Volume: \(viewLabel)"]
         if s.dirtyMemCapBytes > 0 {
-            volParts.append("\(DevFSHostApp.fmtBytes(s.dirtyMemBytes)) / \(Self.fmtCap(s.dirtyMemCapBytes)) RAM")
+            volParts.append("\(BazelFSHostApp.fmtBytes(s.dirtyMemBytes)) / \(Self.fmtCap(s.dirtyMemCapBytes)) RAM")
         }
         if let v = vnodeInfo, v.pct >= 90.0 {
             volParts.append(String(format: "vnodes %.0f%%", v.pct))
@@ -624,10 +624,10 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
         Task { [weak self] in
             let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
                 // 1. Unmount if currently mounted.
-                if DevFSHostApp.isMounted(mountRoot: mnt) {
-                    if let unmountErr = DevFSHostApp.unmountBazelFS(mountRoot: mnt, force: force) {
+                if BazelFSHostApp.isMounted(mountRoot: mnt) {
+                    if let unmountErr = BazelFSHostApp.unmountBazelFS(mountRoot: mnt, force: force) {
                         if !force {
-                            let blockers = DevFSHostApp.blockingProcesses(mountRoot: mnt)
+                            let blockers = BazelFSHostApp.blockingProcesses(mountRoot: mnt)
                             if !blockers.isEmpty || unmountErr.localizedCaseInsensitiveContains("busy") {
                                 throw RemountError.busy(mountRoot: mnt, detail: unmountErr, blockers: blockers)
                             }
@@ -639,7 +639,7 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
                 }
 
                 // 2. Mount fresh with `-o nobrowse` (falling back without it).
-                if let mountErr = DevFSHostApp.mountBazelFS(casRoot: cas, mountRoot: mnt) {
+                if let mountErr = BazelFSHostApp.mountBazelFS(casRoot: cas, mountRoot: mnt) {
                     throw RemountError.failed(mountErr)
                 }
                 return ()
@@ -816,7 +816,7 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
 
     @objc private func copyBazelrc() {
         var lines = [
-            "startup --unix_digest_hash_attribute_name=devfs.sha256",
+            "startup --unix_digest_hash_attribute_name=bazelfs.sha256",
             "build --experimental_remote_output_service=grpc://127.0.0.1:\(listenPort)",
             "build --experimental_remote_output_service_output_path_prefix=\(mountRoot)",
             "build --nobuild_runfile_links",
@@ -849,7 +849,7 @@ private struct HostJsonConfig: Decodable {
 }
 
 @main
-struct DevFSHostApp {
+struct BazelFSHostApp {
     private static func argValue(_ args: [String], _ flag: String) -> String? {
         guard let idx = args.firstIndex(of: flag), idx + 1 < args.count else { return nil }
         return args[idx + 1]
@@ -868,7 +868,7 @@ struct DevFSHostApp {
         var casRoot = expandPath(argValue(args, "--cas") ?? env["BAZELFS_CAS"] ?? "\(home)/.bazel/cas")
         var cfgPath: String? = nil
         var fileCfg = HostJsonConfig()
-        for name in ["config.json", "devfs.json"] {
+        for name in ["config.json"] {
             let candidate = "\(casRoot)/\(name)"
             if let data = try? Data(contentsOf: URL(fileURLWithPath: candidate)),
                let parsed = try? JSONDecoder().decode(HostJsonConfig.self, from: data)
@@ -982,7 +982,7 @@ struct DevFSHostApp {
         let enableMenuBar = env["BAZELFS_NO_MENUBAR"] != "1"
         if enableAutoUpdate || enableMenuBar {
             Thread.detachNewThread {
-                let rc = devfs_run_ros_proxy_ex(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort, experimentalLocalReapi)
+                let rc = bazelfs_run_ros_proxy_ex(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort, experimentalLocalReapi)
                 exit(rc)
             }
             MainActor.assumeIsolated {
@@ -998,7 +998,7 @@ struct DevFSHostApp {
                 )
             }
         } else {
-            let rc = devfs_run_ros_proxy_ex(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort, experimentalLocalReapi)
+            let rc = bazelfs_run_ros_proxy_ex(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort, experimentalLocalReapi)
             exit(rc)
         }
     }
@@ -1421,7 +1421,7 @@ struct DevFSHostApp {
         if localReapiEnabled {
             print("  Local REAPI v2     : ENABLED (experimental) | rpcs=\(localReapiRpcs), ac_hits=\(localReapiAcHits), ac_misses=\(localReapiAcMisses), in=\(fmtBytes(localReapiBytesIn)), out=\(fmtBytes(localReapiBytesOut))")
         }
-        print("  xattr(devfs.sha256): \(xattrHits) zero-read digest hits")
+        print("  xattr(bazelfs.sha256): \(xattrHits) zero-read digest hits")
         print("")
         print("3. ERRORS")
         print("  VFS errors         : \(vfsErr)  (expected probes: \(vfsEnoent) ENOENT, \(vfsExpected) EEXIST/EROFS/ENOTEMPTY)")

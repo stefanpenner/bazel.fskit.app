@@ -3,7 +3,7 @@ import Foundation
 import FSKit
 
 @available(macOS 27.0, *)
-private struct DevFSJsonConfig: Decodable {
+private struct BazelFSJsonConfig: Decodable {
     var mount_root: String?
     var ros_port: UInt16?
     var remote_cache: String?
@@ -28,8 +28,8 @@ private func expandRealTilde(_ path: String) -> String {
 }
 
 @available(macOS 27.0, *)
-public final class DevFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, @unchecked Sendable {
-    private var volume: DevFSVolume?
+public final class BazelFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperations, @unchecked Sendable {
+    private var volume: BazelFSVolume?
     private var scopedURL: URL?
 
     public func probeResource(
@@ -63,13 +63,13 @@ public final class DevFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
             let casRoot = pathRes.url.path
             let configCandidates = [
                 pathRes.url.appendingPathComponent("config.json"),
-                pathRes.url.appendingPathComponent("devfs.json"),
+                pathRes.url.appendingPathComponent("bazelfs.json"),
             ]
-            var rosCfg = DevFSVolume.RosConfig()
+            var rosCfg = BazelFSVolume.RosConfig()
             rosCfg.mountRoot = pathRes.url.deletingLastPathComponent().appendingPathComponent("mnt").path
             for cfgURL in configCandidates {
                 if let data = try? Data(contentsOf: cfgURL),
-                   let parsed = try? JSONDecoder().decode(DevFSJsonConfig.self, from: data)
+                   let parsed = try? JSONDecoder().decode(BazelFSJsonConfig.self, from: data)
                 {
                     if let m = parsed.mount_root {
                         rosCfg.mountRoot = expandRealTilde(m)
@@ -82,7 +82,7 @@ public final class DevFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
                     break
                 }
             }
-            let vol = try DevFSVolume(
+            let vol = try BazelFSVolume(
                 volumeID: vid,
                 volumeName: FSFileName(string: "bazelfs"),
                 casRoot: casRoot,
@@ -117,5 +117,5 @@ public final class DevFSFileSystem: FSUnaryFileSystem, FSUnaryFileSystemOperatio
 @available(macOS 27.0, *)
 @main
 struct BazelFSExtension: UnaryFileSystemExtension {
-    let fileSystem = DevFSFileSystem()
+    let fileSystem = BazelFSFileSystem()
 }

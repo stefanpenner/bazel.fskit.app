@@ -24,8 +24,8 @@ use tonic::codec::ProstCodec;
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::Endpoint;
 
-use devfs::tcb::cas::{BlobId, CasStore};
-use devfs::ros::{
+use bazelfs::tcb::cas::{BlobId, CasStore};
+use bazelfs::ros::{
     blob_to_locator_any, BatchStatRequest, BatchStatResponse, CleanRequest, CleanResponse,
     FinalizeBuildRequest, FinalizeBuildResponse, StageArtifact, StageArtifactsRequest,
     StageArtifactsResponse, StartBuildRequest, StartBuildResponse,
@@ -557,8 +557,8 @@ fn live_p0_cas_digest_deferred_mmap_open_unlink_and_execve() {
     ctx.stage_blob("staged.bin", blob);
     let sp = ctx.view_root.join("staged.bin");
 
-    // P0.5: Untouched staged file exposes exact 32-byte `devfs.sha256` AND BatchStat locator.
-    let xattr = get_xattr_bytes(&sp, "devfs.sha256").expect("staged file must expose devfs.sha256");
+    // P0.5: Untouched staged file exposes exact 32-byte `bazelfs.sha256` AND BatchStat locator.
+    let xattr = get_xattr_bytes(&sp, "bazelfs.sha256").expect("staged file must expose bazelfs.sha256");
     assert_eq!(xattr.as_slice(), expected_sha.as_slice());
     let bs = ctx.batch_stat(vec!["staged.bin".into()]);
     assert!(bs.responses[0].stat.is_some(), "BatchStat must find staged.bin");
@@ -569,10 +569,10 @@ fn live_p0_cas_digest_deferred_mmap_open_unlink_and_execve() {
 
     // P0.6: Open writable + MAP_SHARED mutate BETWEEN FinalizeBuild and StartBuild!
     let wf = OpenOptions::new().read(true).write(true).open(&sp).unwrap();
-    // Immediately after writable open, devfs.sha256 MUST be suppressed!
+    // Immediately after writable open, bazelfs.sha256 MUST be suppressed!
     assert!(
-        get_xattr_bytes(&sp, "devfs.sha256").is_err(),
-        "writable-opened file must suppress devfs.sha256 xattr"
+        get_xattr_bytes(&sp, "bazelfs.sha256").is_err(),
+        "writable-opened file must suppress bazelfs.sha256 xattr"
     );
     let ptr = unsafe {
         libc::mmap(
@@ -658,7 +658,7 @@ fn live_p1_rename_readdir_perms_names_symlinks_and_xattrs() {
     let ctx = LiveCtx::open("p1_matrix");
 
     // 1. Differential rename matrix (APFS vs live FSKit).
-    let apfs_dir = std::env::temp_dir().join(format!("devfs_apfs_diff_{}", std::process::id()));
+    let apfs_dir = std::env::temp_dir().join(format!("bazelfs_apfs_diff_{}", std::process::id()));
     let _ = fs::remove_dir_all(&apfs_dir);
     fs::create_dir_all(&apfs_dir).unwrap();
     let fskit_dir = ctx.view_root.join("diff_rename");
@@ -767,10 +767,10 @@ fn live_p1_rename_readdir_perms_names_symlinks_and_xattrs() {
     assert_eq!(n_rl, 6);
     assert_eq!(&short_buf, b"nonexi");
 
-    // 6. Xattr policies: devfs.sha256 EACCES on set; com.apple.quarantine no-op + zero `._*` files; arbitrary xattr EPERM.
+    // 6. Xattr policies: bazelfs.sha256 EACCES on set; com.apple.quarantine no-op + zero `._*` files; arbitrary xattr EPERM.
     let xf = cs_dir.join("xattr_test.bin");
     fs::write(&xf, b"x").unwrap();
-    assert_eq!(set_xattr_bytes(&xf, "devfs.sha256", &[0u8; 32], 0).unwrap_err(), libc::EACCES);
+    assert_eq!(set_xattr_bytes(&xf, "bazelfs.sha256", &[0u8; 32], 0).unwrap_err(), libc::EACCES);
     assert_eq!(set_xattr_bytes(&xf, "com.apple.quarantine", b"0081;0;test;", 0), Ok(()));
     assert_eq!(set_xattr_bytes(&xf, "user.arbitrary", b"v", 0).unwrap_err(), libc::EPERM);
     let entries = raw_readdir_entries(&cs_dir);

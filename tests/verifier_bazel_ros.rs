@@ -1,5 +1,5 @@
 //! Mechanical Verifier for Bazel 9.3+ Remote Output Service (`bazel_output_service.BazelOutputService`)
-//! over `devfs::tcb` + REv2 `ByteStream` remote cache (FSKit V3 architecture — zero NFS).
+//! over `bazelfs::tcb` + REv2 `ByteStream` remote cache (FSKit V3 architecture — zero NFS).
 
 use std::collections::HashMap;
 use std::fs;
@@ -24,15 +24,15 @@ use tonic::server::{Grpc as ServerGrpc, NamedService, ServerStreamingService};
 use tonic::transport::{Endpoint, Server};
 use tonic::Status;
 
-use devfs::ros::bytestream_fetcher::{RemoteCasConfig, RemoteCasFetcher};
-use devfs::ros::{
+use bazelfs::ros::bytestream_fetcher::{RemoteCasConfig, RemoteCasFetcher};
+use bazelfs::ros::{
     blob_to_locator_any, BatchStatRequest, BatchStatResponse, BatchStatType, BazelRosService,
     CleanRequest, CleanResponse, FileArtifactLocator, FinalizeBuildRequest, FinalizeBuildResponse,
     ReDigest, RosServer, StageArtifact, StageArtifactsRequest, StageArtifactsResponse,
     StartBuildArgs, StartBuildRequest, StartBuildResponse,
 };
-use devfs::tcb::cas::{BlobId, CasStore};
-use devfs::tcb::core::{FsCore, PathStat};
+use bazelfs::tcb::cas::{BlobId, CasStore};
+use bazelfs::tcb::core::{FsCore, PathStat};
 
 // ---- Minimal 55-line in-process REv2 ByteStream/Read mock (replaces 602-line reapi_cache.rs) ----
 
@@ -112,7 +112,7 @@ fn tmp_dir(tag: &str) -> PathBuf {
     static SEQ: AtomicU64 = AtomicU64::new(0);
     let nanos = SystemTime::now().duration_since(UNIX_EPOCH).unwrap().as_nanos();
     let dir = std::env::temp_dir().join(format!(
-        "devfs_ros_fskit_{tag}_{}_{nanos}_{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)
+        "bazelfs_ros_fskit_{tag}_{}_{nanos}_{}", std::process::id(), SEQ.fetch_add(1, Ordering::Relaxed)
     ));
     fs::create_dir_all(&dir).unwrap();
     dir
@@ -264,7 +264,7 @@ struct TestReTreeWire {
 
 #[test]
 fn ros_proxy_tree_artifact_unknown_fields_and_large_neg_bust_batch_no_h2_overflow() {
-    use devfs::ros::{RosProxyServer, TreeArtifactLocator};
+    use bazelfs::ros::{RosProxyServer, TreeArtifactLocator};
 
     let base = tmp_dir("proxy_tree");
     let cas_dir = base.join("cas");
@@ -400,7 +400,7 @@ fn ros_proxy_tree_artifact_unknown_fields_and_large_neg_bust_batch_no_h2_overflo
 fn ros_initial_output_path_contents_tracks_clean_and_dirty_builds() {
     let base = tmp_dir("init_contents");
     let cas = Arc::new(CasStore::open(base.join("cas")).unwrap());
-    let core = Arc::new(FsCore::new(Arc::clone(&cas), Arc::new(devfs::tcb::cas::NoopFetcher), 501, 20));
+    let core = Arc::new(FsCore::new(Arc::clone(&cas), Arc::new(bazelfs::tcb::cas::NoopFetcher), 501, 20));
     let svc = BazelRosService::new(Arc::clone(&core), base.join("mnt"));
     let ros = RosServer::start_service("127.0.0.1:0", svc).unwrap();
     let uri = format!("http://127.0.0.1:{}", ros.addr().port());
@@ -464,7 +464,7 @@ fn ros_initial_output_path_contents_tracks_clean_and_dirty_builds() {
 
 #[test]
 fn ros_c23_crossed_staging_batches_never_deadlock() {
-    use devfs::ros::RosProxyServer;
+    use bazelfs::ros::RosProxyServer;
     use std::time::Duration;
 
     let base = tmp_dir("c23_crossed");
@@ -474,7 +474,7 @@ fn ros_c23_crossed_staging_batches_never_deadlock() {
 
     let cas = Arc::new(CasStore::open(&cas_dir).unwrap());
     let blob = cas.put_bytes(b"crossed_payload").unwrap();
-    let core = Arc::new(FsCore::new(Arc::clone(&cas), Arc::new(devfs::tcb::cas::NoopFetcher), 501, 20));
+    let core = Arc::new(FsCore::new(Arc::clone(&cas), Arc::new(bazelfs::tcb::cas::NoopFetcher), 501, 20));
     let svc = BazelRosService::new(Arc::clone(&core), mnt_prefix.clone());
     let ros = RosServer::start_service("127.0.0.1:0", svc).unwrap();
     let proxy = RosProxyServer::start(ros.addr().port(), mnt_prefix.clone()).unwrap();
@@ -561,8 +561,8 @@ fn ros_c23_crossed_staging_batches_never_deadlock() {
 
 #[test]
 fn m5_t16_t20_t21_bust_tracker_epochs_failure_propagation_and_single_rpc_proxy_lifecycle() {
-    use devfs::ros::{BustTracker, RosProxyServer};
-    use devfs::tcb::cas::NoopFetcher;
+    use bazelfs::ros::{BustTracker, RosProxyServer};
+    use bazelfs::tcb::cas::NoopFetcher;
     use std::time::Duration;
 
     // T20 & T21 (E47/E48/E49):
@@ -684,14 +684,14 @@ fn m5_t16_t20_t21_bust_tracker_epochs_failure_propagation_and_single_rpc_proxy_l
 
 #[test]
 fn ros_proxy_restart_mid_build_recovers_view_root_without_deadline_exceeded() {
-    use devfs::ros::RosProxyServer;
+    use bazelfs::ros::RosProxyServer;
 
     let base = tmp_dir("proxy_restart_mid_build");
     let cas_dir = base.join("cas");
     let mnt_prefix = base.join("mnt");
     fs::create_dir_all(&mnt_prefix).unwrap();
     let cas = Arc::new(CasStore::open(&cas_dir).unwrap());
-    let core = Arc::new(FsCore::new(Arc::clone(&cas), Arc::new(devfs::tcb::cas::NoopFetcher), 501, 20));
+    let core = Arc::new(FsCore::new(Arc::clone(&cas), Arc::new(bazelfs::tcb::cas::NoopFetcher), 501, 20));
     let svc = BazelRosService::new(Arc::clone(&core), mnt_prefix.clone());
     let ros = RosServer::start_service("127.0.0.1:0", svc).unwrap();
     let proxy1 = RosProxyServer::start(ros.addr().port(), mnt_prefix.clone()).unwrap();
@@ -763,8 +763,8 @@ fn ros_proxy_restart_mid_build_recovers_view_root_without_deadline_exceeded() {
 
 #[test]
 fn batch_stat_over_five_mib_each_way_through_proxy() {
-    use devfs::ros::RosProxyServer;
-    use devfs::tcb::cas::NoopFetcher;
+    use bazelfs::ros::RosProxyServer;
+    use bazelfs::tcb::cas::NoopFetcher;
 
     let base = tmp_dir("large_batch_stat");
     let mount = base.join("mnt");
@@ -857,7 +857,7 @@ fn ros_idle_stale_views_evicted_while_active_views_survive() {
     let cas = Arc::new(CasStore::open(base.join("cas")).unwrap());
     let core = Arc::new(FsCore::new(
         Arc::clone(&cas),
-        Arc::new(devfs::tcb::cas::NoopFetcher),
+        Arc::new(bazelfs::tcb::cas::NoopFetcher),
         501,
         20,
     ));
@@ -926,14 +926,14 @@ fn t23_f12_raw_batch_stat_passthrough_propagates_grpc_error_status() {
     let cas = Arc::new(CasStore::open(base.join("cas")).unwrap());
     let core = Arc::new(FsCore::new(
         Arc::clone(&cas),
-        Arc::new(devfs::tcb::cas::NoopFetcher),
+        Arc::new(bazelfs::tcb::cas::NoopFetcher),
         501,
         20,
     ));
     let mnt = base.join("mnt");
     fs::create_dir_all(&mnt).unwrap();
     let ros = RosServer::start(Arc::clone(&core), mnt.clone()).unwrap();
-    let proxy = devfs::ros::RosProxyServer::start(ros.addr().port(), mnt.clone()).unwrap();
+    let proxy = bazelfs::ros::RosProxyServer::start(ros.addr().port(), mnt.clone()).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
 
     rt.block_on(async {
@@ -971,18 +971,18 @@ fn t17_f9_f10_missing_path_bust_fails_visibility_and_rapid_remount_epochs_strict
 
     // F9: Missing path in bust_neg_entry MUST fail with ENOENT (never falsely return Ok(0)!) and leave no probe behind.
     assert_eq!(
-        devfs::ros::bust_neg_entry(&mnt, std::path::Path::new("absent_file.rlib")),
+        bazelfs::ros::bust_neg_entry(&mnt, std::path::Path::new("absent_file.rlib")),
         Err(2)
     );
     assert!(!mnt.join("absent_file.rlib").exists());
     assert_eq!(
-        devfs::ros::bust_neg_entry(&mnt, std::path::Path::new("absent_dir/")),
+        bazelfs::ros::bust_neg_entry(&mnt, std::path::Path::new("absent_dir/")),
         Err(2)
     );
     assert!(!mnt.join("absent_dir").exists());
     // Present path succeeds with positive symlink_metadata verification.
     fs::write(mnt.join("present.rlib"), b"ok").unwrap();
-    assert!(devfs::ros::bust_neg_entry(&mnt, std::path::Path::new("present.rlib")).is_ok());
+    assert!(bazelfs::ros::bust_neg_entry(&mnt, std::path::Path::new("present.rlib")).is_ok());
 
     // F10: Persisted mount epochs strictly increase across simulated restarts even when wall clock
     // is behind the persisted watermark, and corrupt/unwritable epoch files fail explicitly!
@@ -990,11 +990,11 @@ fn t17_f9_f10_missing_path_bust_fails_visibility_and_rapid_remount_epochs_strict
     let cas = Arc::new(CasStore::open(&cas_root).unwrap());
     let future_epoch = (u64::MAX / 4) + 1000;
     fs::write(cas_root.join("mount_epoch"), format!("{future_epoch}\n")).unwrap();
-    let e1 = devfs::ros::try_allocate_mount_epoch(&cas_root).unwrap();
+    let e1 = bazelfs::ros::try_allocate_mount_epoch(&cas_root).unwrap();
     assert_eq!(e1, future_epoch + 1, "F10: must advance past persisted future watermark");
     let persisted1: u64 = fs::read_to_string(cas_root.join("mount_epoch")).unwrap().trim().parse().unwrap();
     assert_eq!(persisted1, e1);
-    let e2 = devfs::ros::try_allocate_mount_epoch(&cas_root).unwrap();
+    let e2 = bazelfs::ros::try_allocate_mount_epoch(&cas_root).unwrap();
     assert!(e2 > e1, "F10: subsequent restart must strictly advance epoch");
     assert_eq!(fs::read_to_string(cas_root.join("mount_epoch")).unwrap().trim().parse::<u64>().unwrap(), e2);
 
@@ -1002,14 +1002,14 @@ fn t17_f9_f10_missing_path_bust_fails_visibility_and_rapid_remount_epochs_strict
     let bad_cas = base.join("cas_bad_epoch");
     fs::create_dir_all(&bad_cas).unwrap();
     fs::write(bad_cas.join("mount_epoch"), "not-a-number\n").unwrap();
-    assert!(devfs::ros::try_allocate_mount_epoch(&bad_cas).is_err());
+    assert!(bazelfs::ros::try_allocate_mount_epoch(&bad_cas).is_err());
     fs::write(bad_cas.join("mount_epoch"), format!("{}\n", u64::MAX)).unwrap();
-    assert!(devfs::ros::try_allocate_mount_epoch(&bad_cas).is_err());
+    assert!(bazelfs::ros::try_allocate_mount_epoch(&bad_cas).is_err());
 
     // Rapid in-memory BazelRosService mounts also allocate strictly increasing epochs.
     let core = Arc::new(FsCore::new(
         Arc::clone(&cas),
-        Arc::new(devfs::tcb::cas::NoopFetcher),
+        Arc::new(bazelfs::tcb::cas::NoopFetcher),
         501,
         20,
     ));

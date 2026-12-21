@@ -78,7 +78,7 @@
   <text x="404" y="140" class="sans body" fill="#656d76">Visible in bazel-bin/ at 0 B on disk</text>
   <text x="404" y="157" class="sans body" fill="#656d76">until a process actually calls read().</text>
   <rect x="404" y="166" width="224" height="20" rx="6" fill="#eaeef2"/>
-  <text x="516" y="180" text-anchor="middle" class="mono code-sm" fill="#1f2328">xattr devfs.sha256 · 0.01 ms</text>
+  <text x="516" y="180" text-anchor="middle" class="mono code-sm" fill="#1f2328">xattr bazelfs.sha256 · 0.01 ms</text>
 
   <!-- Inner Card B: Dirty Writes -->
   <rect x="390" y="208" width="272" height="92" rx="8" fill="#ffffff" stroke="#d0d7de"/>

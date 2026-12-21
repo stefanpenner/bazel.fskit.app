@@ -2,24 +2,24 @@ import Foundation
 import FSKit
 import OSLog
 
-private let devfsLog = Logger(subsystem: "app.fskit.bazel", category: "volume")
+private let bazelfsLog = Logger(subsystem: "app.fskit.bazel", category: "volume")
 
-/// Ref-counted owner of the Rust `DevFsHandle` so `DevFSItem.deinit` can always safely call
-/// `devfs_release_owner` even after `DevFSVolume` begins teardown (M1/E4, zero retain cycle).
+/// Ref-counted owner of the Rust `BazelFsHandle` so `BazelFSItem.deinit` can always safely call
+/// `bazelfs_release_owner` even after `BazelFSVolume` begins teardown (M1/E4, zero retain cycle).
 @available(macOS 27.0, *)
 private final class HandleBox: @unchecked Sendable {
     let handle: OpaquePointer
     init(_ handle: OpaquePointer) { self.handle = handle }
     deinit {
-        devfs_set_revoke_hook(handle, nil, nil)
-        devfs_close(handle)
+        bazelfs_set_revoke_hook(handle, nil, nil)
+        bazelfs_close(handle)
     }
 }
 
-/// FSKit V3 item wrapper mapping directly to a monotonic `devfs::tcb::core::InodeId`.
+/// FSKit V3 item wrapper mapping directly to a monotonic `bazelfs::tcb::core::InodeId`.
 /// When `ownerBox` is non-nil, owns exactly one Rust `kernel_owners` reservation released on `deinit` (M1/E2-E4).
 @available(macOS 27.0, *)
-public final class DevFSItem: FSItem, @unchecked Sendable {
+public final class BazelFSItem: FSItem, @unchecked Sendable {
     public let ino: UInt64
     private let ownerBox: HandleBox?
 
@@ -31,16 +31,16 @@ public final class DevFSItem: FSItem, @unchecked Sendable {
 
     deinit {
         if let box = ownerBox {
-            devfs_release_owner(box.handle, ino)
+            bazelfs_release_owner(box.handle, ino)
         }
     }
 }
 
-/// Lock-striped shard for live `DevFSItem` wrappers (16 shards eliminate global lock contention at 1M+ inodes).
+/// Lock-striped shard for live `BazelFSItem` wrappers (16 shards eliminate global lock contention at 1M+ inodes).
 @available(macOS 27.0, *)
 private final class ItemShard: @unchecked Sendable {
     let lock = NSLock()
-    var map: [UInt64: DevFSItem] = [:]
+    var map: [UInt64: BazelFSItem] = [:]
 }
 
 /// Sharded per-inode FIFO gate for async remote hydration (D20/D21/D22/D26).
@@ -56,9 +56,9 @@ private final class AsyncInodeShard: @unchecked Sendable {
 /// - `FSVolume.Handler` (core VFS operations)
 /// - `FSVolume.ReadWriteHandler` (lazy CAS reads + CoW writes)
 /// - `FSVolume.DataCacheHandler` (grants kernel UBC `.readCache` / `.writeBack` coherency)
-/// - `FSVolume.XattrHandler` (native `devfs.sha256` xattr for Bazel `--unix_digest_hash_attribute_name`, zero AppleDouble!)
+/// - `FSVolume.XattrHandler` (native `bazelfs.sha256` xattr for Bazel `--unix_digest_hash_attribute_name`, zero AppleDouble!)
 @available(macOS 27.0, *)
-public final class DevFSVolume: FSVolume,
+public final class BazelFSVolume: FSVolume,
     FSVolume.Handler,
     FSVolume.ReadWriteHandler,
     FSVolume.DataCacheHandler,
@@ -89,7 +89,7 @@ public final class DevFSVolume: FSVolume,
 
     public init(volumeID: FSVolume.Identifier, volumeName: FSFileName, casRoot: String, ros: RosConfig) throws {
         var boundPort: UInt16 = 0
-        guard let h = devfs_open_with_ros(
+        guard let h = bazelfs_open_with_ros(
             casRoot,
             ros.mountRoot,
             ros.rosPort,
@@ -107,15 +107,15 @@ public final class DevFSVolume: FSVolume,
         self.rosPort = boundPort
         super.init(volumeID: volumeID, volumeName: volumeName)
         let rawSelf = Unmanaged.passUnretained(self).toOpaque()
-        devfs_set_revoke_hook(h, { ctx, replacedIno in
+        bazelfs_set_revoke_hook(h, { ctx, replacedIno in
             guard let ctx else { return }
-            let vol = Unmanaged<DevFSVolume>.fromOpaque(ctx).takeUnretainedValue()
+            let vol = Unmanaged<BazelFSVolume>.fromOpaque(ctx).takeUnretainedValue()
             vol.revokeReplacedFile(ino: replacedIno)
         }, rawSelf)
     }
 
     deinit {
-        devfs_set_revoke_hook(handle, nil, nil)
+        bazelfs_set_revoke_hook(handle, nil, nil)
     }
 
     @inline(__always)
@@ -182,7 +182,7 @@ public final class DevFSVolume: FSVolume,
         }
     }
 
-    private func cachedItem(for ino: UInt64) -> DevFSItem? {
+    private func cachedItem(for ino: UInt64) -> BazelFSItem? {
         let s = shard(for: ino)
         s.lock.lock()
         defer { s.lock.unlock() }
@@ -198,8 +198,8 @@ public final class DevFSVolume: FSVolume,
                 coherencyType: .noCache,
                 action: .revoke
             ) {
-                devfs_record_revoke_error(handle)
-                devfsLog.warning("setCacheState(.revoke) on replaced ino=\(replacedIno) failed: \(err.localizedDescription, privacy: .public)")
+                bazelfs_record_revoke_error(handle)
+                bazelfsLog.warning("setCacheState(.revoke) on replaced ino=\(replacedIno) failed: \(err.localizedDescription, privacy: .public)")
             }
         }
     }
@@ -207,24 +207,24 @@ public final class DevFSVolume: FSVolume,
     /// Runs `publish` while holding the inode's shard lock so `reclaimItem`'s `tryReclaim(_:)`
     /// cannot concurrently race item lookup/creation and return a deallocated `FSItem` (C1).
     /// When `ownsReservation` is true (M1/E2-E3), adopts the +1 Rust reservation into a newly created
-    /// `DevFSItem`, or releases the redundant reservation after unlocking when reusing an existing wrapper.
-    private func withPublishedItem(for ino: UInt64, ownsReservation: Bool, _ publish: (DevFSItem) -> Void) {
+    /// `BazelFSItem`, or releases the redundant reservation after unlocking when reusing an existing wrapper.
+    private func withPublishedItem(for ino: UInt64, ownsReservation: Bool, _ publish: (BazelFSItem) -> Void) {
         let s = shard(for: ino)
         var releaseRedundant = false
         s.lock.lock()
-        let found: DevFSItem
+        let found: BazelFSItem
         if let existing = s.map[ino] {
             found = existing
             releaseRedundant = ownsReservation
         } else {
-            let created = DevFSItem(ino: ino, ownerBox: ownsReservation ? handleBox : nil)
+            let created = BazelFSItem(ino: ino, ownerBox: ownsReservation ? handleBox : nil)
             s.map[ino] = created
             found = created
         }
         publish(found)
         s.lock.unlock()
         if releaseRedundant {
-            devfs_release_owner(handle, ino)
+            bazelfs_release_owner(handle, ino)
         }
     }
 
@@ -240,7 +240,7 @@ public final class DevFSVolume: FSVolume,
         }
     }
 
-    private static func toFSAttributes(_ a: DevFsAttr) -> FSItem.Attributes {
+    private static func toFSAttributes(_ a: BazelFsAttr) -> FSItem.Attributes {
         let attrs = FSItem.Attributes()
         attrs.fileID = FSItem.Identifier(a.ino)
         attrs.parentID = (a.ino == FSItem.Identifier.rootDirectory.rawValue)
@@ -312,7 +312,7 @@ public final class DevFSVolume: FSVolume,
         options: FSTaskOptions,
         replyHandler reply: @escaping (FSActivateResult?, (any Error)?) -> Void
     ) {
-        let rootIno = devfs_root_ino(handle)
+        let rootIno = bazelfs_root_ino(handle)
         withPublishedItem(for: rootIno, ownsReservation: false) { root in
             reply(FSActivateResult(rootItem: root), nil)
         }
@@ -349,7 +349,7 @@ public final class DevFSVolume: FSVolume,
     ) {
         // C1: Coordinate kernel & userspace lookup counts via Apple's required `FSItem.tryReclaim(_:)`
         // under the same shard lock used to publish items, removing only on identity match (`===`).
-        if let di = item as? DevFSItem, di.ino != devfs_root_ino(handle) {
+        if let di = item as? BazelFSItem, di.ino != bazelfs_root_ino(handle) {
             let s = shard(for: di.ino)
             s.lock.lock()
             _ = di.tryReclaim {
@@ -370,14 +370,14 @@ public final class DevFSVolume: FSVolume,
         context: FSContext,
         replyHandler reply: @escaping (FSLookupItemResult?, (any Error)?) -> Void
     ) {
-        guard let dir = directory as? DevFSItem else {
+        guard let dir = directory as? BazelFSItem else {
             reply(nil, Self.posixError(EINVAL))
             return
         }
-        var attr = DevFsAttr()
+        var attr = BazelFsAttr()
         let rc = name.data.withUnsafeBytes { raw -> Int32 in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return EINVAL }
-            return devfs_lookup(handle, dir.ino, base, raw.count, &attr)
+            return bazelfs_lookup(handle, dir.ino, base, raw.count, &attr)
         }
         if rc != 0 {
             reply(nil, Self.posixError(rc))
@@ -395,12 +395,12 @@ public final class DevFSVolume: FSVolume,
         context: FSContext,
         replyHandler reply: @escaping (FSGetAttributesResult?, (any Error)?) -> Void
     ) {
-        guard let di = item as? DevFSItem else {
+        guard let di = item as? BazelFSItem else {
             reply(nil, Self.posixError(EINVAL))
             return
         }
-        var attr = DevFsAttr()
-        let rc = devfs_getattr(handle, di.ino, &attr)
+        var attr = BazelFsAttr()
+        let rc = bazelfs_getattr(handle, di.ino, &attr)
         if rc != 0 {
             reply(nil, Self.posixError(rc))
             return
@@ -414,7 +414,7 @@ public final class DevFSVolume: FSVolume,
         context: FSContext,
         replyHandler reply: @escaping (FSSetAttributesResult?, (any Error)?) -> Void
     ) {
-        guard let di = item as? DevFSItem else {
+        guard let di = item as? BazelFSItem else {
             reply(nil, Self.posixError(EINVAL))
             return
         }
@@ -431,8 +431,8 @@ public final class DevFSVolume: FSVolume,
         runLocalOrHydrate(
             ino: di.ino,
             trySync: {
-                var attr = DevFsAttr()
-                let rc = devfs_setattr(
+                var attr = BazelFsAttr()
+                let rc = bazelfs_setattr(
                     handle, di.ino,
                     setMode, modeVal,
                     setSize, sizeVal,
@@ -449,8 +449,8 @@ public final class DevFSVolume: FSVolume,
                 return true
             },
             asyncWork: { [self, di] in
-                var attr = DevFsAttr()
-                let rc = devfs_setattr(
+                var attr = BazelFsAttr()
+                let rc = bazelfs_setattr(
                     self.handle, di.ino,
                     setMode, modeVal,
                     setSize, sizeVal,
@@ -475,20 +475,20 @@ public final class DevFSVolume: FSVolume,
         context: FSContext,
         replyHandler reply: @escaping (FSCreateItemResult?, (any Error)?) -> Void
     ) {
-        guard let dir = directory as? DevFSItem else {
+        guard let dir = directory as? BazelFSItem else {
             reply(nil, Self.posixError(EINVAL))
             return
         }
         let mode = newAttributes.isValid(.mode) ? newAttributes.mode : (type == .directory ? 0o755 : 0o644)
-        var attr = DevFsAttr()
-        var dirAttr = DevFsAttr()
+        var attr = BazelFsAttr()
+        var dirAttr = BazelFsAttr()
         let rc = name.data.withUnsafeBytes { raw -> Int32 in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return EINVAL }
             switch type {
             case .directory:
-                return devfs_mkdir(handle, dir.ino, base, raw.count, mode, &attr, &dirAttr)
+                return bazelfs_mkdir(handle, dir.ino, base, raw.count, mode, &attr, &dirAttr)
             case .file:
-                return devfs_create(handle, dir.ino, base, raw.count, mode, &attr, &dirAttr)
+                return bazelfs_create(handle, dir.ino, base, raw.count, mode, &attr, &dirAttr)
             default:
                 return ENOTSUP
             }
@@ -521,17 +521,17 @@ public final class DevFSVolume: FSVolume,
         context: FSContext,
         replyHandler reply: @escaping (FSCreateSymlinkResult?, (any Error)?) -> Void
     ) {
-        guard let dir = directory as? DevFSItem else {
+        guard let dir = directory as? BazelFSItem else {
             reply(nil, Self.posixError(EINVAL))
             return
         }
-        var attr = DevFsAttr()
-        var dirAttr = DevFsAttr()
+        var attr = BazelFsAttr()
+        var dirAttr = BazelFsAttr()
         let rc = name.data.withUnsafeBytes { nRaw -> Int32 in
             contents.data.withUnsafeBytes { tRaw -> Int32 in
                 guard let nb = nRaw.bindMemory(to: UInt8.self).baseAddress,
                       let tb = tRaw.bindMemory(to: UInt8.self).baseAddress else { return EINVAL }
-                return devfs_symlink(handle, dir.ino, nb, nRaw.count, tb, tRaw.count, &attr, &dirAttr)
+                return bazelfs_symlink(handle, dir.ino, nb, nRaw.count, tb, tRaw.count, &attr, &dirAttr)
             }
         }
         if rc != 0 {
@@ -569,14 +569,14 @@ public final class DevFSVolume: FSVolume,
         context: FSContext,
         replyHandler reply: @escaping (FSReadSymlinkResult?, (any Error)?) -> Void
     ) {
-        guard let di = item as? DevFSItem else {
+        guard let di = item as? BazelFSItem else {
             reply(nil, Self.posixError(EINVAL))
             return
         }
         var outLen = 0
-        var attr = DevFsAttr()
+        var attr = BazelFsAttr()
         let (rc, targetData) = withUnsafeTemporaryAllocation(of: UInt8.self, capacity: 4096) { buf -> (Int32, Data) in
-            let code = devfs_readlink(handle, di.ino, buf.baseAddress, buf.count, &outLen, &attr)
+            let code = bazelfs_readlink(handle, di.ino, buf.baseAddress, buf.count, &outLen, &attr)
             if code != 0 { return (code, Data()) }
             return (0, Data(bytes: buf.baseAddress!, count: outLen))
         }
@@ -595,15 +595,15 @@ public final class DevFSVolume: FSVolume,
         context: FSContext,
         replyHandler reply: @escaping (FSRemoveItemResult?, (any Error)?) -> Void
     ) {
-        guard let dir = directory as? DevFSItem, let target = item as? DevFSItem else {
+        guard let dir = directory as? BazelFSItem, let target = item as? BazelFSItem else {
             reply(nil, Self.posixError(EINVAL))
             return
         }
-        var targetAttr = DevFsAttr()
-        var dirAttr = DevFsAttr()
+        var targetAttr = BazelFsAttr()
+        var dirAttr = BazelFsAttr()
         let rc = name.data.withUnsafeBytes { raw -> Int32 in
             guard let base = raw.bindMemory(to: UInt8.self).baseAddress else { return EINVAL }
-            return devfs_remove_expected(handle, dir.ino, base, raw.count, target.ino, &targetAttr, &dirAttr)
+            return bazelfs_remove_expected(handle, dir.ino, base, raw.count, target.ino, &targetAttr, &dirAttr)
         }
         if rc != 0 {
             reply(nil, Self.posixError(rc))
@@ -629,16 +629,16 @@ public final class DevFSVolume: FSVolume,
         context: FSContext,
         replyHandler reply: @escaping (FSRenameItemResult?, (any Error)?) -> Void
     ) {
-        guard let sDir = sourceDirectory as? DevFSItem,
-              let dDir = destinationDirectory as? DevFSItem,
-              let di = item as? DevFSItem else {
+        guard let sDir = sourceDirectory as? BazelFSItem,
+              let dDir = destinationDirectory as? BazelFSItem,
+              let di = item as? BazelFSItem else {
             reply(nil, Self.posixError(EINVAL))
             return
         }
         let hasExpectedDst: Bool
         let expectedDst: UInt64
         if let ov = overItem {
-            guard let ovItem = ov as? DevFSItem else {
+            guard let ovItem = ov as? BazelFSItem else {
                 reply(nil, Self.posixError(EINVAL))
                 return
             }
@@ -648,16 +648,16 @@ public final class DevFSVolume: FSVolume,
             hasExpectedDst = false
             expectedDst = 0
         }
-        var itemAttr = DevFsAttr()
-        var sAttr = DevFsAttr()
-        var dAttr = DevFsAttr()
+        var itemAttr = BazelFsAttr()
+        var sAttr = BazelFsAttr()
+        var dAttr = BazelFsAttr()
         var hasReplaced = false
-        var replacedAttr = DevFsAttr()
+        var replacedAttr = BazelFsAttr()
         let rc = sourceName.data.withUnsafeBytes { sRaw -> Int32 in
             destinationName.data.withUnsafeBytes { dRaw -> Int32 in
                 guard let sb = sRaw.bindMemory(to: UInt8.self).baseAddress,
                       let db = dRaw.bindMemory(to: UInt8.self).baseAddress else { return EINVAL }
-                return devfs_rename_expected(
+                return bazelfs_rename_expected(
                     handle,
                     sDir.ino, sb, sRaw.count, di.ino,
                     dDir.ino, db, dRaw.count, hasExpectedDst, expectedDst,
@@ -691,12 +691,12 @@ public final class DevFSVolume: FSVolume,
         context: FSContext,
         replyHandler reply: @escaping (FSEnumerateDirectoryResult?, (any Error)?) -> Void
     ) {
-        guard let dir = directory as? DevFSItem else {
+        guard let dir = directory as? BazelFSItem else {
             reply(nil, Self.posixError(EINVAL))
             return
         }
         var outVerifier: UInt64 = 1
-        let rc = devfs_fast_enumerate_directory(
+        let rc = bazelfs_fast_enumerate_directory(
             handle,
             dir.ino,
             cookie.rawValue,
@@ -720,7 +720,7 @@ public final class DevFSVolume: FSVolume,
         into buffer: FSMutableFileDataBuffer,
         replyHandler reply: @escaping (FSReadFileResult?, (any Error)?) -> Void
     ) {
-        guard let di = item as? DevFSItem, offset >= 0, length >= 0 else {
+        guard let di = item as? BazelFSItem, offset >= 0, length >= 0 else {
             reply(nil, Self.posixError(EINVAL))
             return
         }
@@ -729,11 +729,11 @@ public final class DevFSVolume: FSVolume,
             ino: di.ino,
             trySync: {
                 var actuallyRead = 0
-                var attr = DevFsAttr()
+                var attr = BazelFsAttr()
                 let rc: Int32 = buffer.withUnsafeMutableBytes { raw in
                     let cap = min(length, raw.count)
                     let ptr = raw.bindMemory(to: UInt8.self).baseAddress
-                    return devfs_read(handle, di.ino, uOffset, ptr, cap, true, &actuallyRead, &attr)
+                    return bazelfs_read(handle, di.ino, uOffset, ptr, cap, true, &actuallyRead, &attr)
                 }
                 if rc == EAGAIN { return false }
                 if rc != 0 {
@@ -745,11 +745,11 @@ public final class DevFSVolume: FSVolume,
             },
             asyncWork: { [self, di, buffer] in
                 var actuallyRead = 0
-                var attr = DevFsAttr()
+                var attr = BazelFsAttr()
                 let rc: Int32 = buffer.withUnsafeMutableBytes { raw in
                     let cap = min(length, raw.count)
                     let ptr = raw.bindMemory(to: UInt8.self).baseAddress
-                    return devfs_read(self.handle, di.ino, uOffset, ptr, cap, false, &actuallyRead, &attr)
+                    return bazelfs_read(self.handle, di.ino, uOffset, ptr, cap, false, &actuallyRead, &attr)
                 }
                 if rc != 0 {
                     reply(nil, Self.posixError(rc))
@@ -766,7 +766,7 @@ public final class DevFSVolume: FSVolume,
         at offset: off_t,
         replyHandler reply: @escaping (FSWriteFileResult?, (any Error)?) -> Void
     ) {
-        guard let di = item as? DevFSItem, offset >= 0 else {
+        guard let di = item as? BazelFSItem, offset >= 0 else {
             reply(nil, Self.posixError(EINVAL))
             return
         }
@@ -775,10 +775,10 @@ public final class DevFSVolume: FSVolume,
             ino: di.ino,
             trySync: {
                 var written = 0
-                var attr = DevFsAttr()
+                var attr = BazelFsAttr()
                 let rc: Int32 = contents.withUnsafeBytes { raw in
                     let ptr = raw.bindMemory(to: UInt8.self).baseAddress
-                    return devfs_write(handle, di.ino, uOffset, ptr, raw.count, true, &written, &attr)
+                    return bazelfs_write(handle, di.ino, uOffset, ptr, raw.count, true, &written, &attr)
                 }
                 if rc == EAGAIN { return false }
                 if rc != 0 {
@@ -797,10 +797,10 @@ public final class DevFSVolume: FSVolume,
             },
             asyncWork: { [self, di, contents] in
                 var written = 0
-                var attr = DevFsAttr()
+                var attr = BazelFsAttr()
                 let rc: Int32 = contents.withUnsafeBytes { raw in
                     let ptr = raw.bindMemory(to: UInt8.self).baseAddress
-                    return devfs_write(self.handle, di.ino, uOffset, ptr, raw.count, false, &written, &attr)
+                    return bazelfs_write(self.handle, di.ino, uOffset, ptr, raw.count, false, &written, &attr)
                 }
                 if rc != 0 {
                     reply(nil, Self.posixError(rc))
@@ -830,7 +830,7 @@ public final class DevFSVolume: FSVolume,
 
     public func readDigestXattr(for ino: UInt64) -> Data? {
         var digest = [UInt8](repeating: 0, count: 32)
-        if devfs_get_digest_xattr(handle, ino, &digest) == 0 {
+        if bazelfs_get_digest_xattr(handle, ino, &digest) == 0 {
             return Data(digest)
         }
         return nil
@@ -844,8 +844,8 @@ public final class DevFSVolume: FSVolume,
         replyHandler reply: @escaping (FSOpenItemResult?, (any Error)?) -> Void
     ) {
         let coherency = negotiateCoherency(for: cacheMode)
-        if let di = item as? DevFSItem, (coherency == .writeBack || modes.contains(.write)) {
-            devfs_mark_writable_opened(handle, di.ino)
+        if let di = item as? BazelFSItem, (coherency == .writeBack || modes.contains(.write)) {
+            bazelfs_mark_writable_opened(handle, di.ino)
         }
         reply(FSOpenItemResult(grantedCoherency: coherency), nil)
     }
@@ -857,8 +857,8 @@ public final class DevFSVolume: FSVolume,
         replyHandler reply: @escaping (FSUpgradeItemResult?, (any Error)?) -> Void
     ) {
         let coherency = negotiateCoherency(for: cacheMode)
-        if let di = item as? DevFSItem, coherency == .writeBack {
-            devfs_mark_writable_opened(handle, di.ino)
+        if let di = item as? BazelFSItem, coherency == .writeBack {
+            bazelfs_mark_writable_opened(handle, di.ino)
         }
         reply(FSUpgradeItemResult(grantedCoherency: coherency), nil)
     }
@@ -871,7 +871,7 @@ public final class DevFSVolume: FSVolume,
         reply()
     }
 
-    // MARK: - FSVolume.XattrHandler (Native Bazel `devfs.sha256` — Zero AppleDouble!)
+    // MARK: - FSVolume.XattrHandler (Native Bazel `bazelfs.sha256` — Zero AppleDouble!)
 
     public var xattrOperationsInhibited: Bool { false }
 
@@ -881,11 +881,11 @@ public final class DevFSVolume: FSVolume,
         context: FSContext,
         replyHandler reply: @escaping (FSGetXattrResult?, (any Error)?) -> Void
     ) {
-        guard let di = item as? DevFSItem else {
+        guard let di = item as? BazelFSItem else {
             reply(nil, Self.posixError(EINVAL))
             return
         }
-        if name.string == "devfs.sha256", let data = readDigestXattr(for: di.ino) {
+        if name.string == "bazelfs.sha256", let data = readDigestXattr(for: di.ino) {
             reply(FSGetXattrResult(xattrValue: data), nil)
             return
         }
@@ -901,7 +901,7 @@ public final class DevFSVolume: FSVolume,
         replyHandler reply: @escaping (FSSetXattrResult?, (any Error)?) -> Void
     ) {
         let s = name.string ?? ""
-        if s == "devfs.sha256" {
+        if s == "bazelfs.sha256" {
             // Read-only computed digest xattr; never return ENOTSUP (which triggers XNU `._*` AppleDouble fallback).
             reply(nil, Self.posixError(EACCES))
             return
@@ -919,13 +919,13 @@ public final class DevFSVolume: FSVolume,
         context: FSContext,
         replyHandler reply: @escaping (FSListXattrsResult?, (any Error)?) -> Void
     ) {
-        guard let di = item as? DevFSItem else {
+        guard let di = item as? BazelFSItem else {
             reply(nil, Self.posixError(EINVAL))
             return
         }
         var digest = [UInt8](repeating: 0, count: 32)
-        if devfs_get_digest_xattr(handle, di.ino, &digest) == 0 {
-            reply(FSListXattrsResult(xattrNames: [FSFileName(string: "devfs.sha256")]), nil)
+        if bazelfs_get_digest_xattr(handle, di.ino, &digest) == 0 {
+            reply(FSListXattrsResult(xattrNames: [FSFileName(string: "bazelfs.sha256")]), nil)
         } else {
             reply(FSListXattrsResult(xattrNames: []), nil)
         }

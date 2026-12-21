@@ -19,12 +19,12 @@
 #import <string.h>
 #import <sys/sysctl.h>
 
-typedef NSUInteger (*DevFsHashImp)(id, SEL);
+typedef NSUInteger (*BazelFsHashImp)(id, SEL);
 
 static _Atomic(uintptr_t) s_origHashImp = 0;
 static _Atomic(int) s_fixActive = 0;
 
-static inline uint64_t devfs_splitmix64(uint64_t x) {
+static inline uint64_t bazelfs_splitmix64(uint64_t x) {
     x ^= x >> 30;
     x *= 0xbf58476d1ce4e5b9ULL;
     x ^= x >> 27;
@@ -33,13 +33,13 @@ static inline uint64_t devfs_splitmix64(uint64_t x) {
     return x;
 }
 
-static NSUInteger devfs_mixed_fh_hash(id self, SEL _cmd) {
-    DevFsHashImp orig = (DevFsHashImp)atomic_load_explicit(&s_origHashImp, memory_order_acquire);
+static NSUInteger bazelfs_mixed_fh_hash(id self, SEL _cmd) {
+    BazelFsHashImp orig = (BazelFsHashImp)atomic_load_explicit(&s_origHashImp, memory_order_acquire);
     if (!orig) {
         return (NSUInteger)(uintptr_t)self;
     }
     uint64_t raw = (uint64_t)orig(self, _cmd);
-    return (NSUInteger)devfs_splitmix64(raw);
+    return (NSUInteger)bazelfs_splitmix64(raw);
 }
 
 static int is_supported_fskit_build(void) {
@@ -52,7 +52,7 @@ static int is_supported_fskit_build(void) {
 }
 
 __attribute__((constructor))
-static void devfs_install_fskit_hash_fix(void) {
+static void bazelfs_install_fskit_hash_fix(void) {
     const char *disable = getenv("BAZELFS_DISABLE_FH_HASH_FIX");
     if (disable && strcmp(disable, "1") == 0) {
         return;
@@ -90,16 +90,16 @@ static void devfs_install_fskit_hash_fix(void) {
     }
 
     IMP orig = method_getImplementation(targetMethod);
-    if (!orig || orig == (IMP)devfs_mixed_fh_hash) {
+    if (!orig || orig == (IMP)bazelfs_mixed_fh_hash) {
         return;
     }
 
     // C4: Store original IMP with release ordering BEFORE publishing the replacement IMP.
     atomic_store_explicit(&s_origHashImp, (uintptr_t)orig, memory_order_release);
-    method_setImplementation(targetMethod, (IMP)devfs_mixed_fh_hash);
+    method_setImplementation(targetMethod, (IMP)bazelfs_mixed_fh_hash);
     atomic_store_explicit(&s_fixActive, 1, memory_order_release);
 }
 
-int devfs_fskit_hash_fix_active(void) {
+int bazelfs_fskit_hash_fix_active(void) {
     return atomic_load_explicit(&s_fixActive, memory_order_acquire);
 }

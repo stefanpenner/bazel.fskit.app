@@ -39,7 +39,7 @@
   <text x="40" y="106" class="sans h2" fill="#e6edf3">Bazel 9.3+</text>
   <rect x="40" y="118" width="218" height="22" rx="6" fill="#21262d"/>
   <text x="149" y="133" text-anchor="middle" class="mono code-sm" fill="#e6edf3">BazelOutputService (gRPC)</text>
-  <text x="40" y="158" class="mono code-sm" fill="#8b949e">xattr: devfs.sha256</text>
+  <text x="40" y="158" class="mono code-sm" fill="#8b949e">xattr: bazelfs.sha256</text>
 
   <!-- Arrow Bazel -> Host Proxy -->
   <line x1="149" y1="172" x2="149" y2="210" stroke="#6e7681" stroke-width="1.8" marker-end="url(#arrow)"/>
@@ -73,10 +73,10 @@
   <!-- Swift FSKit V3 Adapter (x=366..722, w=356, y=80..216) -->
   <rect x="366" y="80" width="356" height="136" rx="8" fill="#0d1117" stroke="#30363d"/>
   <text x="382" y="100" class="sans role-sm" fill="#58a6ff">SWIFT FSKIT V3 ADAPTER + QUARANTINED C-ABI</text>
-  <text x="382" y="120" class="mono code" fill="#e6edf3">fskit/DevFSVolume.swift  +  ffi/src/lib.rs</text>
+  <text x="382" y="120" class="mono code" fill="#e6edf3">fskit/BazelFSVolume.swift  +  ffi/src/lib.rs</text>
   <text x="382" y="141" class="sans body" fill="#8b949e">• Handler, ReadWrite, DataCache (.readCache/.writeBack)</text>
-  <text x="382" y="159" class="sans body" fill="#8b949e">• XattrHandler (devfs.sha256, 0 AppleDouble ._*)</text>
-  <text x="382" y="177" class="sans body" fill="#8b949e">• 16-shard DevFSItem table · single-lock FFI calls</text>
+  <text x="382" y="159" class="sans body" fill="#8b949e">• XattrHandler (bazelfs.sha256, 0 AppleDouble ._*)</text>
+  <text x="382" y="177" class="sans body" fill="#8b949e">• 16-shard BazelFSItem table · single-lock FFI calls</text>
   <text x="382" y="195" class="sans body" fill="#8b949e">• Concurrent remoteReadQueue (never stalls XPC)</text>
 
   <!-- Rust TCB Card (Green, x=366..722, w=356, y=232..428) -->

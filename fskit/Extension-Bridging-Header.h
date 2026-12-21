@@ -1,2 +1,2 @@
-#include "../ffi/include/devfs_ffi.h"
+#include "../ffi/include/bazelfs_ffi.h"
 #import "FSKitFastPack.h"

@@ -6,7 +6,7 @@ Each row runs an identical `sc-rs`-shaped tree (15 top config dirs, 100 crate di
 
 ## `bazelfs` (FSKit V3) Trend by Commit
 
-| Date (UTC) | Commit | macOS | vnodes | `/bin/ls` 15 (warm) | `eza -la` 15 | `find` 10.6k (warm) | `lstat` 1k warm / cold | `readdir` 500 | `rmdir` | `StageArtifacts` 10.5k | TCB `stage` 10k | `devfs.sha256` 1 MiB | `FSFileHandle` max 100k churn |
+| Date (UTC) | Commit | macOS | vnodes | `/bin/ls` 15 (warm) | `eza -la` 15 | `find` 10.6k (warm) | `lstat` 1k warm / cold | `readdir` 500 | `rmdir` | `StageArtifacts` 10.5k | TCB `stage` 10k | `bazelfs.sha256` 1 MiB | `FSFileHandle` max 100k churn |
 |---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|
 | 2026-12-19 | `b76b6f5` | 26A428 | 100% | 2.06 ms | 15.8 ms | 69.2 ms | 1.10 / 82 µs | 954 µs | 232 µs | 45.3 ms | — | 73.8 µs | 49.8 ms |
 | 2026-12-19 | `5e10816` | 26A428 | 100% | 1.84 ms | 12.3 ms | 59.9 ms | 0.80 / 78 µs | 746 µs | 224 µs | 41.4 ms | — | 55.4 µs | 29.0 ms |
@@ -19,7 +19,7 @@ Each row runs an identical `sc-rs`-shaped tree (15 top config dirs, 100 crate di
 
 ## Delta vs Raw APFS (`bazelfs − APFS` & Ratio) by Commit
 
-| Date (UTC) | Commit | `/bin/ls` 15 Δ (ratio) | `find` 10.6k Δ (ratio) | `lstat` 1k warm Δ | `readdir` 500 Δ (ratio) | `unlink` Δ (ratio) | `rmdir` Δ (ratio) | `Stage` 10.5k Δ (speedup) | `devfs.sha256` Δ (speedup) |
+| Date (UTC) | Commit | `/bin/ls` 15 Δ (ratio) | `find` 10.6k Δ (ratio) | `lstat` 1k warm Δ | `readdir` 500 Δ (ratio) | `unlink` Δ (ratio) | `rmdir` Δ (ratio) | `Stage` 10.5k Δ (speedup) | `bazelfs.sha256` Δ (speedup) |
 |---|---|---:|---:|---:|---:|---:|---:|---:|---:|
 | 2026-12-19 | `b76b6f5` | +0.38 ms (1.23×) | +52.7 ms (4.19×) | -0.55 µs | +742 µs (4.49×) | +232 µs (8.74×) | +182 µs (4.67×) | -722.9 ms (**16.9×**) | -2015 µs (**28.3×**) |
 | 2026-12-19 | `5e10816` | +0.39 ms (1.26×) | +48.8 ms (5.39×) | -0.32 µs | +575 µs (4.37×) | +179 µs (7.71×) | +178 µs (4.88×) | -632.4 ms (**16.3×**) | -1739 µs (**32.4×**) |
@@ -48,7 +48,7 @@ Each row runs an identical `sc-rs`-shaped tree (15 top config dirs, 100 crate di
 | `mkdir` / `unlink` / `rmdir` | 312.3 / 196.6 / 217.4 µs | 43.8 / 27.8 / 45.7 µs | +171.7 µs (rmdir) | 4.76× (rmdir) |
 | `read` 1 MiB (cold / warm) | 0.55 / 0.13 ms (7533 MiB/s) | 0.10 / 0.03 ms (29194 MiB/s) | +0.10 ms | 3.91× |
 | Stage 10516 files vs APFS write | 36.0 ms | 666.2 ms | **-630.2 ms** | **18.5× faster** |
-| 1 MiB Bazel SHA-256 digest | 55.9 µs (`devfs.sha256` xattr) | 1888.8 µs (`read+sha256`) | **-1832.8 µs** | **33.8× faster** |
+| 1 MiB Bazel SHA-256 digest | 55.9 µs (`bazelfs.sha256` xattr) | 1888.8 µs (`read+sha256`) | **-1832.8 µs** | **33.8× faster** |
 
 ### Where the Gap to Raw APFS Lives (Rust TCB vs macOS FSKit / gRPC IPC)
 

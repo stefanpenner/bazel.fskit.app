@@ -35,7 +35,7 @@ if ! mount | grep -q "bazelfs" || ! curl -fsS http://127.0.0.1:9108/healthz >/de
   exit 1
 fi
 
-TMP_DIR="$(mktemp -d /tmp/devfs_bench.XXXXXX)"
+TMP_DIR="$(mktemp -d /tmp/bazelfs_bench.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 FS_JSON="$TMP_DIR/fs_bench.json"
 TCB_JSON="$TMP_DIR/tcb_bench.json"
@@ -214,7 +214,7 @@ if gate and os.path.exists(budgets_path):
     if "stage_speedup_vs_apfs_min" in gap and dv["stage_vs_apfs_ms"]["speedup"] < gap["stage_speedup_vs_apfs_min"]:
         gate_failures.append(f"APFS GAP: StageArtifacts speedup vs APFS = {dv['stage_vs_apfs_ms']['speedup']:.1f}x < min {gap['stage_speedup_vs_apfs_min']:.1f}x")
     if "digest_speedup_vs_apfs_min" in gap and dv.get("digest_1m_us") and dv["digest_1m_us"]["speedup"] < gap["digest_speedup_vs_apfs_min"]:
-        gate_failures.append(f"APFS GAP: devfs.sha256 speedup vs APFS = {dv['digest_1m_us']['speedup']:.1f}x < min {gap['digest_speedup_vs_apfs_min']:.1f}x")
+        gate_failures.append(f"APFS GAP: bazelfs.sha256 speedup vs APFS = {dv['digest_1m_us']['speedup']:.1f}x < min {gap['digest_speedup_vs_apfs_min']:.1f}x")
 
     # Relative regression check vs rolling median of recent clean history runs.
     # For FSKit vs APFS ops, require BOTH raw regression AND APFS-normalized ratio regression
@@ -312,7 +312,7 @@ if record:
         "",
         "## `bazelfs` (FSKit V3) Trend by Commit",
         "",
-        "| Date (UTC) | Commit | macOS | vnodes | `/bin/ls` 15 (warm) | `eza -la` 15 | `find` 10.6k (warm) | `lstat` 1k warm / cold | `readdir` 500 | `rmdir` | `StageArtifacts` 10.5k | TCB `stage` 10k | `devfs.sha256` 1 MiB | `FSFileHandle` max 100k churn |",
+        "| Date (UTC) | Commit | macOS | vnodes | `/bin/ls` 15 (warm) | `eza -la` 15 | `find` 10.6k (warm) | `lstat` 1k warm / cold | `readdir` 500 | `rmdir` | `StageArtifacts` 10.5k | TCB `stage` 10k | `bazelfs.sha256` 1 MiB | `FSFileHandle` max 100k churn |",
         "|---|---|---|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for e in existing:
@@ -337,7 +337,7 @@ if record:
         "",
         "## Delta vs Raw APFS (`bazelfs − APFS` & Ratio) by Commit",
         "",
-        "| Date (UTC) | Commit | `/bin/ls` 15 Δ (ratio) | `find` 10.6k Δ (ratio) | `lstat` 1k warm Δ | `readdir` 500 Δ (ratio) | `unlink` Δ (ratio) | `rmdir` Δ (ratio) | `Stage` 10.5k Δ (speedup) | `devfs.sha256` Δ (speedup) |",
+        "| Date (UTC) | Commit | `/bin/ls` 15 Δ (ratio) | `find` 10.6k Δ (ratio) | `lstat` 1k warm Δ | `readdir` 500 Δ (ratio) | `unlink` Δ (ratio) | `rmdir` Δ (ratio) | `Stage` 10.5k Δ (speedup) | `bazelfs.sha256` Δ (speedup) |",
         "|---|---|---:|---:|---:|---:|---:|---:|---:|---:|",
     ]
     for e in existing:
@@ -394,7 +394,7 @@ if record:
     ]
     if lb.get("digest_1m_xattr_us") is not None:
         lines.append(
-            f"| 1 MiB Bazel SHA-256 digest | {lb['digest_1m_xattr_us']:.1f} µs (`devfs.sha256` xattr) | {la['digest_1m_sha256_us']:.1f} µs (`read+sha256`) | **{fmt_signed(lb['digest_1m_xattr_us']-la['digest_1m_sha256_us'], 'µs', 1)}** | **{la['digest_1m_sha256_us']/max(lb['digest_1m_xattr_us'],1e-6):.1f}× faster** |"
+            f"| 1 MiB Bazel SHA-256 digest | {lb['digest_1m_xattr_us']:.1f} µs (`bazelfs.sha256` xattr) | {la['digest_1m_sha256_us']:.1f} µs (`read+sha256`) | **{fmt_signed(lb['digest_1m_xattr_us']-la['digest_1m_sha256_us'], 'µs', 1)}** | **{la['digest_1m_sha256_us']/max(lb['digest_1m_xattr_us'],1e-6):.1f}× faster** |"
         )
     if lt:
         fskit_lookup_ipc = max(0.0, lb["lstat_1k_cold_us"] - lt["lookup_pub_us"])

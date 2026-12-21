@@ -1,4 +1,4 @@
-//! Jepsen-style Nemesis fault-injection verifiers for `devfs` TCB (`FsCore` + `CasStore`).
+//! Jepsen-style Nemesis fault-injection verifiers for `bazelfs` TCB (`FsCore` + `CasStore`).
 //!
 //! Runs deterministic, barrier/seed-controlled chaos nemeses concurrently with active VFS/ROS
 //! workloads to verify linearizability, integrity, pinning, and crash/deadlock freedom.
@@ -8,8 +8,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use devfs::tcb::cas::{BlobId, CasStore, Fetcher};
-use devfs::tcb::core::{FsCore, FsError, SetAttr};
+use bazelfs::tcb::cas::{BlobId, CasStore, Fetcher};
+use bazelfs::tcb::core::{FsCore, FsError, SetAttr};
 
 struct TempDir(std::path::PathBuf);
 impl TempDir {
@@ -17,7 +17,7 @@ impl TempDir {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let n = SEQ.fetch_add(1, Ordering::Relaxed);
         let p = std::env::temp_dir().join(format!(
-            "devfs_nemesis_{tag}_{}_{n}",
+            "bazelfs_nemesis_{tag}_{}_{n}",
             std::process::id()
         ));
         let _ = std::fs::remove_dir_all(&p);

@@ -2,7 +2,7 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TMP_DIR="$(mktemp -d /tmp/devfs_fskit_hash_verify.XXXXXX)"
+TMP_DIR="$(mktemp -d /tmp/bazelfs_fskit_hash_verify.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 cat > "$TMP_DIR/verify_main.m" <<'EOF'
@@ -17,7 +17,7 @@ static double now_ms(void) {
 
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
-        int active = devfs_fskit_hash_fix_active();
+        int active = bazelfs_fskit_hash_fix_active();
         const char *disable = getenv("BAZELFS_DISABLE_FH_HASH_FIX");
         int expect_active = (disable && strcmp(disable, "1") == 0) ? 0 : 1;
         fprintf(stderr, "FSKitHashFix active=%d (expected=%d)\n", active, expect_active);

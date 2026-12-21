@@ -1255,7 +1255,7 @@ impl FsCore {
         self.state.write().unwrap().mark_view_mutated(view_id);
     }
 
-    /// Returns verified CAS `BlobId` for untouched `Immutable` files (O(1), zero reads) for `devfs.sha256` xattr.
+    /// Returns verified CAS `BlobId` for untouched `Immutable` files (O(1), zero reads) for `bazelfs.sha256` xattr.
     /// Returns `None` once an inode has been exposed to writable UBC coherency (F4).
     pub fn immutable_blob_id(&self, ino: InodeId) -> Result<Option<BlobId>, FsError> {
         let st = self.state.read().unwrap();

@@ -874,7 +874,7 @@ mod cap_tests {
 
     #[test]
     fn default_persisted_cap_and_environment_precedence() {
-        let root = std::env::temp_dir().join(format!("devfs-cap-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("bazelfs-cap-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let open = |env| CasStore::open_with_override(&root, env).unwrap();
         let cas = open(None);

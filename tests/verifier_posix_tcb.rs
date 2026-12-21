@@ -8,8 +8,8 @@ use std::fs;
 use std::sync::{Arc, Barrier};
 use std::thread;
 
-use devfs::tcb::cas::{BlobId, CasStore, Fetcher};
-use devfs::tcb::core::{FsCore, FsError, SetAttr, TimeSpec};
+use bazelfs::tcb::cas::{BlobId, CasStore, Fetcher};
+use bazelfs::tcb::core::{FsCore, FsError, SetAttr, TimeSpec};
 
 struct NullFetcher;
 impl Fetcher for NullFetcher {
@@ -39,7 +39,7 @@ mod tempfile_dir {
         pub fn new(tag: &str) -> Self {
             let n = SEQ.fetch_add(1, Ordering::Relaxed);
             let path = std::env::temp_dir().join(format!(
-                "devfs_posix_tcb_{tag}_{}_{n}",
+                "bazelfs_posix_tcb_{tag}_{}_{n}",
                 std::process::id()
             ));
             let _ = std::fs::remove_dir_all(&path);

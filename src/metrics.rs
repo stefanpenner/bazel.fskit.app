@@ -296,7 +296,7 @@ impl ExtensionMetrics {
         let _ = writeln!(out, "# TYPE bazelfs_cas_bytes_fetched_total counter");
         let _ = writeln!(out, "bazelfs_cas_bytes_fetched_total {}", self.cas_bytes_fetched.load(Ordering::Relaxed));
 
-        let _ = writeln!(out, "# HELP bazelfs_xattr_digest_hits_total Zero-read O(1) devfs.sha256 xattr digest hits.");
+        let _ = writeln!(out, "# HELP bazelfs_xattr_digest_hits_total Zero-read O(1) bazelfs.sha256 xattr digest hits.");
         let _ = writeln!(out, "# TYPE bazelfs_xattr_digest_hits_total counter");
         let _ = writeln!(out, "bazelfs_xattr_digest_hits_total {}", self.xattr_digest_hits.load(Ordering::Relaxed));
 
@@ -815,7 +815,7 @@ pub type CloneOrCopyFn = Arc<dyn Fn(&Path, &Path) -> std::io::Result<()> + Send 
 /// Resolves the effective host proxy HTTP port for `<cas_root>` (F15):
 /// 1. `BAZELFS_METRICS_PORT` env var (0 = disabled)
 /// 2. `<cas_root>/proxy_metrics_port` written by `bazel.fskit --serve` before mount & on proxy start (0 = disabled)
-/// 3. `metrics_port` field in `<cas_root>/config.json` or `devfs.json`
+/// 3. `metrics_port` field in `<cas_root>/config.json` or `bazelfs.json`
 /// 4. Default `9108`.
 pub fn resolve_proxy_metrics_port(cas_root: &Path) -> u16 {
     if let Ok(v) = std::env::var("BAZELFS_METRICS_PORT")
@@ -828,7 +828,7 @@ pub fn resolve_proxy_metrics_port(cas_root: &Path) -> u16 {
     {
         return p;
     }
-    for name in ["config.json", "devfs.json"] {
+    for name in ["config.json"] {
         if let Ok(text) = std::fs::read_to_string(cas_root.join(name))
             && let Some(p) = extract_json_u16_field(&text, "metrics_port")
         {
@@ -978,7 +978,7 @@ pub fn discover_bazel_disk_caches(cas_root: Option<&Path>) -> Vec<PathBuf> {
         }
     }
     if let Some(cr) = cas_root {
-        for name in ["config.json", "devfs.json"] {
+        for name in ["config.json"] {
             if let Ok(text) = std::fs::read_to_string(cr.join(name))
                 && let Some(val) = extract_json_string_field(&text, "disk_cache")
             {
@@ -1382,7 +1382,7 @@ mod tests {
 
     #[test]
     fn live_cas_controls_through_proxy() {
-        let root = std::env::temp_dir().join(format!("devfs-http-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("bazelfs-http-{}", std::process::id()));
         fs::create_dir(&root).unwrap();
         let store = Arc::new(CasStore::open_with_override(&root, None).unwrap());
         let core = Arc::new(FsCore::new(store.clone(), Arc::new(NoopFetcher), 501, 20));
@@ -1441,7 +1441,7 @@ mod tests {
 
     #[test]
     fn host_proxy_disk_cache_promoter_clones_verifies_and_rejects_bad_queries() {
-        let root = std::env::temp_dir().join(format!("devfs-dc-http-{}", std::process::id()));
+        let root = std::env::temp_dir().join(format!("bazelfs-dc-http-{}", std::process::id()));
         let _ = fs::remove_dir_all(&root);
         let cas_root = root.join("cas");
         let dc_root = root.join("bazel-disk-cache");
@@ -1557,7 +1557,7 @@ build --disk_cache=/tmp/escaped\ path/dc
         assert_eq!(extract_json_string_field(r#"{"disk_cache": "/a/b", "broken":"#, "disk_cache"), None);
 
         // Dynamic `proxy_metrics_port` resolution honors explicit 0 (disabled) and live updates.
-        let tmp = std::env::temp_dir().join(format!("devfs-port-resolve-{}", std::process::id()));
+        let tmp = std::env::temp_dir().join(format!("bazelfs-port-resolve-{}", std::process::id()));
         let _ = fs::remove_dir_all(&tmp);
         fs::create_dir_all(&tmp).unwrap();
         fs::write(tmp.join("config.json"), r#"{"metrics_port": 9199}"#).unwrap();

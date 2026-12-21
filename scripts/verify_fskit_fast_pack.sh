@@ -2,15 +2,15 @@
 set -euo pipefail
 
 REPO_ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
-TMP_DIR="$(mktemp -d /tmp/devfs_fskit_fast_pack_verify.XXXXXX)"
+TMP_DIR="$(mktemp -d /tmp/bazelfs_fskit_fast_pack_verify.XXXXXX)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
 cd "$REPO_ROOT"
-cargo build --release -p devfs-ffi >/dev/null
+cargo build --release -p bazelfs-ffi >/dev/null
 TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-LIB_A="$TARGET_DIR/release/libdevfs_ffi.a"
+LIB_A="$TARGET_DIR/release/libbazelfs_ffi.a"
 if [[ ! -f "$LIB_A" ]]; then
-    echo "FAIL: libdevfs_ffi.a missing at $LIB_A" >&2
+    echo "FAIL: libbazelfs_ffi.a missing at $LIB_A" >&2
     exit 1
 fi
 
@@ -87,7 +87,7 @@ static double now_us(void) {
 
 // Baseline replicating the previous Swift path: per-entry NSData allocation + initWithData:.
 static int32_t baseline_nsdata_enumerate_names(
-    const DevFsHandle *handle,
+    const BazelFsHandle *handle,
     uint64_t dir_ino,
     uint64_t start_cookie,
     FSDirectoryEntryPacker *packer,
@@ -95,12 +95,12 @@ static int32_t baseline_nsdata_enumerate_names(
 ) {
     uint64_t cur_cookie = start_cookie;
     uint64_t first_verifier = 0;
-    DevFsNameEntry entries[128];
+    BazelFsNameEntry entries[128];
     while (true) {
         size_t count = 0;
         bool eof = false;
         uint64_t batch_verifier = 1;
-        int32_t rc = devfs_readdir_names(
+        int32_t rc = bazelfs_readdir_names(
             handle, dir_ino, cur_cookie, true, entries, 128, &count, &eof, &batch_verifier
         );
         if (rc != 0) return rc;
@@ -110,7 +110,7 @@ static int32_t baseline_nsdata_enumerate_names(
         BOOL filled = NO;
         @autoreleasepool {
             for (size_t i = 0; i < count; i++) {
-                const DevFsNameEntry *e = &entries[i];
+                const BazelFsNameEntry *e = &entries[i];
                 NSData *data = [NSData dataWithBytes:e->name length:(NSUInteger)e->name_len];
                 FSFileName *fsName = [[FSFileName alloc] initWithData:data];
                 FSItemType ft = (e->ftype == 2) ? FSItemTypeDirectory
@@ -145,12 +145,12 @@ int main(int argc, const char *argv[]) {
         CHECK(argc >= 2, "missing temp cas dir argument");
         const char *cas_dir = argv[1];
         uint16_t ros_port = 0;
-        DevFsHandle *h = devfs_open_with_ros(
+        BazelFsHandle *h = bazelfs_open_with_ros(
             cas_dir, "", 0, "", "", "", "", getuid(), getgid(), &ros_port
         );
-        CHECK(h != NULL, "devfs_open_with_ros returned NULL");
+        CHECK(h != NULL, "bazelfs_open_with_ros returned NULL");
 
-        uint64_t root_ino = devfs_root_ino(h);
+        uint64_t root_ino = bazelfs_root_ino(h);
 
         // Create view "v1" via real ROS StartBuild RPC (zero test-only FFI hooks needed).
         {
@@ -179,12 +179,12 @@ int main(int argc, const char *argv[]) {
         // Locate the newly created view directory under root_ino (alongside .fseventsd and .metadata_never_index).
         CHECK(root_ino == FSItemIDRootDirectory, "expected root_ino == FSItemIDRootDirectory (2), got %llu",
               (unsigned long long)root_ino);
-        DevFsNameEntry root_entries[8];
+        BazelFsNameEntry root_entries[8];
         size_t root_count = 0;
         bool root_eof = false;
         uint64_t root_ver = 0;
-        CHECK(devfs_readdir_names(h, root_ino, 0, false, root_entries, 8, &root_count, &root_eof, &root_ver) == 0,
-              "devfs_readdir_names(root) failed");
+        CHECK(bazelfs_readdir_names(h, root_ino, 0, false, root_entries, 8, &root_count, &root_eof, &root_ver) == 0,
+              "bazelfs_readdir_names(root) failed");
         CHECK(root_count == 3, "expected 3 root entries (.fseventsd, .metadata_never_index, 1 view), got %zu", root_count);
 
         size_t view_idx = root_count;
@@ -202,13 +202,13 @@ int main(int argc, const char *argv[]) {
         CHECK(saw_fsevents && saw_never_index && view_idx < root_count,
               "missing expected root markers or view directory");
 
-        DevFsAttr view_attr = {0};
-        CHECK(devfs_lookup(h, root_ino, root_entries[view_idx].name, root_entries[view_idx].name_len, &view_attr) == 0,
-              "devfs_lookup(view) failed");
-        DevFsAttr dir_attr = {0}, parent_attr = {0};
+        BazelFsAttr view_attr = {0};
+        CHECK(bazelfs_lookup(h, root_ino, root_entries[view_idx].name, root_entries[view_idx].name_len, &view_attr) == 0,
+              "bazelfs_lookup(view) failed");
+        BazelFsAttr dir_attr = {0}, parent_attr = {0};
         const char *dname = "bench_dir";
-        CHECK(devfs_mkdir(h, view_attr.ino, (const uint8_t *)dname, strlen(dname), 0755, &dir_attr, &parent_attr) == 0,
-              "devfs_mkdir failed");
+        CHECK(bazelfs_mkdir(h, view_attr.ino, (const uint8_t *)dname, strlen(dname), 0755, &dir_attr, &parent_attr) == 0,
+              "bazelfs_mkdir failed");
         uint64_t dir_ino = dir_attr.ino;
         uint64_t dir_parent_ino = view_attr.ino;
 
@@ -218,30 +218,30 @@ int main(int argc, const char *argv[]) {
         uint64_t first_file_ino = 0;
         for (int i = 0; i < 500; i++) {
             char name[64];
-            DevFsAttr a = {0}, da = {0};
+            BazelFsAttr a = {0}, da = {0};
             if (i < 490) {
                 snprintf(name, sizeof(name), "artifact_%04d.o", i);
-                CHECK(devfs_create(h, dir_ino, (const uint8_t *)name, strlen(name), 0644, &a, &da) == 0,
+                CHECK(bazelfs_create(h, dir_ino, (const uint8_t *)name, strlen(name), 0644, &a, &da) == 0,
                       "create %s failed", name);
                 if (i == 0) {
                     first_file_ino = a.ino;
                     const char *payload = "hello-fast-pack";
                     size_t written = 0;
-                    DevFsAttr wa = {0};
-                    CHECK(devfs_write(h, a.ino, 0, (const uint8_t *)payload, strlen(payload), false, &written, &wa) == 0,
+                    BazelFsAttr wa = {0};
+                    CHECK(bazelfs_write(h, a.ino, 0, (const uint8_t *)payload, strlen(payload), false, &written, &wa) == 0,
                           "write %s failed", name);
                     CHECK(written == strlen(payload), "short write");
                 }
                 expectedType[[NSString stringWithUTF8String:name]] = @(FSItemTypeFile);
             } else if (i < 495) {
                 snprintf(name, sizeof(name), "subdir_%02d", i - 490);
-                CHECK(devfs_mkdir(h, dir_ino, (const uint8_t *)name, strlen(name), 0755, &a, &da) == 0,
+                CHECK(bazelfs_mkdir(h, dir_ino, (const uint8_t *)name, strlen(name), 0755, &a, &da) == 0,
                       "mkdir %s failed", name);
                 expectedType[[NSString stringWithUTF8String:name]] = @(FSItemTypeDirectory);
             } else {
                 snprintf(name, sizeof(name), "link_%02d", i - 495);
                 const char *target = "artifact_0000.o";
-                CHECK(devfs_symlink(h, dir_ino, (const uint8_t *)name, strlen(name),
+                CHECK(bazelfs_symlink(h, dir_ino, (const uint8_t *)name, strlen(name),
                                     (const uint8_t *)target, strlen(target), &a, &da) == 0,
                       "symlink %s failed", name);
                 expectedType[[NSString stringWithUTF8String:name]] = @(FSItemTypeSymlink);
@@ -253,7 +253,7 @@ int main(int argc, const char *argv[]) {
         {
             MockPacker *packer = [[MockPacker alloc] initWithMaxEntries:10000 recordEntries:YES];
             uint64_t ver = 0;
-            int32_t rc = devfs_fast_enumerate_directory(h, dir_ino, 0, NO, (FSDirectoryEntryPacker *)packer, &ver);
+            int32_t rc = bazelfs_fast_enumerate_directory(h, dir_ino, 0, NO, (FSDirectoryEntryPacker *)packer, &ver);
             CHECK(rc == 0, "names-only enumerate returned %d", rc);
             CHECK(ver != 0, "names-only verifier was 0");
             CHECK(packer.records.count == 502, "expected 502 entries, got %lu", (unsigned long)packer.records.count);
@@ -288,7 +288,7 @@ int main(int argc, const char *argv[]) {
         {
             MockPacker *packer = [[MockPacker alloc] initWithMaxEntries:10000 recordEntries:YES];
             uint64_t ver = 0;
-            int32_t rc = devfs_fast_enumerate_directory(h, dir_ino, 0, YES, (FSDirectoryEntryPacker *)packer, &ver);
+            int32_t rc = bazelfs_fast_enumerate_directory(h, dir_ino, 0, YES, (FSDirectoryEntryPacker *)packer, &ver);
             CHECK(rc == 0, "with-attrs enumerate returned %d", rc);
             CHECK(ver != 0, "with-attrs verifier was 0");
             CHECK(packer.records.count == 500, "expected 500 entries, got %lu", (unsigned long)packer.records.count);
@@ -297,8 +297,8 @@ int main(int argc, const char *argv[]) {
                 CHECK(![r.name isEqualToString:@"."] && ![r.name isEqualToString:@".."],
                       "with-attrs should not emit dot entries");
                 CHECK(r.attributes != nil, "missing attributes for %s", r.name.UTF8String);
-                DevFsAttr ga = {0};
-                CHECK(devfs_getattr(h, (uint64_t)r.itemID, &ga) == 0, "getattr failed for %s", r.name.UTF8String);
+                BazelFsAttr ga = {0};
+                CHECK(bazelfs_getattr(h, (uint64_t)r.itemID, &ga) == 0, "getattr failed for %s", r.name.UTF8String);
                 FSItemAttributes *a = r.attributes;
                 CHECK(a.fileID == (FSItemID)ga.ino, "fileID mismatch");
                 CHECK(a.parentID == (FSItemID)dir_ino, "parentID mismatch");
@@ -327,7 +327,7 @@ int main(int argc, const char *argv[]) {
             // limit=0 must return 0 without advancing cookie.
             MockPacker *zeroPacker = [[MockPacker alloc] initWithMaxEntries:0 recordEntries:YES];
             uint64_t zver = 0;
-            CHECK(devfs_fast_enumerate_directory(h, dir_ino, 0, with_attrs, (FSDirectoryEntryPacker *)zeroPacker, &zver) == 0,
+            CHECK(bazelfs_fast_enumerate_directory(h, dir_ino, 0, with_attrs, (FSDirectoryEntryPacker *)zeroPacker, &zver) == 0,
                   "limit=0 failed");
             CHECK(zeroPacker.records.count == 0 && zver != 0, "limit=0 bad state");
 
@@ -338,7 +338,7 @@ int main(int argc, const char *argv[]) {
             while (true) {
                 MockPacker *p = [[MockPacker alloc] initWithMaxEntries:7 recordEntries:YES];
                 uint64_t ver = 0;
-                CHECK(devfs_fast_enumerate_directory(h, dir_ino, cookie, with_attrs, (FSDirectoryEntryPacker *)p, &ver) == 0,
+                CHECK(bazelfs_fast_enumerate_directory(h, dir_ino, cookie, with_attrs, (FSDirectoryEntryPacker *)p, &ver) == 0,
                       "paginated enumerate failed on page %d", pages);
                 if (firstVer == 0) firstVer = ver;
                 else CHECK(ver == firstVer, "verifier drifted across unchanged pages");
@@ -363,13 +363,13 @@ int main(int argc, const char *argv[]) {
             packer.onPackCount = ^(NSUInteger c) {
                 if (c == 128 && !mutated) {
                     mutated = YES;
-                    DevFsAttr a = {0}, da = {0};
+                    BazelFsAttr a = {0}, da = {0};
                     const char *extra = "zzz_d6_names_race.o";
-                    devfs_create(h, dir_ino, (const uint8_t *)extra, strlen(extra), 0644, &a, &da);
+                    bazelfs_create(h, dir_ino, (const uint8_t *)extra, strlen(extra), 0644, &a, &da);
                 }
             };
             uint64_t ver1 = 0;
-            CHECK(devfs_fast_enumerate_directory(h, dir_ino, 0, NO, (FSDirectoryEntryPacker *)packer, &ver1) == 0,
+            CHECK(bazelfs_fast_enumerate_directory(h, dir_ino, 0, NO, (FSDirectoryEntryPacker *)packer, &ver1) == 0,
                   "D6 names-only call failed");
             CHECK(mutated, "D6 names-only mutation hook did not fire");
             CHECK(packer.records.count == 128,
@@ -378,7 +378,7 @@ int main(int argc, const char *argv[]) {
 
             MockPacker *after = [[MockPacker alloc] initWithMaxEntries:10000 recordEntries:YES];
             uint64_t ver2 = 0;
-            CHECK(devfs_fast_enumerate_directory(h, dir_ino, 0, NO, (FSDirectoryEntryPacker *)after, &ver2) == 0,
+            CHECK(bazelfs_fast_enumerate_directory(h, dir_ino, 0, NO, (FSDirectoryEntryPacker *)after, &ver2) == 0,
                   "D6 post-mutation call failed");
             CHECK(ver2 > ver1, "expected dir.rev advance (%llu -> %llu)",
                   (unsigned long long)ver1, (unsigned long long)ver2);
@@ -391,13 +391,13 @@ int main(int argc, const char *argv[]) {
             packer.onPackCount = ^(NSUInteger c) {
                 if (c == 64 && !mutated) {
                     mutated = YES;
-                    DevFsAttr a = {0}, da = {0};
+                    BazelFsAttr a = {0}, da = {0};
                     const char *extra = "zzz_d6_attrs_race.o";
-                    devfs_create(h, dir_ino, (const uint8_t *)extra, strlen(extra), 0644, &a, &da);
+                    bazelfs_create(h, dir_ino, (const uint8_t *)extra, strlen(extra), 0644, &a, &da);
                 }
             };
             uint64_t ver1 = 0;
-            CHECK(devfs_fast_enumerate_directory(h, dir_ino, 0, YES, (FSDirectoryEntryPacker *)packer, &ver1) == 0,
+            CHECK(bazelfs_fast_enumerate_directory(h, dir_ino, 0, YES, (FSDirectoryEntryPacker *)packer, &ver1) == 0,
                   "D6 with-attrs call failed");
             CHECK(mutated, "D6 with-attrs mutation hook did not fire");
             CHECK(packer.records.count == 64,
@@ -410,9 +410,9 @@ int main(int argc, const char *argv[]) {
         {
             MockPacker *packer = [[MockPacker alloc] initWithMaxEntries:100 recordEntries:NO];
             uint64_t ver = 0;
-            CHECK(devfs_fast_enumerate_directory(h, 999999999ULL, 0, NO, (FSDirectoryEntryPacker *)packer, &ver) == ESTALE,
+            CHECK(bazelfs_fast_enumerate_directory(h, 999999999ULL, 0, NO, (FSDirectoryEntryPacker *)packer, &ver) == ESTALE,
                   "expected ESTALE on unknown ino");
-            CHECK(devfs_fast_enumerate_directory(h, first_file_ino, 0, NO, (FSDirectoryEntryPacker *)packer, &ver) == ENOTDIR,
+            CHECK(bazelfs_fast_enumerate_directory(h, first_file_ino, 0, NO, (FSDirectoryEntryPacker *)packer, &ver) == ENOTDIR,
                   "expected ENOTDIR on regular file");
             fprintf(stderr, "PASS [5/6]: error propagation (ESTALE, ENOTDIR) verified\n");
         }
@@ -425,7 +425,7 @@ int main(int argc, const char *argv[]) {
             // Warmup
             for (int i = 0; i < 20; i++) {
                 p.count = 0;
-                devfs_fast_enumerate_directory(h, dir_ino, 0, NO, (FSDirectoryEntryPacker *)p, &ver);
+                bazelfs_fast_enumerate_directory(h, dir_ino, 0, NO, (FSDirectoryEntryPacker *)p, &ver);
                 p.count = 0;
                 baseline_nsdata_enumerate_names(h, dir_ino, 0, (FSDirectoryEntryPacker *)p, &ver);
             }
@@ -433,7 +433,7 @@ int main(int argc, const char *argv[]) {
             double t0 = now_us();
             for (int i = 0; i < ITERS; i++) {
                 p.count = 0;
-                devfs_fast_enumerate_directory(h, dir_ino, 0, NO, (FSDirectoryEntryPacker *)p, &ver);
+                bazelfs_fast_enumerate_directory(h, dir_ino, 0, NO, (FSDirectoryEntryPacker *)p, &ver);
             }
             double fast_us = (now_us() - t0) / ITERS;
 
@@ -450,8 +450,8 @@ int main(int argc, const char *argv[]) {
                     ITERS, fast_us, base_us, speedup, base_us - fast_us);
         }
 
-        devfs_release_owner(h, view_attr.ino);
-        devfs_close(h);
+        bazelfs_release_owner(h, view_attr.ino);
+        bazelfs_close(h);
     }
     return 0;
 }

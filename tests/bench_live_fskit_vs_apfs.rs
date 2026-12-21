@@ -18,12 +18,12 @@ use tonic::codec::ProstCodec;
 use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::Endpoint;
 
-use devfs::ros::{
+use bazelfs::ros::{
     blob_to_locator_any, CleanRequest, CleanResponse, FinalizeBuildRequest, FinalizeBuildResponse,
     StageArtifact, StageArtifactsRequest, StageArtifactsResponse, StartBuildRequest,
     StartBuildResponse,
 };
-use devfs::tcb::cas::CasStore;
+use bazelfs::tcb::cas::CasStore;
 
 struct TreeMetrics {
     ls15_cold_ms: f64,
@@ -89,11 +89,11 @@ import ctypes, time
 libc = ctypes.CDLL("/usr/lib/libSystem.B.dylib")
 buf = ctypes.create_string_buffer(64)
 p = {:?}.encode("utf-8")
-n = libc.getxattr(p, b"devfs.sha256", buf, 64, 0, 0)
+n = libc.getxattr(p, b"bazelfs.sha256", buf, 64, 0, 0)
 assert n == 32, f"expected 32, got {{n}}"
 t0 = time.perf_counter()
 for _ in range(500):
-    assert libc.getxattr(p, b"devfs.sha256", buf, 64, 0, 0) == 32
+    assert libc.getxattr(p, b"bazelfs.sha256", buf, 64, 0, 0) == 32
 print(f"{{(time.perf_counter() - t0) * 1e6 / 500.0:.3f}}")
 "#,
         path.to_string_lossy()
@@ -218,7 +218,7 @@ fn bench_tree(
     let read_1m_warm_ms = dt_warm.as_secs_f64() * 1000.0 / 50.0;
     let read_1m_warm_mibs = 50.0 / dt_warm.as_secs_f64();
 
-    // 1 MiB digest: read+sha256 (50x) + getxattr("devfs.sha256") on bazelfs
+    // 1 MiB digest: read+sha256 (50x) + getxattr("bazelfs.sha256") on bazelfs
     let t0 = Instant::now();
     for _ in 0..50 {
         let bytes = fs::read(big_file).unwrap();
@@ -288,7 +288,7 @@ fn bench_tree(
     );
     match m.digest_1m_xattr_us {
         Some(x) => println!(
-            "  1 MiB digest             : getxattr(devfs.sha256)={x:.1} us | read+sha256={:.1} us",
+            "  1 MiB digest             : getxattr(bazelfs.sha256)={x:.1} us | read+sha256={:.1} us",
             m.digest_1m_sha256_us
         ),
         None => println!("  1 MiB digest             : read+sha256={:.1} us", m.digest_1m_sha256_us),

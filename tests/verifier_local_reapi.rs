@@ -14,7 +14,7 @@ use tonic::codegen::http::uri::PathAndQuery;
 use tonic::transport::Endpoint;
 use tonic::Code;
 
-use devfs::ros::local_reapi::{
+use bazelfs::ros::local_reapi::{
     BatchReadBlobsRequest, BatchReadBlobsResponse, BatchUpdateBlobItem, BatchUpdateBlobsRequest,
     BatchUpdateBlobsResponse, ByteStreamReadRequest, ByteStreamReadResponse,
     ByteStreamWriteRequest, ByteStreamWriteResponse, Directory, DirectoryNode, FileNode,
@@ -22,15 +22,15 @@ use devfs::ros::local_reapi::{
     GetCapabilitiesRequest, GetTreeRequest, GetTreeResponse, LocalReapiServer,
     QueryWriteStatusRequest, QueryWriteStatusResponse, ReapiDigest, ServerCapabilities, Tree,
 };
-use devfs::ros::{BazelRosService, RosProxyServer, RosServer};
-use devfs::tcb::cas::{BlobId, CasStore, NoopFetcher};
-use devfs::tcb::core::FsCore;
+use bazelfs::ros::{BazelRosService, RosProxyServer, RosServer};
+use bazelfs::tcb::cas::{BlobId, CasStore, NoopFetcher};
+use bazelfs::tcb::core::FsCore;
 
 static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
 
 fn temp_dir(tag: &str) -> PathBuf {
     let n = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
-    let p = std::env::temp_dir().join(format!("devfs-reapi-{tag}-{}-{n}", std::process::id()));
+    let p = std::env::temp_dir().join(format!("bazelfs-reapi-{tag}-{}-{n}", std::process::id()));
     let _ = fs::remove_dir_all(&p);
     fs::create_dir_all(&p).unwrap();
     p

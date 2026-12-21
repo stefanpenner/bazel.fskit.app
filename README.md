@@ -25,7 +25,7 @@
 
 - **Zero-byte staging** — remote cache hits materialize as RAM metadata pointers (`StageArtifacts`); files appear immediately in `bazel-bin/` with real sizes and permissions, and bytes are fetched via REv2 `ByteStream/Read` only if a process actually `read()`s them.
 - **Deduplicated across worktrees** — every git worktree shares `~/.bazel/cas/blobs/` (raw/uncompressed for zero-copy macOS page-cache reads, LRU-evicted at a configurable cap, default `25 GiB`).
-- **Zero-read hashing (`devfs.sha256`)** — Bazel reads 32-byte SHA-256 digests straight from the xattr (`~60 µs`) instead of reading and hashing files on disk.
+- **Zero-read hashing (`bazelfs.sha256`)** — Bazel reads 32-byte SHA-256 digests straight from the xattr (`~60 µs`) instead of reading and hashing files on disk.
 - **Bounded memory & zero indexer churn** — small dirty writes stay in RAM up to `1 MiB`/file (`1 GiB` global cap) before spilling to APFS; the mount defaults to `-o nobrowse` with `/.fseventsd/no_log` and `/.metadata_never_index` markers, and evicts idle views automatically.
 - **Native macOS UX** — instant menu bar app with live CAS cap/GC controls, upgrade remount prompts, a built-in SRE Golden-4 dashboard, Prometheus metrics, and automatic signed [Sparkle 2](https://sparkle-project.org/) updates.
 
@@ -38,7 +38,7 @@ Measured on Apple M4 Pro, macOS 27.0, Bazel 9.3.3 (`sc-rs` 30-crate Rust workspa
 | **Multi-worktree `bazel-out/` disk** (~17 worktrees) | **57 GB** | **0.3–4.8 GB** | Lazy hydration + cross-worktree SHA-256 dedup (`25 GiB` default LRU cap) |
 | **Network bytes fetched for untouched outputs** | 100% / worktree | **0 B** | **99–100%** avoided (`154.5 GiB` saved in 65 min) |
 | **Stage 10,516 files** vs APFS write | 715.0 ms | **28.6 ms** | **25.0× faster** (`4.1 ms` Rust TCB + `24.5 ms` gRPC/proxy) |
-| **1 MiB Bazel SHA-256 digest** | 1,850 µs | **59.9 µs** | **30.9× faster** via `devfs.sha256` xattr |
+| **1 MiB Bazel SHA-256 digest** | 1,850 µs | **59.9 µs** | **30.9× faster** via `bazelfs.sha256` xattr |
 | **Warm `lstat`** (1k files) | 1.16 µs | **1.08 µs** | Kernel vnode cache parity |
 | **Incremental edit → rebuild → test** | ~1.6 s | **1.36–1.58 s** | `InitialOutputPathContents` skips clean tree scans |
 | **Clean 542-action remote-cache build** | 21.4 s | **27.8 s** | **7.3 s** warm analysis (`+6.4 s` cold) |
@@ -108,7 +108,7 @@ launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/app.fskit.bazel.plist
 ### 4. Enable in `~/.bazelrc`
 
 ```bazelrc
-startup --unix_digest_hash_attribute_name=devfs.sha256
+startup --unix_digest_hash_attribute_name=bazelfs.sha256
 build --experimental_remote_output_service=grpc://127.0.0.1:8980
 build --experimental_remote_output_service_output_path_prefix=/Users/<you>/.bazel/mnt
 build --nobuild_runfile_links

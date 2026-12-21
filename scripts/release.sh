@@ -54,13 +54,13 @@ if [[ -z "$TEAM_ID" ]]; then
   exit 1
 fi
 
-LOCK_DIR="/tmp/devfs-deploy.lock"
+LOCK_DIR="/tmp/bazelfs-deploy.lock"
 acquire_lock() {
   if ! mkdir "$LOCK_DIR" 2>/dev/null; then
     local holder=""
     holder="$(cat "$LOCK_DIR/pid" 2>/dev/null || true)"
     if [[ -n "$holder" ]] && kill -0 "$holder" 2>/dev/null; then
-      echo "ERROR: another devfs deploy/release is already running (pid=$holder, lock=$LOCK_DIR)." >&2
+      echo "ERROR: another bazelfs deploy/release is already running (pid=$holder, lock=$LOCK_DIR)." >&2
       exit 1
     fi
     rm -rf "$LOCK_DIR"
@@ -90,19 +90,19 @@ echo "==> Releasing bazel.fskit.app ${VERSION} (build ${BUILD_NUM}, team=${TEAM_
 
 cd "$REPO_ROOT"
 
-if [[ "${DEVFS_SKIP_TESTS:-0}" != "1" ]]; then
+if [[ "${BAZELFS_SKIP_TESTS:-0}" != "1" ]]; then
   echo "==> Running Rust workspace & FFI release tests & clippy..."
   cargo test --workspace --release
   cargo test --release --manifest-path ffi/Cargo.toml
   cargo clippy --workspace --release --all-targets -- -D warnings
 fi
 
-echo "==> Building libdevfs_ffi.a (release)..."
-cargo build --release -p devfs-ffi
+echo "==> Building libbazelfs_ffi.a (release)..."
+cargo build --release -p bazelfs-ffi
 TARGET_DIR="$(cargo metadata --format-version 1 --no-deps | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-LIB_A="$TARGET_DIR/release/libdevfs_ffi.a"
+LIB_A="$TARGET_DIR/release/libbazelfs_ffi.a"
 if [[ ! -f "$LIB_A" ]]; then
-  echo "ERROR: libdevfs_ffi.a not found at $LIB_A" >&2
+  echo "ERROR: libbazelfs_ffi.a not found at $LIB_A" >&2
   exit 1
 fi
 
@@ -140,7 +140,7 @@ xcodebuild -project BazelFSKit.xcodeproj -scheme bazel.fskit -configuration Rele
   -derivedDataPath build/DerivedData -allowProvisioningUpdates \
   -archivePath "$ARCHIVE_PATH" \
   DEVELOPMENT_TEAM="$TEAM_ID" \
-  DEVFS_FFI_LIB="$LIB_A" \
+  BAZELFS_FFI_LIB="$LIB_A" \
   BAZELFS_RELEASE_BUILD="1" \
   archive
 
