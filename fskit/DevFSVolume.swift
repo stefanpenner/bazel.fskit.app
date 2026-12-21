@@ -255,11 +255,12 @@ public final class DevFSVolume: FSVolume,
         attrs.size = a.size
         attrs.allocSize = (a.size + 4095) & ~4095
         let ct = timespec(tv_sec: Int(a.ctime_sec), tv_nsec: Int(a.ctime_nsec))
+        let bt = timespec(tv_sec: Int(a.btime_sec), tv_nsec: Int(a.btime_nsec))
         attrs.accessTime = timespec(tv_sec: Int(a.atime_sec), tv_nsec: Int(a.atime_nsec))
         attrs.modifyTime = timespec(tv_sec: Int(a.mtime_sec), tv_nsec: Int(a.mtime_nsec))
         attrs.changeTime = ct
-        attrs.birthTime = ct
-        attrs.addedTime = ct
+        attrs.birthTime = bt
+        attrs.addedTime = bt
         attrs.backupTime = timespec(tv_sec: 0, tv_nsec: 0)
         return attrs
     }
@@ -421,9 +422,12 @@ public final class DevFSVolume: FSVolume,
         let modeVal = setMode ? newAttributes.mode : 0
         let setSize = newAttributes.isValid(.size)
         let sizeVal = setSize ? newAttributes.size : 0
+        let setAtime = newAttributes.isValid(.accessTime)
+        let atimeSec = setAtime ? Int64(newAttributes.accessTime.tv_sec) : 0
+        let atimeNsec = setAtime ? UInt32(clamping: max(0, newAttributes.accessTime.tv_nsec)) : 0
         let setMtime = newAttributes.isValid(.modifyTime)
-        let mtimeSec = setMtime ? UInt32(max(0, newAttributes.modifyTime.tv_sec)) : 0
-        let mtimeNsec = setMtime ? UInt32(max(0, newAttributes.modifyTime.tv_nsec)) : 0
+        let mtimeSec = setMtime ? Int64(newAttributes.modifyTime.tv_sec) : 0
+        let mtimeNsec = setMtime ? UInt32(clamping: max(0, newAttributes.modifyTime.tv_nsec)) : 0
         runLocalOrHydrate(
             ino: di.ino,
             trySync: {
@@ -432,6 +436,7 @@ public final class DevFSVolume: FSVolume,
                     handle, di.ino,
                     setMode, modeVal,
                     setSize, sizeVal,
+                    setAtime, atimeSec, atimeNsec,
                     setMtime, mtimeSec, mtimeNsec,
                     true, &attr
                 )
@@ -449,6 +454,7 @@ public final class DevFSVolume: FSVolume,
                     self.handle, di.ino,
                     setMode, modeVal,
                     setSize, sizeVal,
+                    setAtime, atimeSec, atimeNsec,
                     setMtime, mtimeSec, mtimeNsec,
                     false, &attr
                 )

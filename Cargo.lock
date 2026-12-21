@@ -180,10 +180,11 @@ dependencies = [
 
 [[package]]
 name = "devfs"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "http-body",
  "httparse",
+ "libc",
  "prost",
  "prost-types",
  "sha2",
@@ -194,7 +195,7 @@ dependencies = [
 
 [[package]]
 name = "devfs-ffi"
-version = "0.4.0"
+version = "0.4.1"
 dependencies = [
  "devfs",
 ]

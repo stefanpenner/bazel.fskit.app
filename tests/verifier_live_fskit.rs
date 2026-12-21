@@ -37,7 +37,7 @@ fn live_fskit_tree_neg_dentry_0555_large_batch_and_readdir_delete() {
         assert!(fs::write(&p, b"nope").is_err(), "marker {} must be read-only", p.display());
     }
 
-    let cas = devfs::tcb::cas::CasStore::open(&cas_root).unwrap();
+    let cas = devfs::tcb::cas::CasStore::open_without_auto_gc(&cas_root).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
     let ob_id = format!("live_probe_{}", std::process::id());
     let blob1_bytes = b"hello_live_1".to_vec();

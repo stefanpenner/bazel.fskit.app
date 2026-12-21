@@ -2,6 +2,7 @@
 //! Lives OUTSIDE the TCB; translates Bazel ROS RPCs into verified `FsCore` operations.
 
 pub mod bytestream_fetcher;
+pub mod local_reapi;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
@@ -1749,17 +1750,39 @@ pub struct RosProxyServer {
 
 impl RosProxyServer {
     pub fn start(upstream_port: u16, mount_root: PathBuf) -> std::io::Result<Self> {
+        Self::start_inner(upstream_port, mount_root, None)
+    }
+
+    pub fn start_with_local_reapi(
+        upstream_port: u16,
+        mount_root: PathBuf,
+        cas_root: PathBuf,
+        cas: Arc<CasStore>,
+    ) -> std::io::Result<Self> {
+        Self::start_inner(upstream_port, mount_root, Some((cas_root, cas)))
+    }
+
+    fn start_inner(
+        upstream_port: u16,
+        mount_root: PathBuf,
+        local_reapi: Option<(PathBuf, Arc<CasStore>)>,
+    ) -> std::io::Result<Self> {
         let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(4).enable_all().build()?;
         let (addr, shutdown_tx) = rt.block_on(async move {
             let ep = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{upstream_port}"))
                 .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
                 .tcp_nodelay(true);
+            let metrics = Arc::new(ProxyMetrics::new());
+            let reapi_svcs = match local_reapi {
+                Some((cr, cas)) => Some(local_reapi::LocalReapiServices::new(&cr, cas, Some(Arc::clone(&metrics)))?),
+                None => None,
+            };
             let proxy = RosVfsProxy {
                 upstream: ep.connect_lazy(),
                 mount_root,
                 build_views: Arc::new(Mutex::new(HashMap::new())),
                 views_state_path: None,
-                metrics: Arc::new(ProxyMetrics::new()),
+                metrics,
                 bust_tracker: Arc::new(BustTracker::new()),
                 bust_sem: Arc::new(Semaphore::new(16)),
             };
@@ -1767,14 +1790,26 @@ impl RosProxyServer {
             let addr = listener.local_addr()?;
             let (tx, rx) = oneshot::channel::<()>();
             tokio::spawn(async move {
-                let _ = Server::builder()
+                let mut builder = Server::builder()
                     .tcp_nodelay(true)
                     .concurrency_limit_per_connection(512)
                     .initial_connection_window_size(Some(16 * 1024 * 1024))
-                    .initial_stream_window_size(Some(4 * 1024 * 1024))
-                    .add_service(proxy)
-                    .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async { let _ = rx.await; })
-                    .await;
+                    .initial_stream_window_size(Some(4 * 1024 * 1024));
+                if let Some(reapi) = reapi_svcs {
+                    let _ = builder
+                        .add_service(proxy)
+                        .add_service(reapi.capabilities)
+                        .add_service(reapi.cas)
+                        .add_service(reapi.action_cache)
+                        .add_service(reapi.bytestream)
+                        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async { let _ = rx.await; })
+                        .await;
+                } else {
+                    let _ = builder
+                        .add_service(proxy)
+                        .serve_with_incoming_shutdown(TcpListenerStream::new(listener), async { let _ = rx.await; })
+                        .await;
+                }
             });
             Ok::<_, std::io::Error>((addr, tx))
         })?;
@@ -1828,7 +1863,49 @@ pub fn run_ros_vfs_proxy_with_clone(
     ext_metrics_port: u16,
     clone_fn: Option<CloneOrCopyFn>,
 ) -> std::io::Result<()> {
+    run_ros_vfs_proxy_with_options(
+        listen_port,
+        upstream_port,
+        mount_root,
+        cas_root,
+        metrics_port,
+        ext_metrics_port,
+        clone_fn,
+        false,
+    )
+}
+
+/// Runs the host ROS proxy with optional APFS `clonefile()` promotion and optional experimental
+/// local REAPI v2 cache services (`Capabilities`, `CAS`, `ActionCache`, `ByteStream`) on the same
+/// gRPC port (`listen_port`). Local REAPI v2 is strictly opt-in (`experimental_local_reapi = false` by default).
+#[allow(clippy::too_many_arguments)]
+pub fn run_ros_vfs_proxy_with_options(
+    listen_port: u16,
+    upstream_port: u16,
+    mount_root: PathBuf,
+    cas_root: Option<PathBuf>,
+    metrics_port: u16,
+    ext_metrics_port: u16,
+    clone_fn: Option<CloneOrCopyFn>,
+    experimental_local_reapi: bool,
+) -> std::io::Result<()> {
     let metrics = Arc::new(ProxyMetrics::new());
+    let reapi_svcs = if experimental_local_reapi {
+        let cr = cas_root.as_deref().ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "--experimental-local-reapi requires a valid cas_root directory",
+            )
+        })?;
+        // Open without auto-GC so the mounted FSKit extension remains the single view-pinned GC owner.
+        let cas = Arc::new(
+            CasStore::open_without_auto_gc(cr)
+                .map_err(|e| std::io::Error::other(format!("open local REAPI CAS: {e:?}")))?,
+        );
+        Some(local_reapi::LocalReapiServices::new(cr, cas, Some(Arc::clone(&metrics)))?)
+    } else {
+        None
+    };
     // F15: Always persist the effective host metrics port (including 0 = disabled) into
     // `<cas_root>/proxy_metrics_port` so the sandboxed extension matches CLI `--metrics-port`
     // and never retains a stale port file when metrics are disabled.
@@ -1891,15 +1968,31 @@ pub fn run_ros_vfs_proxy_with_clone(
             bust_sem: Arc::new(Semaphore::new(16)),
         };
         let listener = TcpListener::bind(format!("127.0.0.1:{listen_port}")).await?;
-        Server::builder()
+        let mut builder = Server::builder()
             .tcp_nodelay(true)
             .concurrency_limit_per_connection(512)
             .initial_connection_window_size(Some(16 * 1024 * 1024))
-            .initial_stream_window_size(Some(4 * 1024 * 1024))
-            .add_service(proxy)
-            .serve_with_incoming(TcpListenerStream::new(listener))
-            .await
-            .map_err(std::io::Error::other)
+            .initial_stream_window_size(Some(4 * 1024 * 1024));
+        if let Some(reapi) = reapi_svcs {
+            eprintln!(
+                "bazel.fskit: experimental local REAPI v2 cache enabled on grpc://127.0.0.1:{listen_port}"
+            );
+            builder
+                .add_service(proxy)
+                .add_service(reapi.capabilities)
+                .add_service(reapi.cas)
+                .add_service(reapi.action_cache)
+                .add_service(reapi.bytestream)
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .map_err(std::io::Error::other)
+        } else {
+            builder
+                .add_service(proxy)
+                .serve_with_incoming(TcpListenerStream::new(listener))
+                .await
+                .map_err(std::io::Error::other)
+        }
     })
 }
 

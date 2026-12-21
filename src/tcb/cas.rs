@@ -73,6 +73,11 @@ pub trait LocalCasPromoter: Send + Sync {
     fn stage_candidate(&self, blob: BlobId) -> Option<String>;
 }
 
+/// Callback returning all `BlobId`s currently pinned by live mounted filesystem views.
+/// `CasStore::gc_locked` skips pinned blobs so LRU eviction never breaks active outputs
+/// (essential when running without an upstream remote cache).
+pub type PinnedBlobsProvider = Arc<dyn Fn() -> HashSet<BlobId> + Send + Sync>;
+
 const FD_CACHE_CAP: usize = 16; // Bounded read-only CAS FD cache (B37: never leaks FDs).
 
 struct FdCache {
@@ -100,6 +105,8 @@ pub struct CasStore {
     local_disk_caches: RwLock<Vec<PathBuf>>,
     /// Optional out-of-process / APFS `clonefile` candidate stager for sandboxed extensions.
     local_promoter: RwLock<Option<Arc<dyn LocalCasPromoter>>>,
+    /// Optional provider of blobs currently referenced by active mounted views (never evicted by GC).
+    pinned_provider: RwLock<Option<PinnedBlobsProvider>>,
     /// Blobs verified in this session (B34: never trust pre-existing disk paths without check).
     verified: RwLock<HashSet<BlobId>>,
     /// In-memory LRU access ticks per hex digest (avoids APFS noatime blind spots).
@@ -117,6 +124,13 @@ impl CasStore {
         let env_cap = std::env::var("BAZELFS_CAS_MAX_BYTES").ok()
             .and_then(|s| s.parse::<u64>().ok()).filter(|&v| v > 0);
         Self::open_with_override(root.as_ref(), env_cap)
+    }
+
+    /// Opens a `CasStore` handle with automatic GC disabled (`max_disk_bytes = u64::MAX`),
+    /// used by secondary processes (e.g., host-side experimental local REAPI) so the mounted
+    /// FSKit extension remains the single view-pinned GC authority for `blobs/`.
+    pub fn open_without_auto_gc(root: impl AsRef<Path>) -> Result<Self, FsError> {
+        Self::open_with_override(root.as_ref(), Some(u64::MAX))
     }
 
     pub(crate) fn open_with_override(root: &Path, env_cap: Option<u64>) -> Result<Self, FsError> {
@@ -152,6 +166,7 @@ impl CasStore {
             disk_cache_bytes: AtomicU64::new(0),
             local_disk_caches: RwLock::new(Vec::new()),
             local_promoter: RwLock::new(None),
+            pinned_provider: RwLock::new(None),
             verified: RwLock::new(HashSet::new()),
             last_access: RwLock::new(HashMap::new()),
             fd_cache: Mutex::new(FdCache {
@@ -218,6 +233,11 @@ impl CasStore {
         *self.local_promoter.write().unwrap() = promoter;
     }
 
+    /// Installs a live-view blob-pinning provider so GC never evicts blobs referenced by active views.
+    pub fn set_pinned_blobs_provider(&self, provider: Option<PinnedBlobsProvider>) {
+        *self.pinned_provider.write().unwrap() = provider;
+    }
+
     pub fn max_disk_bytes(&self) -> u64 {
         self.max_disk_bytes.load(Ordering::Relaxed)
     }
@@ -274,11 +294,25 @@ impl CasStore {
         if total <= max_bytes { return (0, 0); }
         let target = (max_bytes / 100).saturating_mul(85);
         // Evict never-touched-this-session (tick == 0) oldest mtime first, then lowest LRU tick.
+        // Never evict blobs pinned by live mounted views so active builds/runs stay intact.
+        let pinned = self
+            .pinned_provider
+            .read()
+            .unwrap()
+            .as_ref()
+            .map(|f| f())
+            .unwrap_or_default();
         entries.sort_by_key(|(tick, mtime, _, _, _)| (*tick, *mtime));
         let (mut evicted_n, mut freed_b) = (0u64, 0u64);
         for (_, _, hex, path, sz) in entries {
             if total <= target { break; }
-            if let Some(bid) = parse_blob_id(&hex, sz) {
+            let parsed_bid = parse_blob_id(&hex, sz);
+            if let Some(bid) = parsed_bid
+                && pinned.contains(&bid)
+            {
+                continue;
+            }
+            if let Some(bid) = parsed_bid {
                 self.verified.write().unwrap().remove(&bid);
                 let mut fdc = self.fd_cache.lock().unwrap();
                 if fdc.map.remove(&bid).is_some() {
@@ -447,10 +481,7 @@ impl CasStore {
         let Ok(mut f) = File::open(&path) else {
             return Ok(false);
         };
-        if f.metadata().map_err(io_err)?.len() != blob.size {
-            let _ = fs::remove_file(&path);
-            return Ok(false);
-        }
+        let actual_len = f.metadata().map_err(io_err)?.len();
         let mut hasher = Sha256::new();
         let mut buf = [0u8; 65536];
         loop {
@@ -461,7 +492,13 @@ impl CasStore {
             hasher.update(&buf[..n]);
         }
         if <[u8; 32]>::from(hasher.finalize()) != blob.sha256 {
+            // Genuine on-disk content corruption (digest does not match canonical filename).
             let _ = fs::remove_file(&path);
+            return Ok(false);
+        }
+        if actual_len != blob.size {
+            // File matches its canonical SHA-256 filename; caller supplied wrong declared size.
+            // Preserve the valid canonical blob on disk and report mismatch as absent.
             return Ok(false);
         }
         self.verified.write().unwrap().insert(blob);

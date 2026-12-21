@@ -20,12 +20,14 @@ typedef struct DevFsAttr {
     uint32_t uid;
     uint32_t gid;
     uint64_t size;
-    uint32_t atime_sec;
+    int64_t  atime_sec;
     uint32_t atime_nsec;
-    uint32_t mtime_sec;
+    int64_t  mtime_sec;
     uint32_t mtime_nsec;
-    uint32_t ctime_sec;
+    int64_t  ctime_sec;
     uint32_t ctime_nsec;
+    int64_t  btime_sec;
+    uint32_t btime_nsec;
 } DevFsAttr;
 
 typedef struct DevFsDirEntry {
@@ -66,7 +68,8 @@ int32_t devfs_getattr(const DevFsHandle *h, uint64_t ino, DevFsAttr *out_attr);
 int32_t devfs_setattr(const DevFsHandle *h, uint64_t ino,
                       bool set_mode, uint32_t mode,
                       bool set_size, uint64_t size,
-                      bool set_mtime, uint32_t mtime_sec, uint32_t mtime_nsec,
+                      bool set_atime, int64_t atime_sec, uint32_t atime_nsec,
+                      bool set_mtime, int64_t mtime_sec, uint32_t mtime_nsec,
                       bool local_only, DevFsAttr *out_attr);
 int32_t devfs_lookup(const DevFsHandle *h, uint64_t dir_ino, const uint8_t *name, size_t name_len, DevFsAttr *out_attr);
 int32_t devfs_create(const DevFsHandle *h, uint64_t dir_ino, const uint8_t *name, size_t name_len, uint32_t mode, DevFsAttr *out_attr, DevFsAttr *out_dir_attr);
@@ -96,6 +99,15 @@ int32_t devfs_run_ros_proxy(uint16_t listen_port,
                             const char *cas_root,
                             uint16_t metrics_port,
                             uint16_t ext_metrics_port);
+
+/* Extended host ROS proxy entrypoint with optional experimental local REAPI v2 cache (default off). */
+int32_t devfs_run_ros_proxy_ex(uint16_t listen_port,
+                               uint16_t upstream_port,
+                               const char *mount_root,
+                               const char *cas_root,
+                               uint16_t metrics_port,
+                               uint16_t ext_metrics_port,
+                               bool experimental_local_reapi);
 
 #ifdef __cplusplus
 }

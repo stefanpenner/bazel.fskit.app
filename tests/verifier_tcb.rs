@@ -812,7 +812,7 @@ fn neg_tracker_c20_oversized_lookup_name_rejected_before_neg_insert() {
     let (vdir, _) = core.lookup(core.root_ino(), b"v").unwrap();
 
     let huge = vec![b'x'; 4096];
-    assert_eq!(core.lookup(vdir, &huge).unwrap_err(), FsError::InvalidInput);
+    assert_eq!(core.lookup(vdir, &huge).unwrap_err(), FsError::NameTooLong);
     assert_eq!(core.telemetry_snapshot().neg_entries_tracked, 0, "C20: invalid oversized lookup must not enter NegTracker");
 }
 

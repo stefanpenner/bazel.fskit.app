@@ -58,12 +58,14 @@ pub struct DevFsAttr {
     pub uid: u32,
     pub gid: u32,
     pub size: u64,
-    pub atime_sec: u32,
+    pub atime_sec: i64,
     pub atime_nsec: u32,
-    pub mtime_sec: u32,
+    pub mtime_sec: i64,
     pub mtime_nsec: u32,
-    pub ctime_sec: u32,
+    pub ctime_sec: i64,
     pub ctime_nsec: u32,
+    pub btime_sec: i64,
+    pub btime_nsec: u32,
 }
 
 #[repr(C)]
@@ -92,6 +94,7 @@ fn to_c_attr(a: Attr) -> DevFsAttr {
         atime_sec: a.atime.sec, atime_nsec: a.atime.nsec,
         mtime_sec: a.mtime.sec, mtime_nsec: a.mtime.nsec,
         ctime_sec: a.ctime.sec, ctime_nsec: a.ctime.nsec,
+        btime_sec: a.btime.sec, btime_nsec: a.btime.nsec,
     }
 }
 
@@ -104,9 +107,11 @@ fn to_errno(e: FsError) -> i32 {
         FsError::NotDir => 20,
         FsError::IsDir => 21,
         FsError::InvalidInput => 22,
+        FsError::FileTooLarge => 27, // EFBIG on macOS
         FsError::ReadOnly => 30,
         FsError::WouldBlock => 35, // EAGAIN on macOS
         FsError::NotSupported => 45,
+        FsError::NameTooLong => 63, // ENAMETOOLONG on macOS
         FsError::NotEmpty => 66,
         FsError::Stale => 70,
         FsError::IntegrityMismatch | FsError::Io(_) => 5,
@@ -280,8 +285,36 @@ pub unsafe extern "C" fn devfs_run_ros_proxy(
     metrics_port: u16,
     ext_metrics_port: u16,
 ) -> i32 {
+    unsafe {
+        devfs_run_ros_proxy_ex(
+            listen_port,
+            upstream_port,
+            mount_root,
+            cas_root,
+            metrics_port,
+            ext_metrics_port,
+            false,
+        )
+    }
+}
+
+/// Runs the blocking unsandboxed host ROS proxy, Prometheus metrics server, and optional
+/// experimental local REAPI v2 cache (`experimental_local_reapi`, default off).
+///
+/// # Safety
+/// `mount_root` and optional `cas_root` must be null or valid NUL-terminated UTF-8 strings.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn devfs_run_ros_proxy_ex(
+    listen_port: u16,
+    upstream_port: u16,
+    mount_root: *const c_char,
+    cas_root: *const c_char,
+    metrics_port: u16,
+    ext_metrics_port: u16,
+    experimental_local_reapi: bool,
+) -> i32 {
     let Some(mnt) = opt_cstr(mount_root) else { return 22; };
-    match devfs::ros::run_ros_vfs_proxy_with_clone(
+    match devfs::ros::run_ros_vfs_proxy_with_options(
         listen_port,
         upstream_port,
         PathBuf::from(mnt),
@@ -289,6 +322,7 @@ pub unsafe extern "C" fn devfs_run_ros_proxy(
         metrics_port,
         ext_metrics_port,
         Some(Arc::new(clonefile_or_copy)),
+        experimental_local_reapi,
     ) {
         Ok(()) => 0,
         Err(_) => 5,
@@ -352,7 +386,8 @@ pub unsafe extern "C" fn devfs_setattr(
     h: *const DevFsHandle, ino: u64,
     set_mode: bool, mode: u32,
     set_size: bool, size: u64,
-    set_mtime: bool, mtime_sec: u32, mtime_nsec: u32,
+    set_atime: bool, atime_sec: i64, atime_nsec: u32,
+    set_mtime: bool, mtime_sec: i64, mtime_nsec: u32,
     local_only: bool, out_attr: *mut DevFsAttr,
 ) -> i32 {
     if h.is_null() { return 22; }
@@ -360,7 +395,7 @@ pub unsafe extern "C" fn devfs_setattr(
     let sa = SetAttr {
         mode: set_mode.then_some(mode),
         size: set_size.then_some(size),
-        atime: None,
+        atime: set_atime.then_some(TimeSpec { sec: atime_sec, nsec: atime_nsec }),
         mtime: set_mtime.then_some(TimeSpec { sec: mtime_sec, nsec: mtime_nsec }),
     };
     let t0 = handle.metrics.begin_vfs();
@@ -877,7 +912,18 @@ mod tests {
             let mut written = 0usize;
             assert_eq!(devfs_write(h, imm_ino, 4, b"x".as_ptr(), 1, true, &mut written, &mut attr), 35);
             // Non-zero truncate returns EAGAIN (35).
-            assert_eq!(devfs_setattr(h, imm_ino, false, 0, true, 5, false, 0, 0, true, &mut attr), 35);
+            assert_eq!(devfs_setattr(h, imm_ino, false, 0, true, 5, false, 0, 0, false, 0, 0, true, &mut attr), 35);
+            // 64-bit signed atime/mtime round-trip via FFI without clamping or overflow, preserving btime.
+            let btime_before = attr.btime_sec;
+            assert_eq!(
+                devfs_setattr(h, imm_ino, false, 0, false, 0, true, -2, 11, true, 1i64 << 32, 22, true, &mut attr),
+                0
+            );
+            assert_eq!(attr.atime_sec, -2);
+            assert_eq!(attr.atime_nsec, 11);
+            assert_eq!(attr.mtime_sec, 1i64 << 32);
+            assert_eq!(attr.mtime_nsec, 22);
+            assert_eq!(attr.btime_sec, btime_before);
             // Full overwrite from offset 0 succeeds locally!
             let full = vec![b'Z'; blob.size as usize + 4];
             assert_eq!(devfs_write(h, imm_ino, 0, full.as_ptr(), full.len(), true, &mut written, &mut attr), 0);

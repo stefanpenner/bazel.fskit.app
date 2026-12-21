@@ -21,14 +21,15 @@ static inline FSItemAttributes *devfs_to_fs_attributes(const DevFsAttr *a) {
     attrs.size = a->size;
     attrs.allocSize = (a->size + 4095ULL) & ~4095ULL;
     struct timespec ct = { .tv_sec = (time_t)a->ctime_sec, .tv_nsec = (long)a->ctime_nsec };
+    struct timespec bt = { .tv_sec = (time_t)a->btime_sec, .tv_nsec = (long)a->btime_nsec };
     struct timespec at = { .tv_sec = (time_t)a->atime_sec, .tv_nsec = (long)a->atime_nsec };
     struct timespec mt = { .tv_sec = (time_t)a->mtime_sec, .tv_nsec = (long)a->mtime_nsec };
     struct timespec zero = { .tv_sec = 0, .tv_nsec = 0 };
     attrs.accessTime = at;
     attrs.modifyTime = mt;
     attrs.changeTime = ct;
-    attrs.birthTime = ct;
-    attrs.addedTime = ct;
+    attrs.birthTime = bt;
+    attrs.addedTime = bt;
     attrs.backupTime = zero;
     return attrs;
 }

@@ -22,16 +22,19 @@ const ROOT_VIEW: ViewId = 0;
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FsError {
     NotFound, AlreadyExists, NotDir, IsDir, NotEmpty, ReadOnly, CrossDevice,
-    InvalidInput, PermissionDenied, Stale, NotSupported, WouldBlock, IntegrityMismatch, Io(String),
+    InvalidInput, PermissionDenied, Stale, NotSupported, WouldBlock, IntegrityMismatch,
+    NameTooLong, FileTooLarge, Io(String),
 }
 
+const MAX_SYMLINK_TARGET: usize = 4096;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct TimeSpec { pub sec: u32, pub nsec: u32 }
+pub struct TimeSpec { pub sec: i64, pub nsec: u32 }
 
 impl TimeSpec {
     pub fn now() -> Self {
         let d = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
-        Self { sec: d.as_secs().min(u32::MAX as u64) as u32, nsec: d.subsec_nanos() }
+        Self { sec: d.as_secs().min(i64::MAX as u64) as i64, nsec: d.subsec_nanos() }
     }
 }
 
@@ -42,7 +45,7 @@ pub enum FileType { Dir, Reg, Symlink }
 pub struct Attr {
     pub ino: InodeId, pub parent_ino: InodeId, pub ftype: FileType, pub mode: u32, pub nlink: u32,
     pub uid: u32, pub gid: u32, pub size: u64,
-    pub atime: TimeSpec, pub mtime: TimeSpec, pub ctime: TimeSpec, pub rev: u64,
+    pub atime: TimeSpec, pub mtime: TimeSpec, pub ctime: TimeSpec, pub btime: TimeSpec, pub rev: u64,
 }
 
 #[derive(Debug, Clone, Default)]
@@ -259,9 +262,8 @@ impl Backing {
                 } else {
                     0
                 };
-                // E27: Explicitly zero-fill logical unread suffix so poisoned buffers never leak stale bytes.
-                out[copied..].fill(0);
-                Ok(want)
+                // Never fabricate zeros past actual backing length on a concurrent truncate shrink.
+                Ok(copied)
             }
             DirtyStore::Disk(path) => {
                 let f = self.budget.open_disk_rw(path)?;
@@ -271,9 +273,9 @@ impl Backing {
                     if n == 0 { break; }
                     done += n;
                 }
-                // E27: Preserve zero-filled logical remainder on sparse/short physical reads.
-                out[done..].fill(0);
-                Ok(want)
+                // Sparse holes within physical file size already read as zero from the kernel;
+                // returning `done` avoids fabricating zeros past a concurrent truncate shrink.
+                Ok(done)
             }
         }
     }
@@ -365,6 +367,7 @@ struct Inode {
     atime: TimeSpec,
     mtime: TimeSpec,
     ctime: TimeSpec,
+    btime: TimeSpec,
     rev: u64,
     /// Non-zero if creating/replacing this inode popped a negative dentry and assigned a host bust sequence.
     /// Concurrent `StageArtifacts` walking this ancestor/entry only wait on this exact sequence (zero global HOL!).
@@ -383,7 +386,7 @@ impl Inode {
     fn new(ino: InodeId, view_id: ViewId, mode: u32, nlink: u32, uid: u32, gid: u32, now: TimeSpec, kind: InodeKind) -> Self {
         Self {
             ino, parent_ino: ROOT_INO, view_id, mode: mode & 0o777, nlink, uid, gid,
-            atime: now, mtime: now, ctime: now, rev: 1, bust_seq: 0,
+            atime: now, mtime: now, ctime: now, btime: now, rev: 1, bust_seq: 0,
             kernel_owners: AtomicU64::new(0), writable_opened: AtomicBool::new(false), kind,
         }
     }
@@ -396,7 +399,7 @@ impl Inode {
         };
         Attr {
             ino: self.ino, parent_ino: self.parent_ino, ftype, mode: self.mode, nlink: self.nlink, uid: self.uid, gid: self.gid,
-            size, atime: self.atime, mtime: self.mtime, ctime: self.ctime, rev: self.rev,
+            size, atime: self.atime, mtime: self.mtime, ctime: self.ctime, btime: self.btime, rev: self.rev,
         }
     }
     fn touch_meta(&mut self, now: TimeSpec) { self.ctime = now; self.rev += 1; }
@@ -581,7 +584,7 @@ pub struct FsCore {
     dirty_budget: Arc<DirtyBudget>,
     dirty_mem_limit: u64,
     /// Lock-order invariant: always acquire `state` before `neg_entries` (never reverse).
-    state: RwLock<State>,
+    state: Arc<RwLock<State>>,
     neg_entries: Mutex<NegTracker>,
 }
 
@@ -655,11 +658,27 @@ impl FsCore {
         );
         st.attach_child(None, ROOT_INO, b".metadata_never_index", never_index_file, false, now);
 
+        let state = Arc::new(RwLock::new(st));
+        let weak_state = Arc::downgrade(&state);
+        cas.set_pinned_blobs_provider(Some(Arc::new(move || {
+            let Some(st_arc) = weak_state.upgrade() else {
+                return std::collections::HashSet::new();
+            };
+            let st = st_arc.read().unwrap();
+            st.inodes
+                .values()
+                .filter_map(|node| match &node.kind {
+                    InodeKind::File { state: FileState::Immutable(blob), .. } => Some(*blob),
+                    _ => None,
+                })
+                .collect()
+        })));
+
         Self {
             cas, fetcher, uid, gid, backing_seq: AtomicU64::new(1),
             dirty_budget,
             dirty_mem_limit: env_dirty_mem_limit(),
-            state: RwLock::new(st),
+            state,
             neg_entries: Mutex::new(NegTracker::new(env_neg_entries_cap())),
         }
     }
@@ -823,6 +842,7 @@ impl FsCore {
     }
 
     pub fn stage_symlink_tracked(&self, view_id: ViewId, rel_path: &[u8], target: Vec<u8>) -> Result<StageOutcome, FsError> {
+        if target.len() > MAX_SYMLINK_TARGET { return Err(FsError::NameTooLong); }
         if target.is_empty() || target.contains(&0) { return Err(FsError::InvalidInput); }
         self.stage_entry(view_id, rel_path, StageLeaf::Symlink { target })
     }
@@ -1221,12 +1241,18 @@ impl FsCore {
     }
 
     /// Records that FSKit granted writable/write-back UBC coherency on `ino` (F4/F8).
-    /// Suppresses immutable digest xattr and idempotent re-stage reuse so unflushed UBC pages never leak.
+    /// Suppresses immutable digest xattr and idempotent re-stage reuse, and marks the view mutated
+    /// on the first writable transition so deferred MAP_SHARED edits never certify a clean StartBuild.
     pub fn mark_writable_opened(&self, ino: InodeId) {
-        let st = self.state.read().unwrap();
-        if let Ok(n) = st.require_live(ino) {
-            n.writable_opened.store(true, Ordering::Release);
-        }
+        let view_id = {
+            let st = self.state.read().unwrap();
+            let Ok(n) = st.require_live(ino) else { return; };
+            if n.writable_opened.swap(true, Ordering::AcqRel) {
+                return;
+            }
+            n.view_id
+        };
+        self.state.write().unwrap().mark_view_mutated(view_id);
     }
 
     /// Returns verified CAS `BlobId` for untouched `Immutable` files (O(1), zero reads) for `devfs.sha256` xattr.
@@ -1521,12 +1547,19 @@ impl FsCore {
     }
 
     fn write_inner(&self, ino: InodeId, offset: u64, data: &[u8], local_only: bool) -> Result<(usize, Attr), FsError> {
-        let end = offset.checked_add(data.len() as u64).ok_or(FsError::InvalidInput)?;
-        if end > MAX_FILE_SIZE { return Err(FsError::InvalidInput); }
+        let end = offset.checked_add(data.len() as u64).ok_or(FsError::FileTooLarge)?;
+        if end > MAX_FILE_SIZE { return Err(FsError::FileTooLarge); }
+        if data.is_empty() {
+            let st = self.state.read().unwrap();
+            let node = st.require_live(ino)?;
+            st.require_writable_view(node.view_id)?;
+            let InodeKind::File { .. } = &node.kind else { return Err(FsError::IsDir); };
+            return Ok((0, node.attr()));
+        }
         self.with_dirty_file(
             ino, end, None, offset == 0, local_only,
             |backing, old_size| {
-                let n = if data.is_empty() { 0 } else { backing.pwrite(offset, data)? };
+                let n = backing.pwrite(offset, data)?;
                 Ok((old_size.max(offset + n as u64), n))
             },
             |node| node.touch_data(TimeSpec::now()),
@@ -1545,7 +1578,7 @@ impl FsCore {
 
     fn setattr_inner(&self, ino: InodeId, set: SetAttr, local_only: bool) -> Result<Attr, FsError> {
         if let Some(new_size) = set.size {
-            if new_size > MAX_FILE_SIZE { return Err(FsError::InvalidInput); }
+            if new_size > MAX_FILE_SIZE { return Err(FsError::FileTooLarge); }
             let is_file = matches!(self.state.read().unwrap().require_live(ino)?.kind, InodeKind::File { .. });
             if is_file {
                 // Fast path: truncate(0) passes copy_prefix_limit = Some(0) -> ZERO upstream fetch!
@@ -1625,6 +1658,7 @@ impl FsCore {
 
     fn symlink_inner(&self, dir_ino: InodeId, name: &[u8], target: &[u8], acquire_owner: bool) -> Result<(InodeId, Attr, Attr), FsError> {
         validate_component(name)?;
+        if target.len() > MAX_SYMLINK_TARGET { return Err(FsError::NameTooLong); }
         if target.is_empty() || target.contains(&0) { return Err(FsError::InvalidInput); }
         let mut st = self.state.write().unwrap();
         let (view_id, d) = st.require_writable_dir(dir_ino)?;
@@ -1946,7 +1980,10 @@ fn apply_meta_attrs(node: &mut Inode, set: &SetAttr, data_changed: bool) {
 }
 
 fn validate_component(name: &[u8]) -> Result<(), FsError> {
-    if name.is_empty() || name.len() > 255 || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0) {
+    if name.len() > 255 {
+        return Err(FsError::NameTooLong);
+    }
+    if name.is_empty() || name == b"." || name == b".." || name.contains(&b'/') || name.contains(&0) {
         return Err(FsError::InvalidInput);
     }
     Ok(())

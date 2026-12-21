@@ -189,6 +189,7 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
     private var lastSnapshot = MenuSnapshot()
     private var pollTimer: Timer?
     private let updater: SPUStandardUpdaterController?
+    private let experimentalLocalReapi: Bool
     private let metricsSession: URLSession
     private let controlSession: URLSession
 
@@ -208,7 +209,7 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
     private let customCapItem = NSMenuItem(title: "Custom…", action: #selector(customCap), keyEquivalent: "")
     private let remountItem = NSMenuItem(title: "Remount Volume…", action: #selector(remountVolumeManual), keyEquivalent: "r")
 
-    init(mountRoot: String, casRoot: String, listenPort: UInt16, metricsPort: UInt16, extMetricsPort: UInt16, updater: SPUStandardUpdaterController?) {
+    init(mountRoot: String, casRoot: String, listenPort: UInt16, metricsPort: UInt16, extMetricsPort: UInt16, updater: SPUStandardUpdaterController?, experimentalLocalReapi: Bool) {
         self.mountRoot = mountRoot
         self.casRoot = casRoot
         self.listenPort = listenPort
@@ -216,6 +217,7 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
         self.extMetricsPort = extMetricsPort
         self.capFile = URL(fileURLWithPath: casRoot).appendingPathComponent("cas-cap-gib")
         self.updater = updater
+        self.experimentalLocalReapi = experimentalLocalReapi
         self.capMenuItem = NSMenuItem(title: capMenu.title, action: nil, keyEquivalent: "")
 
         let metricsCfg = URLSessionConfiguration.ephemeral
@@ -813,11 +815,16 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func copyBazelrc() {
-        let snippet = """
-        startup --unix_digest_hash_attribute_name=devfs.sha256
-        build --experimental_remote_output_service=grpc://127.0.0.1:\(listenPort)
-        build --experimental_remote_output_service_output_path_prefix=\(mountRoot)
-        """
+        var lines = [
+            "startup --unix_digest_hash_attribute_name=devfs.sha256",
+            "build --experimental_remote_output_service=grpc://127.0.0.1:\(listenPort)",
+            "build --experimental_remote_output_service_output_path_prefix=\(mountRoot)",
+            "build --nobuild_runfile_links",
+        ]
+        if experimentalLocalReapi {
+            lines.insert("build --remote_cache=grpc://127.0.0.1:\(listenPort)", at: 1)
+        }
+        let snippet = lines.joined(separator: "\n") + "\n"
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(snippet, forType: .string)
     }
@@ -838,6 +845,7 @@ private struct HostJsonConfig: Decodable {
     var ros_port: UInt16?
     var metrics_port: UInt16?
     var ext_metrics_port: UInt16?
+    var experimental_local_reapi: Bool?
 }
 
 @main
@@ -889,6 +897,9 @@ struct DevFSHostApp {
             ?? fileCfg.metrics_port ?? 9108
         let extMetricsPort = UInt16(env["BAZELFS_EXT_METRICS_PORT"] ?? "")
             ?? fileCfg.ext_metrics_port ?? 9109
+        let experimentalLocalReapi = args.contains("--experimental-local-reapi")
+            || env["BAZELFS_EXPERIMENTAL_LOCAL_REAPI"] == "1"
+            || (fileCfg.experimental_local_reapi ?? false)
 
         let isReleaseBuild = (Bundle.main.object(forInfoDictionaryKey: "BazelFSReleaseBuild") as? String) == "1"
         let enableAutoUpdate = ((isReleaseBuild && env["BAZELFS_NO_AUTO_UPDATE"] != "1")
@@ -905,6 +916,7 @@ struct DevFSHostApp {
             print("  listen_port   : \(listenPort)")
             print("  upstream_port : \(upstreamPort)")
             print("  metrics_port  : \(metricsPort)")
+            print("  local_reapi   : \(experimentalLocalReapi ? "enabled (experimental opt-in)" : "disabled (default)")")
             print("  update_feed   : \(feedURL)")
             print("  update_ed_key : \(pubKey)")
             print("  auto_updates  : \(enableAutoUpdate ? "enabled" : "disabled (local dev build)")")
@@ -942,8 +954,9 @@ struct DevFSHostApp {
             print("Options (override env vars & ~/.bazel/cas/config.json):")
             print("  --mount <path>        Mount directory (default: ~/.bazel/mnt, env: BAZELFS_MNT)")
             print("  --cas <path>          CAS & config directory (default: ~/.bazel/cas, env: BAZELFS_CAS)")
-            print("  --port <u16>          Bazel ROS listen port (default: 8980, env: BAZELFS_PORT)")
-            print("  --metrics-port <u16>  Prometheus HTTP port (default: 9108, env: BAZELFS_METRICS_PORT)")
+            print("  --port <u16>                  Bazel ROS listen port (default: 8980, env: BAZELFS_PORT)")
+            print("  --metrics-port <u16>          Prometheus HTTP port (default: 9108, env: BAZELFS_METRICS_PORT)")
+            print("  --experimental-local-reapi    Enable opt-in local REAPI v2 cache on listen_port (env: BAZELFS_EXPERIMENTAL_LOCAL_REAPI=1)")
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
             return
         }
@@ -964,11 +977,12 @@ struct DevFSHostApp {
             }
         }
 
-        fputs("bazel.fskit.app: serving ROS on 127.0.0.1:\(listenPort) -> 127.0.0.1:\(upstreamPort), Prometheus on http://127.0.0.1:\(metricsPort)/metrics (mnt=\(mountRoot))\n", stderr)
+        let reapiBanner = experimentalLocalReapi ? ", experimental local REAPI v2 cache ENABLED" : ""
+        fputs("bazel.fskit.app: serving ROS on 127.0.0.1:\(listenPort) -> 127.0.0.1:\(upstreamPort)\(reapiBanner), Prometheus on http://127.0.0.1:\(metricsPort)/metrics (mnt=\(mountRoot))\n", stderr)
         let enableMenuBar = env["BAZELFS_NO_MENUBAR"] != "1"
         if enableAutoUpdate || enableMenuBar {
             Thread.detachNewThread {
-                let rc = devfs_run_ros_proxy(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort)
+                let rc = devfs_run_ros_proxy_ex(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort, experimentalLocalReapi)
                 exit(rc)
             }
             MainActor.assumeIsolated {
@@ -979,11 +993,12 @@ struct DevFSHostApp {
                     listenPort: listenPort,
                     metricsPort: metricsPort,
                     enableAutoUpdate: enableAutoUpdate,
-                    enableMenuBar: enableMenuBar
+                    enableMenuBar: enableMenuBar,
+                    experimentalLocalReapi: experimentalLocalReapi
                 )
             }
         } else {
-            let rc = devfs_run_ros_proxy(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort)
+            let rc = devfs_run_ros_proxy_ex(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort, experimentalLocalReapi)
             exit(rc)
         }
     }
@@ -1015,7 +1030,8 @@ struct DevFSHostApp {
         listenPort: UInt16,
         metricsPort: UInt16,
         enableAutoUpdate: Bool,
-        enableMenuBar: Bool
+        enableMenuBar: Bool,
+        experimentalLocalReapi: Bool
     ) {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
@@ -1038,7 +1054,8 @@ struct DevFSHostApp {
         }
         let menuBar = enableMenuBar
             ? MenuBarController(mountRoot: mountRoot, casRoot: casRoot, listenPort: listenPort,
-                                metricsPort: metricsPort, extMetricsPort: extMetricsPort, updater: controller)
+                                metricsPort: metricsPort, extMetricsPort: extMetricsPort, updater: controller,
+                                experimentalLocalReapi: experimentalLocalReapi)
             : nil
         withExtendedLifetime((delegate, controller, menuBar)) {
             app.run()
@@ -1394,6 +1411,15 @@ struct DevFSHostApp {
         }
         if stagedBytes > 0 {
             print("  Network avoided    : \(String(format: "%.1f%%", avoidedPct))  (\(fmtBytes(max(0, stagedBytes - casNetBytes))) never downloaded)")
+        }
+        let localReapiEnabled = parseMetricValue(lines, name: "bazelfs_local_reapi_enabled") > 0
+        let localReapiRpcs = UInt64(sumMetric(lines, name: "bazelfs_local_reapi_rpcs_total"))
+        let localReapiAcHits = UInt64(parseMetricValue(lines, name: "bazelfs_local_reapi_ac_total", labelMatch: "outcome=\"hit\""))
+        let localReapiAcMisses = UInt64(parseMetricValue(lines, name: "bazelfs_local_reapi_ac_total", labelMatch: "outcome=\"miss\""))
+        let localReapiBytesIn = parseMetricValue(lines, name: "bazelfs_local_reapi_bytes_total", labelMatch: "direction=\"in\"")
+        let localReapiBytesOut = parseMetricValue(lines, name: "bazelfs_local_reapi_bytes_total", labelMatch: "direction=\"out\"")
+        if localReapiEnabled {
+            print("  Local REAPI v2     : ENABLED (experimental) | rpcs=\(localReapiRpcs), ac_hits=\(localReapiAcHits), ac_misses=\(localReapiAcMisses), in=\(fmtBytes(localReapiBytesIn)), out=\(fmtBytes(localReapiBytesOut))")
         }
         print("  xattr(devfs.sha256): \(xattrHits) zero-read digest hits")
         print("")

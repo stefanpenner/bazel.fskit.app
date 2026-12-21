@@ -46,6 +46,19 @@ pub const ROS_METHODS: &[&str] = &[
     "Clean", "StartBuild", "StageArtifacts", "FinalizeArtifacts", "FinalizeBuild", "BatchStat",
 ];
 
+pub const REAPI_METHODS: &[&str] = &[
+    "GetCapabilities",
+    "FindMissingBlobs",
+    "BatchUpdateBlobs",
+    "BatchReadBlobs",
+    "GetTree",
+    "GetActionResult",
+    "UpdateActionResult",
+    "ByteStreamRead",
+    "ByteStreamWrite",
+    "QueryWriteStatus",
+];
+
 pub struct Histogram {
     /// Non-cumulative per-bucket counts (18 finite buckets + 1 `+Inf` overflow bucket).
     buckets: [AtomicU64; 19],
@@ -424,6 +437,13 @@ pub struct ProxyMetrics {
     pub inflight_ros_rpcs: AtomicI64,
     pub inflight_neg_busts: AtomicI64,
     last_ros_error: Mutex<String>,
+    // Experimental opt-in local REAPI v2 cache metrics (zero output when disabled).
+    pub reapi_enabled: AtomicBool,
+    reapi_rpcs: [AtomicU64; 10],
+    pub reapi_ac_hits: AtomicU64,
+    pub reapi_ac_misses: AtomicU64,
+    pub reapi_bytes_in: AtomicU64,
+    pub reapi_bytes_out: AtomicU64,
 }
 
 impl Default for ProxyMetrics {
@@ -447,6 +467,19 @@ impl ProxyMetrics {
             inflight_ros_rpcs: AtomicI64::new(0),
             inflight_neg_busts: AtomicI64::new(0),
             last_ros_error: Mutex::new(String::new()),
+            reapi_enabled: AtomicBool::new(false),
+            reapi_rpcs: std::array::from_fn(|_| AtomicU64::new(0)),
+            reapi_ac_hits: AtomicU64::new(0),
+            reapi_ac_misses: AtomicU64::new(0),
+            reapi_bytes_in: AtomicU64::new(0),
+            reapi_bytes_out: AtomicU64::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn record_reapi_rpc(&self, method_idx: usize) {
+        if method_idx < self.reapi_rpcs.len() {
+            self.reapi_rpcs[method_idx].fetch_add(1, Ordering::Relaxed);
         }
     }
 
@@ -541,6 +574,31 @@ impl ProxyMetrics {
         let _ = writeln!(out, "# HELP bazelfs_inflight_neg_busts Concurrent XNU negative-dentry invalidations executing.");
         let _ = writeln!(out, "# TYPE bazelfs_inflight_neg_busts gauge");
         let _ = writeln!(out, "bazelfs_inflight_neg_busts {}", self.inflight_neg_busts.load(Ordering::Relaxed).max(0));
+
+        if self.reapi_enabled.load(Ordering::Relaxed) {
+            let _ = writeln!(out, "# HELP bazelfs_local_reapi_enabled Whether experimental local REAPI v2 cache is enabled (1=on).");
+            let _ = writeln!(out, "# TYPE bazelfs_local_reapi_enabled gauge");
+            let _ = writeln!(out, "bazelfs_local_reapi_enabled 1");
+
+            let _ = writeln!(out, "# HELP bazelfs_local_reapi_rpcs_total Total experimental local REAPI v2 RPCs handled.");
+            let _ = writeln!(out, "# TYPE bazelfs_local_reapi_rpcs_total counter");
+            for (i, &m) in REAPI_METHODS.iter().enumerate() {
+                let v = self.reapi_rpcs[i].load(Ordering::Relaxed);
+                if v > 0 {
+                    let _ = writeln!(out, "bazelfs_local_reapi_rpcs_total{{method=\"{m}\"}} {v}");
+                }
+            }
+
+            let _ = writeln!(out, "# HELP bazelfs_local_reapi_ac_total Total local REAPI v2 ActionCache lookups by outcome.");
+            let _ = writeln!(out, "# TYPE bazelfs_local_reapi_ac_total counter");
+            let _ = writeln!(out, "bazelfs_local_reapi_ac_total{{outcome=\"hit\"}} {}", self.reapi_ac_hits.load(Ordering::Relaxed));
+            let _ = writeln!(out, "bazelfs_local_reapi_ac_total{{outcome=\"miss\"}} {}", self.reapi_ac_misses.load(Ordering::Relaxed));
+
+            let _ = writeln!(out, "# HELP bazelfs_local_reapi_bytes_total Total bytes transferred through local REAPI v2 CAS.");
+            let _ = writeln!(out, "# TYPE bazelfs_local_reapi_bytes_total counter");
+            let _ = writeln!(out, "bazelfs_local_reapi_bytes_total{{direction=\"in\"}} {}", self.reapi_bytes_in.load(Ordering::Relaxed));
+            let _ = writeln!(out, "bazelfs_local_reapi_bytes_total{{direction=\"out\"}} {}", self.reapi_bytes_out.load(Ordering::Relaxed));
+        }
 
         if let Some(cas) = cas_dir {
             let (blobs, bytes) = scan_cas_disk(cas);

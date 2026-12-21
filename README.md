@@ -118,6 +118,20 @@ build:offline --experimental_remote_output_service=
 build:apfs --experimental_remote_output_service=
 ```
 
+### Experimental: Local-only mode without RBE (opt-in)
+
+`bazel.fskit.app` includes an **experimental, opt-in** local REAPI v2 cache (`Capabilities`, `CAS`, `ActionCache`, `ByteStream`) on the same `:8980` port so multi-worktree / offline builds can share `~/.bazel/cas/blobs` over FSKit without an external cloud cache or `bazel-remote`:
+
+- Enable via `--experimental-local-reapi`, `BAZELFS_EXPERIMENTAL_LOCAL_REAPI=1`, or `"experimental_local_reapi": true` in `~/.bazel/cas/config.json` (disabled by default).
+- Point Bazel at the local port for both flags (no `--remote_executor` needed):
+  ```bazelrc
+  build:local-fskit --remote_cache=grpc://127.0.0.1:8980
+  build:local-fskit --experimental_remote_output_service=grpc://127.0.0.1:8980
+  build:local-fskit --experimental_remote_output_service_output_path_prefix=/Users/<you>/.bazel/mnt
+  build:local-fskit --nobuild_runfile_links
+  ```
+- **When to use it:** Multi-worktree / multi-agent local builds or offline work where sharing deduplicated `bazel-out/` views matters. For single-worktree cold local builds, plain APFS + `--disk_cache` avoids FSKit IPC overhead. Active mounted views pin their CAS blobs against LRU eviction, and `GetActionResult` validates CAS completeness before serving any hit.
+
 Verify on any build:
 
 ```bash
@@ -145,6 +159,8 @@ readlink -f bazel-out
 | `BAZELFS_MAX_VIEWS` | `16` | Active view ceiling before idle stale-view eviction (30m idle / 6h TTL) |
 | `BAZELFS_NO_REMOUNT_PROMPT` | `0` | Set `1` to suppress the post-upgrade remount alert |
 | `BAZELFS_NO_AUTO_UPDATE` | `0` | Set `1` to disable Sparkle 2 background update checks |
+| `BAZELFS_EXPERIMENTAL_LOCAL_REAPI` | `0` | Set `1` to enable the experimental opt-in local REAPI v2 cache on `listen_port` |
+| `BAZELFS_REAPI_AC_MAX_ENTRIES` | `50000` | Max persisted `ActionCache` entries under `~/.bazel/cas/action_cache` |
 
 ## Architecture & Docs
 
