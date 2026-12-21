@@ -687,6 +687,8 @@ fn local_http(port: u16, method: &str, path: &str) -> Option<(u16, String)> {
 pub type HttpReply = (u16, &'static str, String);
 const TEXT: &str = "text/plain; charset=utf-8";
 const PROM: &str = "text/plain; version=0.0.4; charset=utf-8";
+const HTML: &str = "text/html; charset=utf-8";
+const DASHBOARD_HTML: &str = include_str!("dashboard.html");
 
 /// The extension alone owns the live store and writes the cap before acknowledging it.
 pub fn extension_http(method: &str, path: &str, metrics: &ExtensionMetrics, core: &FsCore) -> HttpReply {
@@ -716,11 +718,15 @@ pub(crate) fn proxy_http(
 ) -> HttpReply {
     let unavailable = || (503, TEXT, "fskit extension unreachable\n".into());
     match (method, path) {
+        ("GET", "/" | "/dashboard") => (200, HTML, DASHBOARD_HTML.to_string()),
+        ("GET", p) if p.starts_with("/?") || p.starts_with("/dashboard?") => {
+            (200, HTML, DASHBOARD_HTML.to_string())
+        }
         ("GET", "/healthz") => match fetch_local_http(ext_port, path) {
             Some(body) => (200, TEXT, body),
             None => unavailable(),
         },
-        ("GET", "/metrics" | "/") => {
+        ("GET", "/metrics") => {
             let mut body = metrics.render_prometheus(cas_root);
             if let Some(ext) = fetch_local_http(ext_port, "/metrics") { body.push_str(&ext); }
             (200, PROM, body)
@@ -781,6 +787,8 @@ mod tests {
         assert!(metrics.lines().any(|l| l.starts_with("bazelfs_extension_started_at_unix ")));
         #[cfg(unix)]
         assert!(metrics.lines().any(|l| l.starts_with("bazelfs_extension_binary_inode ")));
+        let dashboard = fetch_local_http(proxy.port(), "/").unwrap();
+        assert!(dashboard.contains("<!DOCTYPE html>") && dashboard.contains("bazel.fskit.app"));
         create_blob();
         assert_eq!(request("POST", "/config/gc").0, 200);
         assert!(!blob.exists());

@@ -785,7 +785,7 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func openPrometheus() {
-        if let url = URL(string: "http://127.0.0.1:\(metricsPort)/metrics") {
+        if let url = URL(string: "http://127.0.0.1:\(metricsPort)/") {
             NSWorkspace.shared.open(url)
         }
     }

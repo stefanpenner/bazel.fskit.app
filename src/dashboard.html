@@ -1,0 +1,974 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bazel.fskit.app — SRE Telemetry</title>
+<style>
+  :root {
+    --bg: #f8f9fa;
+    --surface: #ffffff;
+    --surface-subtle: #f1f3f4;
+    --border: #dadce0;
+    --border-subtle: #e8eaed;
+    --text: #202124;
+    --text-2: #5f6368;
+    --text-3: #80868b;
+    --blue: #1a73e8;
+    --blue-bg: rgba(26, 115, 232, 0.10);
+    --green: #188038;
+    --green-bg: rgba(24, 128, 56, 0.10);
+    --amber: #e37400;
+    --amber-bg: rgba(227, 116, 0, 0.11);
+    --red: #d93025;
+    --red-bg: rgba(217, 48, 37, 0.10);
+    --purple: #8430ce;
+    --grid: rgba(60, 64, 67, 0.12);
+    --track: #e8eaed;
+    --sans: "Google Sans Text", -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+    --mono: "Roboto Mono", ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #111317;
+      --surface: #181b20;
+      --surface-subtle: #20242b;
+      --border: #32363e;
+      --border-subtle: #262a31;
+      --text: #e8eaed;
+      --text-2: #9aa0a6;
+      --text-3: #6e7681;
+      --blue: #8ab4f8;
+      --blue-bg: rgba(138, 180, 248, 0.14);
+      --green: #81c995;
+      --green-bg: rgba(129, 201, 149, 0.14);
+      --amber: #fdd663;
+      --amber-bg: rgba(253, 214, 99, 0.14);
+      --red: #f28b82;
+      --red-bg: rgba(242, 139, 130, 0.14);
+      --purple: #c58af9;
+      --grid: rgba(232, 234, 237, 0.10);
+      --track: #2a2e36;
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; padding: 0; background: var(--bg); color: var(--text); font-family: var(--sans); font-size: 13px; line-height: 1.45; -webkit-font-smoothing: antialiased; }
+  .num { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+
+  /* Sticky Monarch/Viceroy top bar */
+  .topbar {
+    position: sticky; top: 0; z-index: 20;
+    background: var(--surface); border-bottom: 1px solid var(--border);
+    padding: 0 20px; height: 48px;
+    display: flex; align-items: center; justify-content: space-between; gap: 16px;
+  }
+  .tb-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .status-dot { width: 8px; height: 8px; border-radius: 50%; background: var(--text-3); flex-shrink: 0; }
+  .status-dot.ok { background: var(--green); box-shadow: 0 0 0 3px var(--green-bg); }
+  .status-dot.warn { background: var(--amber); box-shadow: 0 0 0 3px var(--amber-bg); }
+  .status-dot.err { background: var(--red); box-shadow: 0 0 0 3px var(--red-bg); }
+  .svc-name { font-weight: 600; font-size: 14px; letter-spacing: -0.01em; white-space: nowrap; }
+  .svc-sep { color: var(--border); font-weight: 300; }
+  .svc-sub { color: var(--text-2); font-size: 12px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .state-chip {
+    font-family: var(--mono); font-size: 10.5px; font-weight: 600; letter-spacing: 0.05em;
+    padding: 2px 7px; border-radius: 3px; text-transform: uppercase;
+  }
+  .state-chip.ok { color: var(--green); background: var(--green-bg); }
+  .state-chip.warn { color: var(--amber); background: var(--amber-bg); }
+  .state-chip.err { color: var(--red); background: var(--red-bg); }
+
+  .tb-right { display: flex; align-items: center; gap: 10px; flex-shrink: 0; }
+  .tb-meta { font-size: 11.5px; color: var(--text-2); display: flex; align-items: center; gap: 10px; }
+  @media (max-width: 860px) { .tb-meta, .svc-sub, .svc-sep { display: none; } }
+
+  .seg { display: inline-flex; border: 1px solid var(--border); border-radius: 4px; overflow: hidden; }
+  .seg button {
+    background: var(--surface); color: var(--text-2); border: none; border-right: 1px solid var(--border);
+    padding: 4px 8px; font-size: 11.5px; font-family: var(--mono); cursor: pointer;
+  }
+  .seg button:last-child { border-right: none; }
+  .seg button:hover { background: var(--surface-subtle); color: var(--text); }
+  .seg button.active { background: var(--blue-bg); color: var(--blue); font-weight: 600; }
+
+  .link-btn {
+    color: var(--text-2); text-decoration: none; font-size: 12px; font-weight: 500;
+    border: 1px solid var(--border); border-radius: 4px; padding: 4px 9px;
+    background: var(--surface); cursor: pointer; font-family: var(--sans);
+  }
+  .link-btn:hover { border-color: var(--blue); color: var(--blue); }
+
+  .page { max-width: 1320px; margin: 0 auto; padding: 16px 20px 36px; }
+
+  /* Alert strip */
+  .alert {
+    display: none; margin-bottom: 14px; padding: 9px 14px;
+    background: var(--surface); border: 1px solid var(--border); border-left: 3px solid var(--red);
+    border-radius: 4px; font-size: 12.5px; color: var(--text);
+  }
+  .alert.warn { border-left-color: var(--amber); }
+  .alert.show { display: flex; align-items: center; justify-content: space-between; gap: 12px; }
+  .alert-tag { font-family: var(--mono); font-size: 11px; font-weight: 600; text-transform: uppercase; margin-right: 8px; color: var(--red); }
+  .alert.warn .alert-tag { color: var(--amber); }
+
+  /* Section eyebrow */
+  .sec-head {
+    display: flex; align-items: center; justify-content: space-between; gap: 12px;
+    margin: 18px 0 8px;
+  }
+  .sec-head:first-child { margin-top: 0; }
+  .sec-title {
+    font-size: 11px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.07em;
+    color: var(--text-2);
+  }
+  .sec-note { font-size: 11.5px; color: var(--text-3); }
+
+  /* Golden Signals 4-up band */
+  .gs-grid { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 1024px) { .gs-grid { grid-template-columns: repeat(2, minmax(0, 1fr)); } }
+  @media (max-width: 560px) { .gs-grid { grid-template-columns: 1fr; } }
+
+  .panel {
+    background: var(--surface); border: 1px solid var(--border); border-radius: 6px;
+    padding: 13px 15px;
+  }
+  .gs-card { border-top: 2px solid var(--border); }
+  .gs-card.ok { border-top-color: var(--green); }
+  .gs-card.blue { border-top-color: var(--blue); }
+  .gs-card.warn { border-top-color: var(--amber); }
+  .gs-card.err { border-top-color: var(--red); }
+
+  .gs-eyebrow {
+    display: flex; align-items: center; justify-content: space-between;
+    font-size: 10.5px; font-weight: 600; text-transform: uppercase; letter-spacing: 0.06em; color: var(--text-2);
+  }
+  .gs-hero { font-size: 23px; font-weight: 600; letter-spacing: -0.02em; margin: 6px 0 3px; line-height: 1.15; }
+  .gs-meta { font-size: 11.5px; color: var(--text-2); }
+  .gs-sub-row {
+    display: flex; justify-content: space-between; gap: 8px; margin-top: 9px; padding-top: 8px;
+    border-top: 1px solid var(--border-subtle); font-size: 11.5px; color: var(--text-2);
+  }
+
+  /* Compact saturation bars inside tile 4 */
+  .sat-mini { display: flex; flex-direction: column; gap: 7px; margin-top: 8px; }
+  .sat-row { display: grid; grid-template-columns: 62px 1fr 42px; align-items: center; gap: 8px; font-size: 11.5px; }
+  .sat-lbl { color: var(--text-2); }
+  .track { height: 5px; background: var(--track); border-radius: 2px; overflow: hidden; }
+  .fill { height: 100%; background: var(--blue); border-radius: 2px; transition: width .25s ease; }
+  .fill.ok { background: var(--green); }
+  .fill.warn { background: var(--amber); }
+  .fill.err { background: var(--red); }
+
+  /* Monarch-style time series */
+  .chart-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; }
+  @media (max-width: 900px) { .chart-grid { grid-template-columns: 1fr; } }
+  .chart-head { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; margin-bottom: 8px; flex-wrap: wrap; }
+  .chart-title { font-size: 13px; font-weight: 600; }
+  .legend { display: flex; align-items: center; gap: 12px; font-size: 11.5px; color: var(--text-2); flex-wrap: wrap; }
+  .lg-item { display: inline-flex; align-items: center; gap: 5px; }
+  .lg-sw { width: 10px; height: 2.5px; border-radius: 1px; }
+  .chart-wrap { position: relative; }
+  .chart-svg { width: 100%; height: 146px; display: block; }
+  .chart-tip {
+    display: none; position: absolute; top: 4px; right: 6px; pointer-events: none;
+    background: var(--surface); border: 1px solid var(--border); border-radius: 4px;
+    padding: 4px 8px; font-size: 11px; color: var(--text);
+  }
+  .chart-tip.show { display: block; }
+
+  /* Tables */
+  table { width: 100%; border-collapse: collapse; }
+  th {
+    text-align: left; font-size: 10.5px; font-weight: 600; text-transform: uppercase;
+    letter-spacing: 0.05em; color: var(--text-3); padding: 6px 8px;
+    border-bottom: 1px solid var(--border); white-space: nowrap;
+  }
+  th.r, td.r { text-align: right; }
+  td { padding: 6px 8px; border-bottom: 1px solid var(--border-subtle); font-size: 12.5px; vertical-align: middle; }
+  tr:last-child td { border-bottom: none; }
+  tbody tr:hover td { background: var(--surface-subtle); }
+
+  .svc-tag {
+    display: inline-block; font-family: var(--mono); font-size: 10px; font-weight: 600;
+    padding: 1px 5px; border-radius: 3px; text-transform: uppercase; letter-spacing: 0.04em;
+    min-width: 34px; text-align: center;
+  }
+  .svc-tag.ros { color: var(--blue); background: var(--blue-bg); }
+  .svc-tag.vfs { color: var(--green); background: var(--green-bg); }
+  .svc-tag.cas { color: var(--amber); background: var(--amber-bg); }
+  .svc-tag.xnu { color: var(--purple); background: rgba(132, 48, 206, 0.12); }
+
+  .c-ok { color: var(--green); }
+  .c-warn { color: var(--amber); }
+  .c-err { color: var(--red); }
+  .c-muted { color: var(--text-2); }
+
+  /* Log-scale latency whisker */
+  .whisker { position: relative; height: 14px; min-width: 140px; }
+  .whisker-axis { position: absolute; left: 0; right: 0; top: 6px; height: 2px; background: var(--track); border-radius: 1px; }
+  .whisker-tick { position: absolute; top: 2px; width: 1px; height: 10px; background: var(--border); }
+  .whisker-band { position: absolute; top: 4px; height: 6px; background: var(--blue); opacity: 0.35; border-radius: 2px; }
+  .whisker-p50 { position: absolute; top: 3px; width: 2px; height: 8px; background: var(--blue); border-radius: 1px; }
+  .whisker-p99 { position: absolute; top: 3px; width: 3px; height: 8px; background: var(--green); border-radius: 1px; }
+  .whisker-p99.warn { background: var(--amber); }
+  .whisker-p99.err { background: var(--red); }
+  .axis-legend { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 9.5px; color: var(--text-3); margin-top: 2px; }
+
+  /* Two-col detail grid */
+  .detail-grid { display: grid; grid-template-columns: 1.1fr 1fr; gap: 12px; }
+  @media (max-width: 920px) { .detail-grid { grid-template-columns: 1fr; } }
+
+  .kv { display: grid; grid-template-columns: 1fr auto; gap: 6px 14px; font-size: 12.5px; }
+  .kv-k { color: var(--text-2); }
+  .kv-v { text-align: right; }
+  .rule { height: 1px; background: var(--border-subtle); margin: 11px 0; }
+
+  .cap-block { margin-bottom: 10px; }
+  .cap-block:last-child { margin-bottom: 0; }
+  .cap-top { display: flex; justify-content: space-between; font-size: 12px; margin-bottom: 4px; }
+  .cap-sub { font-size: 11px; color: var(--text-3); margin-top: 3px; }
+
+  /* Raw metrics drawer */
+  details.raw { margin-top: 14px; }
+  details.raw summary {
+    cursor: pointer; list-style: none; display: flex; align-items: center; justify-content: space-between;
+    font-size: 12px; font-weight: 600; color: var(--text-2);
+  }
+  details.raw summary::-webkit-details-marker { display: none; }
+  .raw-bar { display: flex; gap: 8px; margin: 10px 0 8px; }
+  .raw-bar input {
+    flex: 1; background: var(--bg); color: var(--text); border: 1px solid var(--border);
+    border-radius: 4px; padding: 5px 9px; font-size: 12px; font-family: var(--mono);
+  }
+  .raw-bar input:focus { outline: none; border-color: var(--blue); }
+  pre#rawOut {
+    margin: 0; padding: 10px 12px; border-radius: 4px; background: var(--bg);
+    border: 1px solid var(--border-subtle); font-family: var(--mono); font-size: 11px;
+    max-height: 360px; overflow: auto; white-space: pre;
+  }
+  .empty { text-align: center; color: var(--text-3); padding: 14px 0; font-size: 12px; }
+</style>
+</head>
+<body>
+
+<header class="topbar">
+  <div class="tb-left">
+    <span id="statusDot" class="status-dot"></span>
+    <span class="svc-name">bazel.fskit.app</span>
+    <span class="svc-sep">/</span>
+    <span class="svc-sub">FSKit Remote Output Service</span>
+    <span id="stateChip" class="state-chip ok">CONNECTING</span>
+  </div>
+  <div class="tb-right">
+    <div class="tb-meta num">
+      <span id="tbUptime">up —</span>
+      <span id="tbUpdated">—</span>
+    </div>
+    <div class="seg" id="cadenceSeg" role="group" aria-label="Refresh interval">
+      <button type="button" data-ms="1000">1s</button>
+      <button type="button" data-ms="2000" class="active">2s</button>
+      <button type="button" data-ms="5000">5s</button>
+      <button type="button" data-ms="0">Pause</button>
+    </div>
+    <button id="refreshBtn" class="link-btn" type="button">Refresh</button>
+    <a class="link-btn" href="/metrics" target="_blank" rel="noopener">/metrics</a>
+  </div>
+</header>
+
+<main class="page">
+  <div id="alertBar" class="alert"></div>
+
+  <div class="sec-head">
+    <span class="sec-title">Four Golden Signals</span>
+    <span id="sloSummary" class="sec-note num">SLO targets: lookup p99 &lt; 5ms · integrity mismatches = 0</span>
+  </div>
+
+  <section class="gs-grid">
+    <div id="cardLat" class="panel gs-card ok">
+      <div class="gs-eyebrow"><span>01 · Latency</span><span id="latBadge" class="num">—</span></div>
+      <div id="latHero" class="gs-hero num">—</div>
+      <div class="gs-meta">VFS lookup p99</div>
+      <div class="gs-sub-row num">
+        <span id="latBatch">BatchStat —</span>
+        <span id="latStage">Stage —</span>
+      </div>
+    </div>
+
+    <div id="cardTraf" class="panel gs-card blue">
+      <div class="gs-eyebrow"><span>02 · Traffic &amp; Savings</span><span id="hitBadge" class="num">—</span></div>
+      <div id="trafHero" class="gs-hero num">—</div>
+      <div id="trafMeta" class="gs-meta">Network avoided</div>
+      <div class="gs-sub-row num">
+        <span id="trafOps">0 ops/s</span>
+        <span id="trafRpc">0 RPC/s</span>
+      </div>
+    </div>
+
+    <div id="cardErr" class="panel gs-card ok">
+      <div class="gs-eyebrow"><span>03 · Errors &amp; Integrity</span><span id="buildBadge" class="num">0 ok / 0 fail</span></div>
+      <div id="errHero" class="gs-hero num">0</div>
+      <div id="errMeta" class="gs-meta">Unexpected errors (SHA-256: 0)</div>
+      <div class="gs-sub-row num">
+        <span id="errSplit">VFS 0 · ROS 0 · CAS 0</span>
+        <span id="errCancel">cancel 0</span>
+      </div>
+    </div>
+
+    <div id="cardSat" class="panel gs-card blue">
+      <div class="gs-eyebrow"><span>04 · Saturation</span><span id="inflightBadge" class="num">0 in-flight</span></div>
+      <div class="sat-mini">
+        <div class="sat-row">
+          <span class="sat-lbl">CAS Disk</span>
+          <div class="track"><div id="satCasBar" class="fill" style="width:0%"></div></div>
+          <span id="satCasPct" class="num" style="text-align:right">—</span>
+        </div>
+        <div class="sat-row">
+          <span class="sat-lbl">Dirty RAM</span>
+          <div class="track"><div id="satRamBar" class="fill" style="width:0%"></div></div>
+          <span id="satRamPct" class="num" style="text-align:right">—</span>
+        </div>
+        <div class="sat-row">
+          <span class="sat-lbl">Neg-Dentry</span>
+          <div class="track"><div id="satNegBar" class="fill" style="width:0%"></div></div>
+          <span id="satNegPct" class="num" style="text-align:right">—</span>
+        </div>
+      </div>
+      <div class="gs-sub-row num">
+        <span id="satViews">0 views</span>
+        <span id="satInodes">0 inodes</span>
+      </div>
+    </div>
+  </section>
+
+  <div class="sec-head">
+    <span class="sec-title">Live Time Series</span>
+    <span id="windowNote" class="sec-note num">60-sample rolling window · hover to inspect</span>
+  </div>
+
+  <section class="chart-grid">
+    <div class="panel">
+      <div class="chart-head">
+        <span class="chart-title">Operation Rates</span>
+        <div class="legend num">
+          <span class="lg-item"><span class="lg-sw" style="background:var(--blue)"></span>VFS <b id="lgVfs">0/s</b></span>
+          <span class="lg-item"><span class="lg-sw" style="background:var(--green)"></span>ROS <b id="lgRos">0/s</b></span>
+          <span class="lg-item"><span class="lg-sw" style="background:var(--amber)"></span>CAS <b id="lgCas">0/s</b></span>
+        </div>
+      </div>
+      <div class="chart-wrap">
+        <svg id="chartOps" class="chart-svg" viewBox="0 0 600 146"></svg>
+        <div id="tipOps" class="chart-tip num"></div>
+      </div>
+    </div>
+
+    <div class="panel">
+      <div class="chart-head">
+        <span class="chart-title">VFS Bandwidth &amp; Dirty Buffer</span>
+        <div class="legend num">
+          <span class="lg-item"><span class="lg-sw" style="background:var(--blue)"></span>Read <b id="lgRead">0 B/s</b></span>
+          <span class="lg-item"><span class="lg-sw" style="background:var(--purple)"></span>Write <b id="lgWrite">0 B/s</b></span>
+          <span class="lg-item"><span class="lg-sw" style="background:var(--green)"></span>Dirty <b id="lgMem">0 B</b></span>
+        </div>
+      </div>
+      <div class="chart-wrap">
+        <svg id="chartIo" class="chart-svg" viewBox="0 0 600 146"></svg>
+        <div id="tipIo" class="chart-tip num"></div>
+      </div>
+    </div>
+  </section>
+
+  <div class="sec-head">
+    <span class="sec-title">Latency Distribution</span>
+    <span class="sec-note">Interpolated from Prometheus histogram buckets (p50 — p90 — p99)</span>
+  </div>
+
+  <section class="panel" style="padding:10px 15px 12px;">
+    <table>
+      <thead>
+        <tr>
+          <th style="width:62px">Layer</th>
+          <th>Operation</th>
+          <th class="r" style="width:86px">p50</th>
+          <th class="r" style="width:86px">p90</th>
+          <th class="r" style="width:86px">p99</th>
+          <th style="width:240px">
+            Tail Range (log)
+            <div class="axis-legend"><span>10µs</span><span>1ms</span><span>100ms</span><span>10s</span></div>
+          </th>
+          <th class="r" style="width:92px">Samples</th>
+        </tr>
+      </thead>
+      <tbody id="latTable">
+        <tr><td colspan="7" class="empty">Waiting for histogram samples…</td></tr>
+      </tbody>
+    </table>
+  </section>
+
+  <div class="sec-head">
+    <span class="sec-title">Traffic Mix &amp; Resource Capacity</span>
+    <span class="sec-note">Cumulative counters &amp; process identity</span>
+  </div>
+
+  <section class="detail-grid">
+    <div class="panel" style="padding:12px 15px;">
+      <table>
+        <thead>
+          <tr>
+            <th style="width:58px">Layer</th>
+            <th>Operation</th>
+            <th class="r">Rate</th>
+            <th class="r">Total</th>
+            <th style="width:110px">Share</th>
+          </tr>
+        </thead>
+        <tbody id="opsTable">
+          <tr><td colspan="5" class="empty">No operations recorded yet</td></tr>
+        </tbody>
+      </table>
+      <div class="rule"></div>
+      <div id="probeKv" class="kv"></div>
+    </div>
+
+    <div class="panel">
+      <div class="cap-block">
+        <div class="cap-top"><span>CAS Disk Cache</span><span id="capCasVal" class="num">—</span></div>
+        <div class="track"><div id="capCasBar" class="fill" style="width:0%"></div></div>
+        <div id="capCasSub" class="cap-sub num">—</div>
+      </div>
+      <div class="cap-block">
+        <div class="cap-top"><span>Dirty RAM Buffer</span><span id="capRamVal" class="num">—</span></div>
+        <div class="track"><div id="capRamBar" class="fill" style="width:0%"></div></div>
+        <div id="capRamSub" class="cap-sub num">—</div>
+      </div>
+      <div class="cap-block">
+        <div class="cap-top"><span>Negative-Dentry FIFO Tracker</span><span id="capNegVal" class="num">—</span></div>
+        <div class="track"><div id="capNegBar" class="fill" style="width:0%"></div></div>
+        <div id="capNegSub" class="cap-sub num">—</div>
+      </div>
+      <div class="rule"></div>
+      <div id="runtimeKv" class="kv"></div>
+    </div>
+  </section>
+
+  <details class="panel raw">
+    <summary>
+      <span>PROMETHEUS EXPOSITION INSPECTOR (/metrics)</span>
+      <span id="rawMeta" class="num c-muted" style="font-weight:400">—</span>
+    </summary>
+    <div class="raw-bar">
+      <input id="rawFilter" type="search" placeholder="Filter metrics (e.g. bazelfs_ros_, cas_, errors)…">
+      <button id="copyRaw" class="link-btn" type="button">Copy</button>
+    </div>
+    <pre id="rawOut"></pre>
+  </details>
+</main>
+
+<script>
+(() => {
+  const $ = id => document.getElementById(id);
+  const MAX_PTS = 60;
+  const hist = { ts: [], vfs: [], ros: [], cas: [], rd: [], wr: [], mem: [] };
+  let prev = null;
+  let lastRaw = "";
+  let intervalMs = 2000;
+  let timerId = null;
+
+  const esc = s => String(s).replace(/[&<>"']/g, c => ({ "&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;" }[c]));
+  const fmtInt = n => Math.round(n || 0).toLocaleString();
+
+  function fmtBytes(b) {
+    if (!Number.isFinite(b) || b <= 0) return "0 B";
+    if (b >= 1024 ** 3) return (b / 1024 ** 3).toFixed(2) + " GiB";
+    if (b >= 1024 ** 2) return (b / 1024 ** 2).toFixed(1) + " MiB";
+    if (b >= 1024) return (b / 1024).toFixed(1) + " KiB";
+    return Math.round(b) + " B";
+  }
+  function fmtCap(b) {
+    const g = b / 1024 ** 3;
+    if (g >= 1 && Math.abs(g - Math.round(g)) < 0.01) return Math.round(g) + " GiB";
+    return fmtBytes(b);
+  }
+  function fmtRate(v) {
+    if (v >= 10000) return (v / 1000).toFixed(1) + "k/s";
+    if (v >= 100) return Math.round(v) + "/s";
+    return v.toFixed(1) + "/s";
+  }
+  function fmtMs(ms) {
+    if (ms >= 1000) return (ms / 1000).toFixed(2) + " s";
+    if (ms >= 10) return ms.toFixed(1) + " ms";
+    if (ms >= 0.1) return ms.toFixed(2) + " ms";
+    return Math.round(ms * 1000) + " µs";
+  }
+  function fmtUptime(s) {
+    s = Math.max(0, Math.floor(s || 0));
+    if (s >= 86400) return `${Math.floor(s / 86400)}d ${Math.floor((s % 86400) / 3600)}h`;
+    if (s >= 3600) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`;
+    if (s >= 60) return `${Math.floor(s / 60)}m ${s % 60}s`;
+    return `${s}s`;
+  }
+
+  function parseProm(text) {
+    const g = Object.create(null);
+    const labeled = Object.create(null);
+    const buckets = Object.create(null);
+    const comments = Object.create(null);
+    for (const line of text.split(/\r?\n/)) {
+      if (!line) continue;
+      if (line[0] === "#") {
+        if (line.startsWith("# LAST_VFS_ERROR:")) comments.vfs = line.slice(17).trim();
+        else if (line.startsWith("# LAST_ROS_ERROR:")) comments.ros = line.slice(17).trim();
+        continue;
+      }
+      const sp = line.lastIndexOf(" ");
+      if (sp <= 0) continue;
+      const val = Number(line.slice(sp + 1));
+      if (!Number.isFinite(val)) continue;
+      const key = line.slice(0, sp);
+      const lb = key.indexOf("{");
+      if (lb === -1) { g[key] = val; continue; }
+      const name = key.slice(0, lb);
+      const lbl = key.slice(lb + 1, -1);
+      if (name.endsWith("_bucket")) {
+        const base = name.slice(0, -7);
+        const leM = lbl.match(/le="([^"]+)"/);
+        if (!leM) continue;
+        const tagM = lbl.match(/(?:op|method)="([^"]+)"/);
+        const id = `${base}|${tagM ? tagM[1] : ""}`;
+        if (!buckets[id]) buckets[id] = { pts: [], total: 0 };
+        if (leM[1] === "+Inf") buckets[id].total = val;
+        else buckets[id].pts.push([Number(leM[1]), val]);
+      } else {
+        (labeled[name] ||= []).push({ lbl, val });
+      }
+    }
+    return { g, labeled, buckets, comments };
+  }
+
+  const sumLbl = (p, name, sub) =>
+    (p.labeled[name] || []).reduce((a, x) => (!sub || x.lbl.includes(sub)) ? a + x.val : a, 0);
+
+  function calcQ(entry) {
+    if (!entry || entry.total <= 0) return null;
+    const pts = entry.pts.slice().sort((a, b) => a[0] - b[0]);
+    const total = entry.total;
+    const at = q => {
+      const target = q * total;
+      let pLe = 0, pCnt = 0;
+      for (const [le, cnt] of pts) {
+        if (cnt >= target) {
+          const f = cnt > pCnt ? (target - pCnt) / (cnt - pCnt) : 0;
+          return (pLe + f * (le - pLe)) * 1000;
+        }
+        pLe = le; pCnt = cnt;
+      }
+      return (pts.length ? pts[pts.length - 1][0] : 0) * 1000;
+    };
+    return { p50: at(0.50), p90: at(0.90), p99: at(0.99), n: total };
+  }
+
+  function logPos(ms) {
+    // Map [0.01ms .. 10000ms] -> [0% .. 100%]
+    const clamped = Math.max(0.01, Math.min(10000, ms));
+    return ((Math.log10(clamped) - (-2)) / 6) * 100;
+  }
+
+  function push(arr, v) { arr.push(v); if (arr.length > MAX_PTS) arr.shift(); }
+
+  // Monarch-style multi-series SVG line chart with Y-axis gridlines + interactive hover crosshair
+  function renderChart(svgId, tipId, series, yFmt) {
+    const svg = $(svgId);
+    const tip = $(tipId);
+    const W = 600, H = 146, padL = 54, padR = 10, padT = 10, padB = 20;
+    const pw = W - padL - padR, ph = H - padT - padB;
+    const n = hist.ts.length;
+    let maxV = 0;
+    for (const s of series) for (const v of s.data) if (v > maxV) maxV = v;
+    if (maxV <= 0) maxV = 1;
+    else maxV *= 1.12;
+
+    const xAt = i => {
+      if (n <= 1) return padL + pw;
+      const startSlot = MAX_PTS - n;
+      return padL + ((startSlot + i) / (MAX_PTS - 1)) * pw;
+    };
+    const yAt = v => padT + ph - (Math.max(0, v) / maxV) * ph;
+
+    let out = "";
+    // Horizontal gridlines & Y ticks (0%, 50%, 100%)
+    for (const frac of [0, 0.5, 1]) {
+      const y = (padT + ph - frac * ph).toFixed(1);
+      const val = frac * maxV;
+      out += `<line x1="${padL}" y1="${y}" x2="${W - padR}" y2="${y}" stroke="var(--grid)" stroke-width="1"${frac === 0 ? "" : ' stroke-dasharray="3 3"'}/>`;
+      out += `<text x="${padL - 7}" y="${Number(y) + 3.5}" text-anchor="end" fill="var(--text-3)" font-size="10" font-family="var(--mono)">${esc(yFmt(val))}</text>`;
+    }
+
+    // X axis window labels
+    const winSecs = Math.round(((MAX_PTS - 1) * Math.max(1000, intervalMs)) / 1000);
+    out += `<text x="${padL}" y="${H - 4}" fill="var(--text-3)" font-size="10" font-family="var(--mono)">-${winSecs}s</text>`;
+    out += `<text x="${W - padR}" y="${H - 4}" text-anchor="end" fill="var(--text-3)" font-size="10" font-family="var(--mono)">now</text>`;
+
+    // Series polylines
+    for (const s of series) {
+      if (s.data.length < 2) continue;
+      const d = s.data.map((v, i) => `${i === 0 ? "M" : "L"}${xAt(i).toFixed(1)},${yAt(v).toFixed(1)}`).join(" ");
+      out += `<path d="${d}" fill="none" stroke="${s.color}" stroke-width="1.65" stroke-linejoin="round" stroke-linecap="round"/>`;
+      const lx = xAt(s.data.length - 1).toFixed(1);
+      const ly = yAt(s.data[s.data.length - 1]).toFixed(1);
+      out += `<circle cx="${lx}" cy="${ly}" r="2.4" fill="${s.color}"/>`;
+    }
+
+    out += `<line class="xhair" x1="-10" y1="${padT}" x2="-10" y2="${padT + ph}" stroke="var(--text-3)" stroke-width="1" stroke-dasharray="2 2" opacity="0"/>`;
+    svg.innerHTML = out;
+
+    svg.onmousemove = e => {
+      if (n < 1) return;
+      const rect = svg.getBoundingClientRect();
+      const relX = ((e.clientX - rect.left) / rect.width) * W;
+      const slot = Math.round(((relX - padL) / pw) * (MAX_PTS - 1));
+      const idx = Math.max(0, Math.min(n - 1, slot - (MAX_PTS - n)));
+      const x = xAt(idx);
+      const line = svg.querySelector(".xhair");
+      if (line) { line.setAttribute("x1", x.toFixed(1)); line.setAttribute("x2", x.toFixed(1)); line.setAttribute("opacity", "0.85"); }
+      const parts = series.map(s => `${s.label} ${s.fmt(s.data[idx] || 0)}`);
+      tip.textContent = `${hist.ts[idx]}  ·  ${parts.join("  ·  ")}`;
+      tip.className = "chart-tip num show";
+    };
+    svg.onmouseleave = () => {
+      const line = svg.querySelector(".xhair");
+      if (line) line.setAttribute("opacity", "0");
+      tip.className = "chart-tip num";
+    };
+  }
+
+  function renderRaw() {
+    const q = $("rawFilter").value.trim().toLowerCase();
+    const lines = lastRaw.split(/\r?\n/);
+    const kept = q ? lines.filter(l => l.toLowerCase().includes(q)) : lines;
+    $("rawOut").textContent = kept.join("\n");
+    $("rawMeta").textContent = q ? `${kept.length} / ${lines.length} lines` : `${lines.length} lines`;
+  }
+
+  function render(text) {
+    lastRaw = text;
+    const p = parseProm(text);
+    const g = p.g;
+    const now = performance.now();
+    const extUp = Object.prototype.hasOwnProperty.call(g, "bazelfs_extension_uptime_seconds");
+
+    const vfsErr = sumLbl(p, "bazelfs_vfs_errors_total");
+    const rosErr = sumLbl(p, "bazelfs_ros_errors_total");
+    const casErr = g.bazelfs_cas_fetch_errors_total || 0;
+    const hashErr = g.bazelfs_cas_integrity_mismatches_total || 0;
+    const totalErr = vfsErr + rosErr + casErr + hashErr;
+
+    // Topbar state
+    const dot = $("statusDot"), chip = $("stateChip");
+    if (!extUp) {
+      dot.className = "status-dot warn"; chip.className = "state-chip warn"; chip.textContent = "UNMOUNTED";
+    } else if (hashErr > 0) {
+      dot.className = "status-dot err"; chip.className = "state-chip err"; chip.textContent = "INTEGRITY ERR";
+    } else if (totalErr > 0) {
+      dot.className = "status-dot warn"; chip.className = "state-chip warn"; chip.textContent = "DEGRADED";
+    } else {
+      dot.className = "status-dot ok"; chip.className = "state-chip ok"; chip.textContent = "SERVING";
+    }
+    $("tbUptime").textContent = extUp
+      ? `ext ${fmtUptime(g.bazelfs_extension_uptime_seconds)} · proxy ${fmtUptime(g.bazelfs_proxy_uptime_seconds)}`
+      : `proxy ${fmtUptime(g.bazelfs_proxy_uptime_seconds)}`;
+    $("tbUpdated").textContent = new Date().toLocaleTimeString();
+
+    // Alert bar
+    const alertBar = $("alertBar");
+    const issues = [];
+    if (!extUp) issues.push("FSKit extension (:9109) unreachable — mount or remount ~/.bazel/mnt.");
+    if (hashErr > 0) issues.push(`SHA-256 integrity mismatch count = ${fmtInt(hashErr)}.`);
+    if (p.comments.vfs) issues.push(`LAST_VFS_ERROR: ${p.comments.vfs}`);
+    if (p.comments.ros) issues.push(`LAST_ROS_ERROR: ${p.comments.ros}`);
+    if (issues.length) {
+      alertBar.className = "alert show" + (hashErr > 0 ? "" : " warn");
+      alertBar.innerHTML = `<div><span class="alert-tag">${hashErr > 0 ? "CRITICAL" : "ATTENTION"}</span>${esc(issues.join("  ·  "))}</div>`;
+    } else {
+      alertBar.className = "alert";
+    }
+
+    // 01 Latency
+    const qLookup = calcQ(p.buckets["bazelfs_vfs_op_duration_seconds|lookup"]);
+    const qBatch = calcQ(p.buckets["bazelfs_ros_rpc_duration_seconds|BatchStat"]);
+    const qStage = calcQ(p.buckets["bazelfs_ros_rpc_duration_seconds|StageArtifacts"]);
+    if (qLookup) {
+      $("latHero").textContent = fmtMs(qLookup.p99);
+      $("latBadge").textContent = `p50 ${fmtMs(qLookup.p50)}`;
+      $("cardLat").className = "panel gs-card " + (qLookup.p99 >= 25 ? "err" : (qLookup.p99 >= 5 ? "warn" : "ok"));
+    } else {
+      $("latHero").textContent = "—";
+      $("latBadge").textContent = "no samples";
+      $("cardLat").className = "panel gs-card blue";
+    }
+    $("latBatch").textContent = qBatch ? `BatchStat ${fmtMs(qBatch.p99)}` : "BatchStat —";
+    $("latStage").textContent = qStage ? `Stage ${fmtMs(qStage.p99)}` : "Stage —";
+
+    // 02 Traffic & Savings
+    const stagedB = g.bazelfs_ros_staged_bytes_total || 0;
+    const fetchedB = g.bazelfs_cas_bytes_fetched_total || 0;
+    const casLocal = sumLbl(p, "bazelfs_cas_reads_total", 'source="local"');
+    const casRemote = sumLbl(p, "bazelfs_cas_reads_total", 'source="remote"');
+    const casReads = casLocal + casRemote;
+    const hitPct = casReads > 0 ? (casLocal / casReads) * 100 : 100;
+    const avoidedB = Math.max(0, stagedB - fetchedB);
+    const avoidedPct = stagedB > 0 ? (avoidedB / stagedB) * 100 : 0;
+    $("trafHero").textContent = stagedB > 0 ? `${avoidedPct.toFixed(1)}%` : `${hitPct.toFixed(1)}%`;
+    $("trafMeta").textContent = stagedB > 0
+      ? `${fmtBytes(avoidedB)} avoided of ${fmtBytes(stagedB)} staged`
+      : "Local CAS hit rate (awaiting staged artifacts)";
+    $("hitBadge").textContent = `${hitPct.toFixed(1)}% local`;
+
+    // 03 Errors
+    const bOk = sumLbl(p, "bazelfs_builds_total", 'outcome="success"');
+    const bFail = sumLbl(p, "bazelfs_builds_total", 'outcome="failed"');
+    $("errHero").textContent = fmtInt(totalErr);
+    $("errHero").className = "gs-hero num " + (totalErr === 0 ? "c-ok" : (hashErr > 0 ? "c-err" : "c-warn"));
+    $("cardErr").className = "panel gs-card " + (totalErr === 0 ? "ok" : (hashErr > 0 ? "err" : "warn"));
+    $("buildBadge").textContent = `${fmtInt(bOk)} ok / ${fmtInt(bFail)} fail`;
+    $("errMeta").textContent = `Unexpected errors (SHA-256: ${fmtInt(hashErr)})`;
+    $("errSplit").textContent = `VFS ${fmtInt(vfsErr)} · ROS ${fmtInt(rosErr)} · CAS ${fmtInt(casErr)}`;
+    $("errCancel").textContent = `cancel ${fmtInt(g.bazelfs_ros_cancelled_total || 0)}`;
+
+    // 04 Saturation
+    const casB = g.bazelfs_cas_disk_bytes || 0;
+    const casCap = g.bazelfs_cas_max_bytes || g.bazelfs_cas_max_disk_bytes || 0;
+    const casPct = casCap > 0 ? Math.min(100, (casB / casCap) * 100) : 0;
+    const ramB = g.bazelfs_dirty_mem_bytes || 0;
+    const ramCap = g.bazelfs_dirty_mem_cap_bytes || 0;
+    const ramPct = ramCap > 0 ? Math.min(100, (ramB / ramCap) * 100) : 0;
+    const negN = g.bazelfs_neg_entries_tracked || 0;
+    const negCap = Math.max(1, g.bazelfs_neg_entries_cap || 0);
+    const negPct = Math.min(100, (negN / negCap) * 100);
+    const inflight = (g.bazelfs_inflight_vfs_ops || 0) + (g.bazelfs_inflight_ros_rpcs || 0) + (g.bazelfs_inflight_cas_fetches || 0);
+    const setBar = (id, pct) => {
+      const el = $(id);
+      el.style.width = `${pct.toFixed(1)}%`;
+      el.className = "fill" + (pct >= 92 ? " err" : (pct >= 80 ? " warn" : ""));
+    };
+    setBar("satCasBar", casPct); $("satCasPct").textContent = casCap > 0 ? `${casPct.toFixed(0)}%` : "—";
+    setBar("satRamBar", ramPct); $("satRamPct").textContent = ramCap > 0 ? `${ramPct.toFixed(0)}%` : "—";
+    setBar("satNegBar", negPct); $("satNegPct").textContent = `${negPct.toFixed(0)}%`;
+    const maxSat = Math.max(casPct, ramPct, negPct);
+    $("cardSat").className = "panel gs-card " + (maxSat >= 92 ? "err" : (maxSat >= 80 ? "warn" : "blue"));
+    $("inflightBadge").textContent = `${fmtInt(inflight)} in-flight`;
+    $("satViews").textContent = `${fmtInt(g.bazelfs_active_views || 0)} views`;
+    $("satInodes").textContent = `${fmtInt(g.bazelfs_inodes_total || 0)} inodes`;
+
+    // Compute per-op and aggregate rates
+    const vfsTot = sumLbl(p, "bazelfs_vfs_ops_total");
+    const rosTot = sumLbl(p, "bazelfs_ros_rpcs_total");
+    const rdB = sumLbl(p, "bazelfs_vfs_bytes_total", 'direction="read"');
+    const wrB = sumLbl(p, "bazelfs_vfs_bytes_total", 'direction="write"');
+
+    const opMap = Object.create(null);
+    for (const x of (p.labeled.bazelfs_vfs_ops_total || [])) {
+      const m = x.lbl.match(/op="([^"]+)"/); if (m) opMap["vfs:" + m[1]] = x.val;
+    }
+    for (const x of (p.labeled.bazelfs_ros_rpcs_total || [])) {
+      const m = x.lbl.match(/method="([^"]+)"/); if (m) opMap["ros:" + m[1]] = x.val;
+    }
+
+    let vfsR = 0, rosR = 0, casR = 0, rdR = 0, wrR = 0;
+    const opRates = Object.create(null);
+    const dt = (prev && now > prev.t) ? (now - prev.t) / 1000 : 0;
+    if (dt > 0) {
+      vfsR = Math.max(0, (vfsTot - prev.vfs) / dt);
+      rosR = Math.max(0, (rosTot - prev.ros) / dt);
+      casR = Math.max(0, (casReads - prev.cas) / dt);
+      rdR = Math.max(0, (rdB - prev.rd) / dt);
+      wrR = Math.max(0, (wrB - prev.wr) / dt);
+      for (const k in opMap) opRates[k] = Math.max(0, (opMap[k] - (prev.ops[k] || 0)) / dt);
+    }
+    prev = { t: now, vfs: vfsTot, ros: rosTot, cas: casReads, rd: rdB, wr: wrB, ops: opMap };
+
+    $("trafOps").textContent = `${fmtRate(vfsR)} VFS`;
+    $("trafRpc").textContent = `${fmtRate(rosR)} ROS`;
+
+    const tLabel = new Date().toLocaleTimeString([], { hour12: false, hour: "2-digit", minute: "2-digit", second: "2-digit" });
+    push(hist.ts, tLabel);
+    push(hist.vfs, vfsR);
+    push(hist.ros, rosR);
+    push(hist.cas, casR);
+    push(hist.rd, rdR / (1024 * 1024));
+    push(hist.wr, wrR / (1024 * 1024));
+    push(hist.mem, ramB / (1024 * 1024));
+
+    $("lgVfs").textContent = fmtRate(vfsR);
+    $("lgRos").textContent = fmtRate(rosR);
+    $("lgCas").textContent = fmtRate(casR);
+    $("lgRead").textContent = `${fmtBytes(rdR)}/s`;
+    $("lgWrite").textContent = `${fmtBytes(wrR)}/s`;
+    $("lgMem").textContent = fmtBytes(ramB);
+
+    renderChart("chartOps", "tipOps", [
+      { label: "VFS", color: "var(--blue)", data: hist.vfs, fmt: fmtRate },
+      { label: "ROS", color: "var(--green)", data: hist.ros, fmt: fmtRate },
+      { label: "CAS", color: "var(--amber)", data: hist.cas, fmt: fmtRate },
+    ], v => v >= 1000 ? (v / 1000).toFixed(1) + "k" : (v >= 10 ? Math.round(v) : v.toFixed(1)));
+
+    renderChart("chartIo", "tipIo", [
+      { label: "Read", color: "var(--blue)", data: hist.rd, fmt: v => v.toFixed(1) + " MiB/s" },
+      { label: "Write", color: "var(--purple)", data: hist.wr, fmt: v => v.toFixed(1) + " MiB/s" },
+      { label: "Dirty", color: "var(--green)", data: hist.mem, fmt: v => v.toFixed(1) + " MiB" },
+    ], v => v >= 100 ? Math.round(v) + "M" : v.toFixed(1) + "M");
+
+    // Latency table with log-scale whisker
+    const latSpec = [
+      ["ROS", "ros", "StartBuild", "bazelfs_ros_rpc_duration_seconds|StartBuild"],
+      ["ROS", "ros", "StageArtifacts", "bazelfs_ros_rpc_duration_seconds|StageArtifacts"],
+      ["ROS", "ros", "BatchStat", "bazelfs_ros_rpc_duration_seconds|BatchStat"],
+      ["ROS", "ros", "FinalizeArtifacts", "bazelfs_ros_rpc_duration_seconds|FinalizeArtifacts"],
+      ["ROS", "ros", "FinalizeBuild", "bazelfs_ros_rpc_duration_seconds|FinalizeBuild"],
+      ["ROS", "ros", "Clean", "bazelfs_ros_rpc_duration_seconds|Clean"],
+      ["VFS", "vfs", "lookup", "bazelfs_vfs_op_duration_seconds|lookup"],
+      ["VFS", "vfs", "getattr", "bazelfs_vfs_op_duration_seconds|getattr"],
+      ["VFS", "vfs", "readdir", "bazelfs_vfs_op_duration_seconds|readdir"],
+      ["VFS", "vfs", "read", "bazelfs_vfs_op_duration_seconds|read"],
+      ["VFS", "vfs", "write", "bazelfs_vfs_op_duration_seconds|write"],
+      ["VFS", "vfs", "create", "bazelfs_vfs_op_duration_seconds|create"],
+      ["VFS", "vfs", "mkdir", "bazelfs_vfs_op_duration_seconds|mkdir"],
+      ["VFS", "vfs", "unlink", "bazelfs_vfs_op_duration_seconds|unlink"],
+      ["VFS", "vfs", "rmdir", "bazelfs_vfs_op_duration_seconds|rmdir"],
+      ["VFS", "vfs", "rename", "bazelfs_vfs_op_duration_seconds|rename"],
+      ["VFS", "vfs", "xattr", "bazelfs_vfs_op_duration_seconds|xattr"],
+      ["VFS", "vfs", "setattr", "bazelfs_vfs_op_duration_seconds|setattr"],
+      ["CAS", "cas", "Remote ByteStream fetch", "bazelfs_cas_fetch_duration_seconds|"],
+      ["XNU", "xnu", "Negative-dentry bust", "bazelfs_vfs_neg_bust_duration_seconds|"],
+    ];
+    const latRows = [];
+    for (const [layer, cls, name, key] of latSpec) {
+      const q = calcQ(p.buckets[key]);
+      if (!q) continue;
+      const p50x = logPos(q.p50), p99x = logPos(q.p99);
+      const sev = q.p99 >= 250 ? "err" : (q.p99 >= 50 ? "warn" : "");
+      const p99Cls = sev ? `c-${sev}` : (q.p99 < 5 ? "c-ok" : "");
+      latRows.push(`<tr>
+        <td><span class="svc-tag ${cls}">${layer}</span></td>
+        <td>${esc(name)}</td>
+        <td class="r num">${fmtMs(q.p50)}</td>
+        <td class="r num">${fmtMs(q.p90)}</td>
+        <td class="r num ${p99Cls}">${fmtMs(q.p99)}</td>
+        <td>
+          <div class="whisker" title="p50 ${fmtMs(q.p50)} · p90 ${fmtMs(q.p90)} · p99 ${fmtMs(q.p99)}">
+            <div class="whisker-axis"></div>
+            <div class="whisker-tick" style="left:33.3%"></div>
+            <div class="whisker-tick" style="left:66.7%"></div>
+            <div class="whisker-band" style="left:${p50x.toFixed(1)}%;width:${Math.max(1.5, p99x - p50x).toFixed(1)}%"></div>
+            <div class="whisker-p50" style="left:${p50x.toFixed(1)}%"></div>
+            <div class="whisker-p99 ${sev}" style="left:${p99x.toFixed(1)}%"></div>
+          </div>
+        </td>
+        <td class="r num c-muted">${fmtInt(q.n)}</td>
+      </tr>`);
+    }
+    $("latTable").innerHTML = latRows.length
+      ? latRows.join("")
+      : '<tr><td colspan="7" class="empty">No latency samples recorded yet</td></tr>';
+
+    // Traffic mix table (VFS + ROS combined, top 10)
+    const opRows = [];
+    for (const k in opMap) {
+      const [layer, name] = k.split(":");
+      opRows.push({ layer: layer.toUpperCase(), cls: layer, name, total: opMap[k], rate: opRates[k] || 0 });
+    }
+    opRows.sort((a, b) => b.total - a.total);
+    const topOps = opRows.slice(0, 10);
+    const maxOp = Math.max(1, topOps[0]?.total || 1);
+    $("opsTable").innerHTML = topOps.length
+      ? topOps.map(o => `<tr>
+          <td><span class="svc-tag ${o.cls}">${o.layer}</span></td>
+          <td class="num">${esc(o.name)}</td>
+          <td class="r num c-muted">${fmtRate(o.rate)}</td>
+          <td class="r num">${fmtInt(o.total)}</td>
+          <td><div class="track"><div class="fill${o.cls === "vfs" ? " ok" : ""}" style="width:${((o.total / maxOp) * 100).toFixed(1)}%"></div></div></td>
+        </tr>`).join("")
+      : '<tr><td colspan="5" class="empty">No operations recorded yet</td></tr>';
+
+    const probeItems = [
+      ["VFS cumulative I/O", `${fmtBytes(rdB)} read · ${fmtBytes(wrB)} written`],
+      ["Staged artifacts / neg-busts", `${fmtInt(g.bazelfs_ros_staged_artifacts_total || 0)} files · ${fmtInt(g.bazelfs_vfs_neg_bust_paths_total || 0)} busts`],
+      ["xattr(devfs.sha256) hits", fmtInt(g.bazelfs_xattr_digest_hits_total || 0)],
+      ["Expected POSIX probes", `${fmtInt(g.bazelfs_vfs_enoent_total || 0)} ENOENT · ${fmtInt(g.bazelfs_vfs_expected_errnos_total || 0)} EEXIST/EROFS/ENOTEMPTY`],
+    ];
+    $("probeKv").innerHTML = probeItems.map(([k, v]) => `<div class="kv-k">${esc(k)}</div><div class="kv-v num">${esc(v)}</div>`).join("");
+
+    // Capacity detail panel
+    $("capCasVal").textContent = casCap > 0 ? `${fmtBytes(casB)} / ${fmtCap(casCap)} (${casPct.toFixed(1)}%)` : fmtBytes(casB);
+    setBar("capCasBar", casPct);
+    $("capCasSub").textContent = `${fmtInt(g.bazelfs_cas_disk_blobs || 0)} blobs on disk · ${fmtInt(g.bazelfs_cas_verified_blobs || 0)} warm verified · GC evicted ${fmtInt(g.bazelfs_cas_evicted_blobs_total || 0)} (${fmtBytes(g.bazelfs_cas_evicted_bytes_total || 0)})`;
+
+    $("capRamVal").textContent = ramCap > 0 ? `${fmtBytes(ramB)} / ${fmtCap(ramCap)} (${ramPct.toFixed(1)}%)` : fmtBytes(ramB);
+    setBar("capRamBar", ramPct);
+    $("capRamSub").textContent = `${fmtInt(g.bazelfs_dirty_disk_files || 0)} APFS-spilled files · ${fmtInt(g.bazelfs_dirty_spills_total || 0)} total spills`;
+
+    $("capNegVal").textContent = `${fmtInt(negN)} / ${fmtInt(negCap)} (${negPct.toFixed(1)}%)`;
+    setBar("capNegBar", negPct);
+    $("capNegSub").textContent = `${fmtInt(g.bazelfs_neg_entries_evicted_total || 0)} oldest entries FIFO-evicted`;
+
+    const startedStr = g.bazelfs_extension_started_at_unix
+      ? new Date(g.bazelfs_extension_started_at_unix * 1000).toLocaleString()
+      : "—";
+    const rtItems = [
+      ["In-flight queues", `VFS ${fmtInt(g.bazelfs_inflight_vfs_ops || 0)} · ROS ${fmtInt(g.bazelfs_inflight_ros_rpcs || 0)} · CAS ${fmtInt(g.bazelfs_inflight_cas_fetches || 0)} · Bust ${fmtInt(g.bazelfs_inflight_neg_busts || 0)}`],
+      ["CAS read locality", `${fmtInt(casLocal)} local · ${fmtInt(casRemote)} remote (${fmtBytes(fetchedB)} fetched)`],
+      ["Extension started", startedStr],
+      ["Extension binary inode", g.bazelfs_extension_binary_inode ? String(g.bazelfs_extension_binary_inode) : "—"],
+      ["Cache revoke errors", fmtInt(g.bazelfs_cache_revoke_errors_total || 0)],
+    ];
+    $("runtimeKv").innerHTML = rtItems.map(([k, v]) => `<div class="kv-k">${esc(k)}</div><div class="kv-v num">${esc(v)}</div>`).join("");
+
+    if (document.querySelector("details.raw").open) renderRaw();
+  }
+
+  async function poll() {
+    try {
+      const r = await fetch("/metrics", { cache: "no-store" });
+      if (!r.ok) throw new Error(`HTTP ${r.status}`);
+      render(await r.text());
+    } catch (e) {
+      $("statusDot").className = "status-dot err";
+      $("stateChip").className = "state-chip err";
+      $("stateChip").textContent = "OFFLINE";
+      $("alertBar").className = "alert show";
+      $("alertBar").innerHTML = `<div><span class="alert-tag">UNREACHABLE</span>Failed to scrape ${esc(location.host)}/metrics: ${esc(e.message)}</div>`;
+    }
+  }
+
+  function setCadence(ms) {
+    intervalMs = ms;
+    if (timerId) { clearInterval(timerId); timerId = null; }
+    if (ms > 0) timerId = setInterval(poll, ms);
+    for (const b of $("cadenceSeg").querySelectorAll("button")) {
+      b.classList.toggle("active", Number(b.dataset.ms) === ms);
+    }
+    const winSecs = Math.round(((MAX_PTS - 1) * Math.max(1000, ms || 2000)) / 1000);
+    $("windowNote").textContent = ms > 0
+      ? `${MAX_PTS}-sample window (~${winSecs}s) · hover charts to inspect`
+      : "Auto-refresh paused · click Refresh to scrape";
+  }
+
+  $("cadenceSeg").addEventListener("click", e => {
+    const btn = e.target.closest("button[data-ms]");
+    if (btn) setCadence(Number(btn.dataset.ms));
+  });
+  $("refreshBtn").addEventListener("click", poll);
+  $("rawFilter").addEventListener("input", renderRaw);
+  document.querySelector("details.raw").addEventListener("toggle", e => { if (e.target.open) renderRaw(); });
+  $("copyRaw").addEventListener("click", async () => {
+    try {
+      await navigator.clipboard.writeText($("rawOut").textContent);
+      $("copyRaw").textContent = "Copied";
+      setTimeout(() => { $("copyRaw").textContent = "Copy"; }, 1200);
+    } catch {}
+  });
+
+  poll();
+  setCadence(2000);
+})();
+</script>
+</body>
+</html>
