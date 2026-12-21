@@ -9,7 +9,7 @@ use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use crate::tcb::core::{FsCore, FsError};
 
@@ -107,6 +107,9 @@ impl Histogram {
 /// Metrics collected inside the FSKit extension (`BazelFSExtension.appex`).
 pub struct ExtensionMetrics {
     started_at: Instant,
+    started_at_unix_secs: u64,
+    binary_inode: u64,
+    binary_mtime_unix_secs: u64,
     // 1. Latency
     vfs_latency: [Histogram; 14],
     pub cas_fetch_latency: Histogram,
@@ -140,9 +143,36 @@ impl Default for ExtensionMetrics {
 }
 
 impl ExtensionMetrics {
+    fn current_exe_identity() -> (u64, u64) {
+        let Ok(exe) = std::env::current_exe() else { return (0, 0); };
+        let Ok(meta) = std::fs::metadata(exe) else { return (0, 0); };
+        #[cfg(unix)]
+        let inode = {
+            use std::os::unix::fs::MetadataExt;
+            meta.ino()
+        };
+        #[cfg(not(unix))]
+        let inode = 0;
+        let mtime = meta
+            .modified()
+            .ok()
+            .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        (inode, mtime)
+    }
+
     pub fn new() -> Self {
+        let started_at_unix_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let (binary_inode, binary_mtime_unix_secs) = Self::current_exe_identity();
         Self {
             started_at: Instant::now(),
+            started_at_unix_secs,
+            binary_inode,
+            binary_mtime_unix_secs,
             vfs_latency: std::array::from_fn(|_| Histogram::new()),
             cas_fetch_latency: Histogram::new(),
             vfs_ops: std::array::from_fn(|_| AtomicU64::new(0)),
@@ -196,10 +226,25 @@ impl ExtensionMetrics {
         let mut out = String::with_capacity(8192);
         let snap = core.telemetry_snapshot();
 
-        // Uptime
+        // Uptime & binary identity (for upgrade-remount detection)
         let _ = writeln!(out, "# HELP bazelfs_extension_uptime_seconds FSKit extension process uptime in seconds.");
         let _ = writeln!(out, "# TYPE bazelfs_extension_uptime_seconds gauge");
         let _ = writeln!(out, "bazelfs_extension_uptime_seconds {:.3}", self.started_at.elapsed().as_secs_f64());
+
+        let _ = writeln!(out, "# HELP bazelfs_extension_started_at_unix Unix timestamp (seconds) when the FSKit extension started.");
+        let _ = writeln!(out, "# TYPE bazelfs_extension_started_at_unix gauge");
+        let _ = writeln!(out, "bazelfs_extension_started_at_unix {}", self.started_at_unix_secs);
+
+        if self.binary_inode > 0 {
+            let _ = writeln!(out, "# HELP bazelfs_extension_binary_inode Inode number of the running FSKit extension binary at startup.");
+            let _ = writeln!(out, "# TYPE bazelfs_extension_binary_inode gauge");
+            let _ = writeln!(out, "bazelfs_extension_binary_inode {}", self.binary_inode);
+        }
+        if self.binary_mtime_unix_secs > 0 {
+            let _ = writeln!(out, "# HELP bazelfs_extension_binary_mtime_unix Modification timestamp (seconds) of the running FSKit extension binary at startup.");
+            let _ = writeln!(out, "# TYPE bazelfs_extension_binary_mtime_unix gauge");
+            let _ = writeln!(out, "bazelfs_extension_binary_mtime_unix {}", self.binary_mtime_unix_secs);
+        }
 
         // --- GOLDEN SIGNAL 1: LATENCY ---
         let _ = writeln!(out, "# HELP bazelfs_vfs_op_duration_seconds VFS operation latency in seconds.");
@@ -733,6 +778,9 @@ mod tests {
         for gauge in ["bazelfs_cas_max_bytes", "bazelfs_cas_max_disk_bytes"] {
             assert!(metrics.lines().any(|l| l == format!("{gauge} 1073741824")));
         }
+        assert!(metrics.lines().any(|l| l.starts_with("bazelfs_extension_started_at_unix ")));
+        #[cfg(unix)]
+        assert!(metrics.lines().any(|l| l.starts_with("bazelfs_extension_binary_inode ")));
         create_blob();
         assert_eq!(request("POST", "/config/gc").0, 200);
         assert!(!blob.exists());

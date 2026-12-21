@@ -32,146 +32,616 @@ private final class SparkleDelegate: NSObject, SPUUpdaterDelegate {
     }
 }
 
+private struct DiskBinaryIdentity: Sendable, Equatable {
+    let inode: UInt64
+    let mtime: TimeInterval
+
+    var signature: String { "\(inode):\(Int64(mtime.rounded()))" }
+}
+
+private struct MenuSnapshot: Sendable {
+    var proxyOnline: Bool = false
+    var extensionOnline: Bool = false
+    var uptimeSecs: Double = 0
+    var extStartedAtUnix: Double = 0
+    var extBinaryInode: UInt64 = 0
+    var extBinaryMtime: Double = 0
+    var stagedBytes: Double = 0
+    var netFetchedBytes: Double = 0
+    var casLocal: Double = 0
+    var casRemote: Double = 0
+    var casBlobs: UInt64 = 0
+    var casBytes: Double = 0
+    var casCapBytes: Double = 0
+    var dirtyMemBytes: Double = 0
+    var dirtyMemCapBytes: Double = 0
+    var activeViews: UInt64 = 0
+    var inflightVfs: UInt64 = 0
+    var inflightRos: UInt64 = 0
+    var errors: UInt64 = 0
+    var updateNeedsRemount: Bool = false
+    var diskSignature: String? = nil
+
+    static func parse(body: String, installedExt: DiskBinaryIdentity?) -> MenuSnapshot {
+        var s = MenuSnapshot(proxyOnline: true)
+        var casMaxBytes: Double = 0
+        var casMaxDiskBytes: Double = 0
+        var errTotal: Double = 0
+
+        for rawLine in body.split(whereSeparator: \.isNewline) {
+            if rawLine.isEmpty || rawLine.first == "#" { continue }
+            guard let sp = rawLine.lastIndex(of: " ") else { continue }
+            let key = rawLine[..<sp]
+            let valStr = rawLine[rawLine.index(after: sp)...]
+
+            if key == "bazelfs_extension_binary_inode" {
+                s.extBinaryInode = UInt64(valStr) ?? 0
+                continue
+            }
+            guard let val = Double(valStr) else { continue }
+
+            if key == "bazelfs_extension_uptime_seconds" {
+                s.extensionOnline = true
+                s.uptimeSecs = val
+            } else if key == "bazelfs_extension_started_at_unix" {
+                s.extStartedAtUnix = val
+            } else if key == "bazelfs_extension_binary_mtime_unix" {
+                s.extBinaryMtime = val
+            } else if key == "bazelfs_ros_staged_bytes_total" {
+                s.stagedBytes = val
+            } else if key == "bazelfs_cas_bytes_fetched_total" {
+                s.netFetchedBytes = val
+            } else if key == "bazelfs_cas_disk_blobs" {
+                s.casBlobs = UInt64(max(0, val))
+            } else if key == "bazelfs_cas_disk_bytes" {
+                s.casBytes = val
+            } else if key == "bazelfs_cas_max_bytes" {
+                casMaxBytes = val
+            } else if key == "bazelfs_cas_max_disk_bytes" {
+                casMaxDiskBytes = val
+            } else if key == "bazelfs_dirty_mem_bytes" {
+                s.dirtyMemBytes = val
+            } else if key == "bazelfs_dirty_mem_cap_bytes" {
+                s.dirtyMemCapBytes = val
+            } else if key == "bazelfs_active_views" {
+                s.activeViews = UInt64(max(0, val))
+            } else if key == "bazelfs_inflight_vfs_ops" {
+                s.inflightVfs = UInt64(max(0, val))
+            } else if key == "bazelfs_inflight_ros_rpcs" {
+                s.inflightRos = UInt64(max(0, val))
+            } else if key == "bazelfs_cas_fetch_errors_total"
+                || key == "bazelfs_cas_integrity_mismatches_total"
+                || key.hasPrefix("bazelfs_vfs_errors_total")
+                || key.hasPrefix("bazelfs_ros_errors_total")
+            {
+                errTotal += val
+            } else if key.hasPrefix("bazelfs_cas_reads_total{") {
+                if key.contains("source=\"local\"") {
+                    s.casLocal = val
+                } else if key.contains("source=\"remote\"") {
+                    s.casRemote = val
+                }
+            }
+        }
+
+        s.casCapBytes = casMaxBytes > 0 ? casMaxBytes : casMaxDiskBytes
+        s.errors = UInt64(max(0, errTotal))
+
+        // Detect an upgraded BazelFSExtension binary on disk vs the mounted extension process.
+        // Prefers exact startup binary inode/mtime comparison (immune to Sparkle archive timestamps
+        // and clock drift), falling back to `onDiskMtime > started + 2s` for older extensions.
+        if s.extensionOnline, let disk = installedExt {
+            s.diskSignature = disk.signature
+            if s.extBinaryInode > 0 {
+                let inodeChanged = disk.inode > 0 && disk.inode != s.extBinaryInode
+                let mtimeChanged = s.extBinaryMtime > 0 && abs(disk.mtime - s.extBinaryMtime) > 1.5
+                s.updateNeedsRemount = inodeChanged || mtimeChanged
+            } else {
+                let runningStartedAt: Double? = if s.extStartedAtUnix > 0 {
+                    s.extStartedAtUnix
+                } else if s.uptimeSecs > 0 {
+                    Date().timeIntervalSince1970 - s.uptimeSecs
+                } else {
+                    nil
+                }
+                if let started = runningStartedAt, disk.mtime > started + 2.0 {
+                    s.updateNeedsRemount = true
+                }
+            }
+        }
+        return s
+    }
+}
+
 @MainActor
 private final class MenuBarController: NSObject, NSMenuDelegate {
     private let statusItem: NSStatusItem
     private let menu = NSMenu()
     private let mountRoot: String
+    private let casRoot: String
     private let listenPort: UInt16
     private let metricsPort: UInt16
     private let extMetricsPort: UInt16
     private let capFile: URL
     private let capMenu = NSMenu(title: "CAS Cache Cap")
+    private let capMenuItem: NSMenuItem
     private let presets = [10, 25, 50, 100, 200]
     private var controlPending = false
+    private var remountPending = false
+    private var refreshInFlight = false
+    private var promptedDiskSignature: String?
+    private var lastSnapshot = MenuSnapshot()
+    private var pollTimer: Timer?
     private let updater: SPUStandardUpdaterController?
+    private let metricsSession: URLSession
+    private let controlSession: URLSession
 
+    private static let intFormatter: NumberFormatter = {
+        let f = NumberFormatter()
+        f.numberStyle = .decimal
+        f.usesGroupingSeparator = true
+        return f
+    }()
+
+    private let updateBannerItem = NSMenuItem(title: "Update Ready — Remount Volume…", action: #selector(remountFromBanner), keyEquivalent: "")
+    private let updateBannerSep = NSMenuItem.separator()
     private let headerItem = NSMenuItem(title: "bazel.fskit.app", action: nil, keyEquivalent: "")
-    private let mountInfoItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
-    private let netItem = NSMenuItem(title: "Network avoided: —", action: nil, keyEquivalent: "")
-    private let casItem = NSMenuItem(title: "CAS: —", action: nil, keyEquivalent: "")
-    private let healthItem = NSMenuItem(title: "Views: —", action: nil, keyEquivalent: "")
+    private let casItem = NSMenuItem(title: "CAS Cache: loading…", action: nil, keyEquivalent: "")
+    private let netItem = NSMenuItem(title: "Network Saved: —", action: nil, keyEquivalent: "")
+    private let volumeItem = NSMenuItem(title: "Volume: —", action: nil, keyEquivalent: "")
+    private let customCapItem = NSMenuItem(title: "Custom…", action: #selector(customCap), keyEquivalent: "")
+    private let remountItem = NSMenuItem(title: "Remount Volume…", action: #selector(remountVolumeManual), keyEquivalent: "r")
 
     init(mountRoot: String, casRoot: String, listenPort: UInt16, metricsPort: UInt16, extMetricsPort: UInt16, updater: SPUStandardUpdaterController?) {
         self.mountRoot = mountRoot
+        self.casRoot = casRoot
         self.listenPort = listenPort
         self.metricsPort = metricsPort
         self.extMetricsPort = extMetricsPort
         self.capFile = URL(fileURLWithPath: casRoot).appendingPathComponent("cas-cap-gib")
         self.updater = updater
+        self.capMenuItem = NSMenuItem(title: capMenu.title, action: nil, keyEquivalent: "")
+
+        let metricsCfg = URLSessionConfiguration.ephemeral
+        metricsCfg.timeoutIntervalForRequest = 1.5
+        metricsCfg.timeoutIntervalForResource = 2.0
+        metricsCfg.waitsForConnectivity = false
+        self.metricsSession = URLSession(configuration: metricsCfg)
+
+        let controlCfg = URLSessionConfiguration.ephemeral
+        controlCfg.timeoutIntervalForRequest = 35.0
+        controlCfg.timeoutIntervalForResource = 40.0
+        controlCfg.waitsForConnectivity = false
+        self.controlSession = URLSession(configuration: controlCfg)
+
         self.statusItem = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
         super.init()
 
-        if let btn = statusItem.button {
-            let sym = NSImage(systemSymbolName: "externaldrive.connected.to.line.below", accessibilityDescription: "bazel.fskit.app")
-                ?? NSImage(systemSymbolName: "internaldrive", accessibilityDescription: "bazel.fskit.app")
-            sym?.isTemplate = true
-            btn.image = sym
-            btn.toolTip = "bazel.fskit.app — \(mountRoot)"
-        }
-
+        updateStatusIcon(degraded: false, needsRemount: false)
         menu.delegate = self
-        headerItem.isEnabled = false
-        mountInfoItem.isEnabled = false
-        mountInfoItem.title = "Mount: \(mountRoot)"
-        netItem.isEnabled = false
-        casItem.isEnabled = false
-        healthItem.isEnabled = false
+        menu.autoenablesItems = false
 
+        // Upgrade banner (hidden until a newer BazelFSExtension binary is detected on disk).
+        updateBannerItem.target = self
+        updateBannerItem.image = Self.tintedSymbol("arrow.triangle.2.circlepath.circle.fill", color: .systemOrange)
+        updateBannerItem.isHidden = true
+        updateBannerSep.isHidden = true
+        menu.addItem(updateBannerItem)
+        menu.addItem(updateBannerSep)
+
+        // Status header + compact telemetry rows.
+        headerItem.isEnabled = false
+        casItem.isEnabled = false
+        netItem.isEnabled = false
+        volumeItem.isEnabled = false
+        casItem.image = Self.templateSymbol("internaldrive")
+        netItem.image = Self.templateSymbol("arrow.down.circle")
+        volumeItem.image = Self.templateSymbol("gauge.with.dots.needle.33percent")
         menu.addItem(headerItem)
-        menu.addItem(mountInfoItem)
-        menu.addItem(netItem)
         menu.addItem(casItem)
-        let capItem = menu.addItem(withTitle: capMenu.title, action: nil, keyEquivalent: "")
-        capItem.submenu = capMenu
+        menu.addItem(netItem)
+        menu.addItem(volumeItem)
+        menu.addItem(.separator())
+
+        // Cache & Volume controls.
+        capMenuItem.image = Self.templateSymbol("slider.horizontal.3")
+        capMenuItem.submenu = capMenu
         for gib in presets {
             let title = gib == 25 ? "25 GiB (Default)" : "\(gib) GiB"
             let item = capMenu.addItem(withTitle: title, action: #selector(selectCap(_:)), keyEquivalent: "")
             item.tag = gib
             item.target = self
         }
-        capMenu.addItem(withTitle: "Custom…", action: #selector(customCap), keyEquivalent: "").target = self
+        customCapItem.target = self
+        capMenu.addItem(customCapItem)
         capMenu.addItem(.separator())
-        capMenu.addItem(withTitle: "Run GC Now", action: #selector(runGC), keyEquivalent: "").target = self
-        menu.addItem(healthItem)
+        let gcItem = capMenu.addItem(withTitle: "Run Garbage Collection Now", action: #selector(runGC), keyEquivalent: "")
+        gcItem.image = Self.templateSymbol("trash")
+        gcItem.target = self
+        menu.addItem(capMenuItem)
+
+        remountItem.target = self
+        remountItem.image = Self.templateSymbol("arrow.clockwise")
+        menu.addItem(remountItem)
         menu.addItem(.separator())
 
-        let openMount = NSMenuItem(title: "Open Mount Folder", action: #selector(openMountFolder), keyEquivalent: "o")
+        // Quick tools.
+        let openMount = NSMenuItem(title: "Reveal Mount in Finder", action: #selector(openMountFolder), keyEquivalent: "o")
+        openMount.image = Self.templateSymbol("folder")
         openMount.target = self
         menu.addItem(openMount)
 
-        let openProm = NSMenuItem(title: "Open Prometheus Metrics (:\(metricsPort))", action: #selector(openPrometheus), keyEquivalent: "m")
-        openProm.target = self
-        menu.addItem(openProm)
-
-        let copyRc = NSMenuItem(title: "Copy ~/.bazelrc Snippet", action: #selector(copyBazelrc), keyEquivalent: "c")
+        let copyRc = NSMenuItem(title: "Copy ~/.bazelrc Configuration", action: #selector(copyBazelrc), keyEquivalent: "c")
+        copyRc.image = Self.templateSymbol("doc.on.clipboard")
         copyRc.target = self
         menu.addItem(copyRc)
 
-        menu.addItem(.separator())
+        let openProm = NSMenuItem(title: "Open Metrics Dashboard", action: #selector(openPrometheus), keyEquivalent: "m")
+        openProm.image = Self.templateSymbol("chart.xyaxis.line")
+        openProm.target = self
+        menu.addItem(openProm)
+
         if updater != nil {
+            menu.addItem(.separator())
             let checkUpd = NSMenuItem(title: "Check for Updates…", action: #selector(checkForUpdates), keyEquivalent: "u")
+            checkUpd.image = Self.templateSymbol("square.and.arrow.down")
             checkUpd.target = self
             menu.addItem(checkUpd)
         }
 
-        let restartItem = NSMenuItem(title: "Restart Proxy", action: #selector(restartProxy), keyEquivalent: "r")
-        restartItem.target = self
-        menu.addItem(restartItem)
-
         statusItem.menu = menu
+        applySnapshot(lastSnapshot)
+
+        // Initial settle refresh (checks for upgraded extension on disk) + lightweight 10s background poll.
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 1_500_000_000)
+            await self?.refreshMetrics(promptIfStale: true)
+        }
+        let timer = Timer(timeInterval: 10.0, repeats: true) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refreshMetrics(promptIfStale: false)
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        self.pollTimer = timer
     }
 
+    deinit {
+        pollTimer?.invalidate()
+        metricsSession.invalidateAndCancel()
+        controlSession.invalidateAndCancel()
+    }
+
+    private static func templateSymbol(_ name: String) -> NSImage? {
+        guard let img = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
+        img.isTemplate = true
+        return img
+    }
+
+    private static func tintedSymbol(_ name: String, color: NSColor) -> NSImage? {
+        guard let base = NSImage(systemSymbolName: name, accessibilityDescription: nil) else { return nil }
+        let cfg = NSImage.SymbolConfiguration(paletteColors: [color])
+        return base.withSymbolConfiguration(cfg) ?? base
+    }
+
+    private static func headerAttributed(_ title: String, subtitle: String) -> NSAttributedString {
+        let out = NSMutableAttributedString(
+            string: title,
+            attributes: [
+                .font: NSFont.systemFont(ofSize: 13, weight: .semibold),
+                .foregroundColor: NSColor.labelColor,
+            ]
+        )
+        out.append(NSAttributedString(
+            string: "  \(subtitle)",
+            attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]
+        ))
+        return out
+    }
+
+    private static func detailAttributed(_ text: String) -> NSAttributedString {
+        NSAttributedString(
+            string: text,
+            attributes: [
+                .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .regular),
+                .foregroundColor: NSColor.secondaryLabelColor,
+            ]
+        )
+    }
+
+    private static func fmtCount(_ n: UInt64) -> String {
+        intFormatter.string(from: NSNumber(value: n)) ?? "\(n)"
+    }
+
+    private static func fmtCap(_ bytes: Double) -> String {
+        let gib = bytes / 1_073_741_824.0
+        if abs(gib - gib.rounded()) < 0.01 && gib >= 1.0 {
+            return "\(Int(gib.rounded())) GiB"
+        }
+        return DevFSHostApp.fmtBytes(bytes)
+    }
+
+    private func updateStatusIcon(degraded: Bool, needsRemount: Bool) {
+        guard let btn = statusItem.button else { return }
+        let symName = (degraded || needsRemount)
+            ? "externaldrive.badge.exclamationmark"
+            : "externaldrive.connected.to.line.below"
+        let sym = NSImage(systemSymbolName: symName, accessibilityDescription: "bazel.fskit.app")
+            ?? NSImage(systemSymbolName: "internaldrive", accessibilityDescription: "bazel.fskit.app")
+        sym?.isTemplate = true
+        btn.image = sym
+        if needsRemount {
+            btn.toolTip = "bazel.fskit.app — Update ready (remount required)"
+        } else if degraded {
+            btn.toolTip = "bazel.fskit.app — Attention needed (\(mountRoot))"
+        } else {
+            btn.toolTip = "bazel.fskit.app — \(mountRoot)"
+        }
+    }
+
+    private static func installedExtensionIdentity() -> DiskBinaryIdentity? {
+        let extBin = Bundle.main.bundleURL
+            .appendingPathComponent("Contents/Extensions/BazelFSExtension.appex/Contents/MacOS/BazelFSExtension")
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: extBin.path),
+              let mtime = attrs[.modificationDate] as? Date
+        else { return nil }
+        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+        return DiskBinaryIdentity(inode: inode, mtime: mtime.timeIntervalSince1970)
+    }
+
+    private static func fmtUptime(_ secs: Double) -> String {
+        let s = max(0, Int(secs))
+        if s >= 86400 { return "\(s / 86400)d \((s % 86400) / 3600)h" }
+        if s >= 3600 { return "\(s / 3600)h \((s % 3600) / 60)m" }
+        if s >= 60 { return "\(s / 60)m" }
+        return "\(s)s"
+    }
+
+    /// Never blocks the main UI thread: opens instantly with cached state and refreshes asynchronously in place.
     func menuWillOpen(_ menu: NSMenu) {
-        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3"
-        guard let body = DevFSHostApp.fetchMetrics(port: metricsPort, path: "/metrics") else {
-            headerItem.title = "bazel.fskit.app v\(ver)  [OFFLINE]"
-            netItem.title = "Metrics unreachable on :\(metricsPort)"
-            updateCapChecks(bytes: 0)
-            casItem.title = "CAS: unavailable"
-            healthItem.title = ""
+        applySnapshot(lastSnapshot)
+        Task { [weak self] in
+            await self?.refreshMetrics(promptIfStale: false)
+        }
+    }
+
+    private func refreshMetrics(promptIfStale: Bool) async {
+        guard !refreshInFlight else { return }
+        refreshInFlight = true
+
+        guard let url = URL(string: "http://127.0.0.1:\(metricsPort)/metrics") else {
+            refreshInFlight = false
             return
         }
-        let lines = body.components(separatedBy: .newlines)
-        let stagedBytes = DevFSHostApp.parseMetricValue(lines, name: "bazelfs_ros_staged_bytes_total")
-        let netBytes = DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_network_fetch_bytes_total")
-        let casLocal = DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_reads_total", labelMatch: "source=\"local\"")
-        let casRemote = DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_reads_total", labelMatch: "source=\"remote\"")
-        let casBlobs = UInt64(DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_disk_blobs"))
-        let casBytes = DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_disk_bytes")
-        let casCap = DevFSHostApp.casCapBytes(lines)
-        updateCapChecks(bytes: casCap)
-        let views = UInt64(DevFSHostApp.parseMetricValue(lines, name: "bazelfs_active_views"))
-        let errs = UInt64(
-            DevFSHostApp.sumMetric(lines, name: "bazelfs_vfs_errors_total")
-                + DevFSHostApp.sumMetric(lines, name: "bazelfs_ros_errors_total")
-                + DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_fetch_errors_total")
-                + DevFSHostApp.parseMetricValue(lines, name: "bazelfs_cas_integrity_mismatches_total")
-        )
-        let statusTag = errs == 0 ? "OK" : "DEGRADED"
-        headerItem.title = "bazel.fskit.app v\(ver)  [\(statusTag)]"
-        if stagedBytes > 0 {
-            let avoided = max(0.0, stagedBytes - netBytes)
-            let pct = (avoided / stagedBytes) * 100.0
-            netItem.title = String(format: "Network avoided: %.1f%% (%@)", pct, DevFSHostApp.fmtBytes(avoided))
-        } else {
-            netItem.title = "Network avoided: waiting for first build"
+        let diskExt = Self.installedExtensionIdentity()
+        let session = self.metricsSession
+
+        let snapshot: MenuSnapshot = await {
+            do {
+                let (data, response) = try await session.data(from: url)
+                guard (response as? HTTPURLResponse)?.statusCode == 200,
+                      let body = String(data: data, encoding: .utf8)
+                else { return MenuSnapshot(proxyOnline: false) }
+                return await Task.detached(priority: .userInitiated) {
+                    MenuSnapshot.parse(body: body, installedExt: diskExt)
+                }.value
+            } catch {
+                return MenuSnapshot(proxyOnline: false)
+            }
+        }()
+
+        lastSnapshot = snapshot
+        applySnapshot(snapshot)
+        refreshInFlight = false
+
+        if promptIfStale
+            && snapshot.extensionOnline
+            && snapshot.updateNeedsRemount
+            && snapshot.diskSignature != promptedDiskSignature
+            && ProcessInfo.processInfo.environment["BAZELFS_NO_REMOUNT_PROMPT"] != "1"
+        {
+            promptedDiskSignature = snapshot.diskSignature
+            promptUpgradeRemount(snapshot: snapshot)
         }
-        let totalReads = casLocal + casRemote
-        let hitPct = totalReads > 0 ? (casLocal / totalReads) * 100.0 : 100.0
-        let capStr = casCap > 0 ? " / \(DevFSHostApp.fmtBytes(casCap))" : ""
-        casItem.title = String(format: "CAS: %llu blobs (%@%@) • %.1f%% local hit", casBlobs, DevFSHostApp.fmtBytes(casBytes), capStr, hitPct)
-        healthItem.title = "Active views: \(views) • Errors: \(errs)"
+    }
+
+    private func applySnapshot(_ s: MenuSnapshot) {
+        let ver = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.3"
+        updateBannerItem.isHidden = !s.updateNeedsRemount
+        updateBannerSep.isHidden = !s.updateNeedsRemount
+        remountItem.isEnabled = !remountPending
+        if !remountPending {
+            remountItem.title = s.extensionOnline ? "Remount Volume…" : "Mount Volume…"
+        }
+
+        guard s.proxyOnline else {
+            headerItem.attributedTitle = Self.headerAttributed("bazel.fskit.app v\(ver)", subtitle: "Offline")
+            headerItem.image = Self.tintedSymbol("xmark.circle.fill", color: .systemRed)
+            casItem.attributedTitle = Self.detailAttributed("CAS Cache: unavailable")
+            netItem.attributedTitle = Self.detailAttributed("Metrics unreachable on :\(metricsPort)")
+            volumeItem.attributedTitle = Self.detailAttributed("Mount: \(mountRoot)")
+            updateCapChecks(bytes: 0)
+            updateStatusIcon(degraded: true, needsRemount: false)
+            return
+        }
+
+        guard s.extensionOnline else {
+            headerItem.attributedTitle = Self.headerAttributed("bazel.fskit.app v\(ver)", subtitle: "Not Mounted")
+            headerItem.image = Self.tintedSymbol("exclamationmark.circle.fill", color: .systemOrange)
+            casItem.attributedTitle = Self.detailAttributed("CAS Cache: \(Self.fmtCount(s.casBlobs)) blobs (\(DevFSHostApp.fmtBytes(s.casBytes)))")
+            netItem.attributedTitle = Self.detailAttributed("FSKit extension is not mounted")
+            volumeItem.attributedTitle = Self.detailAttributed("Mount: \(mountRoot)")
+            updateCapChecks(bytes: 0)
+            updateStatusIcon(degraded: true, needsRemount: false)
+            return
+        }
+
+        let degraded = s.errors > 0
+        if degraded {
+            headerItem.attributedTitle = Self.headerAttributed("bazel.fskit.app v\(ver)", subtitle: "Degraded • \(s.errors) err")
+            headerItem.image = Self.tintedSymbol("exclamationmark.triangle.fill", color: .systemOrange)
+        } else {
+            headerItem.attributedTitle = Self.headerAttributed("bazel.fskit.app v\(ver)", subtitle: "Healthy • up \(Self.fmtUptime(s.uptimeSecs))")
+            headerItem.image = Self.tintedSymbol("checkmark.circle.fill", color: .systemGreen)
+        }
+        updateStatusIcon(degraded: degraded, needsRemount: s.updateNeedsRemount)
+        updateCapChecks(bytes: s.casCapBytes)
+
+        let totalReads = s.casLocal + s.casRemote
+        let hitPct = totalReads > 0 ? (s.casLocal / totalReads) * 100.0 : 100.0
+        let capStr = s.casCapBytes > 0 ? " / \(Self.fmtCap(s.casCapBytes))" : ""
+        casItem.attributedTitle = Self.detailAttributed(String(
+            format: "CAS Cache: %@%@ • %@ blobs (%.1f%% hit)",
+            DevFSHostApp.fmtBytes(s.casBytes),
+            capStr,
+            Self.fmtCount(s.casBlobs),
+            hitPct
+        ))
+
+        if s.stagedBytes > 0 {
+            let avoided = max(0.0, s.stagedBytes - s.netFetchedBytes)
+            let pct = (avoided / s.stagedBytes) * 100.0
+            netItem.attributedTitle = Self.detailAttributed(String(
+                format: "Network Saved: %.1f%% (%@ avoided)",
+                pct,
+                DevFSHostApp.fmtBytes(avoided)
+            ))
+        } else {
+            netItem.attributedTitle = Self.detailAttributed("Network Saved: waiting for first build")
+        }
+
+        let viewLabel = s.activeViews == 1 ? "1 view" : "\(s.activeViews) views"
+        var volParts = ["Volume: \(viewLabel)"]
+        if s.dirtyMemCapBytes > 0 {
+            volParts.append("\(DevFSHostApp.fmtBytes(s.dirtyMemBytes)) / \(Self.fmtCap(s.dirtyMemCapBytes)) RAM")
+        }
+        let inflight = s.inflightRos + s.inflightVfs
+        if inflight > 0 {
+            volParts.append("\(inflight) active")
+        } else if s.errors > 0 {
+            volParts.append("\(s.errors) errors")
+        }
+        volumeItem.attributedTitle = Self.detailAttributed(volParts.joined(separator: " • "))
     }
 
     private func updateCapChecks(bytes: Double) {
-        let gib = bytes / 1_073_741_824
-        let custom = gib > 0 && !presets.contains(where: { Double($0) == gib })
-        for item in capMenu.items {
-            if item.tag > 0 {
-                item.state = Double(item.tag) == gib ? .on : .off
-            } else if item.action == #selector(customCap) {
-                item.state = custom ? .on : .off
+        let gib = Int((bytes / 1_073_741_824).rounded())
+        let isCustom = gib > 0 && !presets.contains(gib)
+        customCapItem.title = isCustom ? "Custom (\(gib) GiB)…" : "Custom…"
+        customCapItem.state = isCustom ? .on : .off
+        for item in capMenu.items where item.tag > 0 {
+            item.state = item.tag == gib ? .on : .off
+        }
+    }
+
+    private func promptUpgradeRemount(snapshot: MenuSnapshot) {
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "bazel.fskit.app Updated — Remount Required"
+        var body = "A newer FSKit extension is installed on disk, but \(mountRoot) is still running the previous extension.\n\nRemount now to activate the update? Your cached CAS blobs are preserved."
+        if snapshot.inflightRos > 0 || snapshot.inflightVfs > 0 {
+            body += "\n\nNote: \(snapshot.inflightRos) ROS and \(snapshot.inflightVfs) VFS operations are currently in flight — choose Later if a Bazel build is running."
+        }
+        alert.informativeText = body
+        alert.addButton(withTitle: "Remount Now")
+        alert.addButton(withTitle: "Later")
+        if alert.runModal() == .alertFirstButtonReturn {
+            performRemount()
+        }
+    }
+
+    @objc private func remountFromBanner() {
+        promptUpgradeRemount(snapshot: lastSnapshot)
+    }
+
+    @objc private func remountVolumeManual() {
+        if !lastSnapshot.extensionOnline {
+            performRemount()
+            return
+        }
+        NSApplication.shared.activate(ignoringOtherApps: true)
+        let alert = NSAlert()
+        alert.alertStyle = .informational
+        alert.messageText = "Remount \(mountRoot)?"
+        var body = "Unmounts and remounts the Bazel FSKit volume so macOS loads the installed extension binary cleanly. Shared CAS blobs are preserved."
+        if lastSnapshot.inflightRos > 0 || lastSnapshot.inflightVfs > 0 {
+            body += "\n\nWarning: \(lastSnapshot.inflightRos) ROS and \(lastSnapshot.inflightVfs) VFS operations are currently active. Remounting during an active build may abort that build."
+        }
+        alert.informativeText = body
+        alert.addButton(withTitle: "Remount")
+        alert.addButton(withTitle: "Cancel")
+        if alert.runModal() == .alertFirstButtonReturn {
+            performRemount()
+        }
+    }
+
+    private func performRemount() {
+        guard !remountPending else { NSSound.beep(); return }
+        remountPending = true
+        remountItem.isEnabled = false
+        remountItem.title = "Remounting…"
+        let mnt = self.mountRoot
+        let cas = self.casRoot
+
+        Task { [weak self] in
+            let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
+                // 1. Unmount if currently mounted.
+                if DevFSHostApp.isMounted(mountRoot: mnt) {
+                    let umnt = Process()
+                    umnt.executableURL = URL(fileURLWithPath: "/sbin/umount")
+                    umnt.arguments = [mnt]
+                    let errPipe = Pipe()
+                    umnt.standardError = errPipe
+                    try umnt.run()
+                    let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                    umnt.waitUntilExit()
+                    if umnt.terminationStatus != 0 {
+                        let detail = errText.isEmpty ? "umount exited with status \(umnt.terminationStatus)" : errText
+                        throw NSError(domain: "app.fskit.bazel", code: Int(umnt.terminationStatus), userInfo: [
+                            NSLocalizedDescriptionKey: "Could not unmount \(mnt): \(detail).\n\nStop any active Bazel builds or shells using that directory and try again."
+                        ])
+                    }
+                    // Give fskitd a brief beat to retire the prior extension instance before mounting fresh.
+                    try? await Task.sleep(nanoseconds: 600_000_000)
+                }
+
+                // 2. Mount fresh with `-o nobrowse` (falling back without it).
+                if let mountErr = DevFSHostApp.mountBazelFS(casRoot: cas, mountRoot: mnt) {
+                    throw NSError(domain: "app.fskit.bazel", code: 1, userInfo: [
+                        NSLocalizedDescriptionKey: mountErr
+                    ])
+                }
+                return ()
+            }.result
+
+            guard let self else { return }
+            self.remountPending = false
+            self.remountItem.isEnabled = true
+
+            switch result {
+            case .success:
+                // Wait briefly for the newly mounted extension to bind its metrics endpoint.
+                for _ in 0..<8 {
+                    try? await Task.sleep(nanoseconds: 400_000_000)
+                    await self.refreshMetrics(promptIfStale: false)
+                    if self.lastSnapshot.extensionOnline && !self.lastSnapshot.updateNeedsRemount {
+                        break
+                    }
+                }
+            case .failure(let error):
+                self.applySnapshot(self.lastSnapshot)
+                NSApplication.shared.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.alertStyle = .warning
+                alert.messageText = "Remount Failed"
+                alert.informativeText = error.localizedDescription
+                alert.runModal()
+                await self.refreshMetrics(promptIfStale: false)
             }
         }
     }
@@ -181,6 +651,7 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     @objc private func customCap() {
+        NSApplication.shared.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "Custom CAS Cache Cap"
         alert.informativeText = "Enter a whole number from 1 to 1024 GiB."
@@ -206,6 +677,7 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func showNotice(_ message: String) {
+        NSApplication.shared.activate(ignoringOtherApps: true)
         let alert = NSAlert()
         alert.messageText = "CAS Cache"
         alert.informativeText = message
@@ -215,37 +687,43 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
     private func submitControl(gib: Int?) {
         guard !controlPending else { NSSound.beep(); return }
         controlPending = true
-        Task {
-            defer { controlPending = false }
+        capMenuItem.title = gib == nil ? "CAS Cache Cap (Running GC…)" : "CAS Cache Cap (Applying…)"
+        Task { [weak self] in
+            guard let self else { return }
+            defer {
+                self.controlPending = false
+                self.capMenuItem.title = self.capMenu.title
+            }
             let path = gib.map { "/config/cas-cap?gib=\($0)" } ?? "/config/gc"
             // The extension can be ready before the host proxy has bound its port.
-            for port in [metricsPort, extMetricsPort] where port != 0 {
+            for port in [self.metricsPort, self.extMetricsPort] where port != 0 {
                 guard let url = URL(string: "http://127.0.0.1:\(port)\(path)") else { continue }
                 var request = URLRequest(url: url, timeoutInterval: 35)
                 request.httpMethod = "POST"
                 do {
-                    let (data, response) = try await URLSession.shared.data(for: request)
+                    let (data, response) = try await self.controlSession.data(for: request)
                     let status = (response as? HTTPURLResponse)?.statusCode
                     if status == 503 || status == 404 { continue }
                     guard status == 200 else {
-                        showNotice(String(decoding: data, as: UTF8.self))
+                        self.showNotice(String(decoding: data, as: UTF8.self))
                         return
                     }
-                    if let gib { updateCapChecks(bytes: Double(gib) * 1_073_741_824) }
+                    if let gib { self.updateCapChecks(bytes: Double(gib) * 1_073_741_824) }
+                    await self.refreshMetrics(promptIfStale: false)
                     return
                 } catch let error as URLError where error.code == .cannotConnectToHost {
                     continue
                 } catch {
-                    showNotice(error.localizedDescription)
+                    self.showNotice(error.localizedDescription)
                     return
                 }
             }
-            guard let gib else { showNotice("GC requires a running FSKit extension."); return }
+            guard let gib else { self.showNotice("GC requires a running FSKit extension."); return }
             do {
-                try "\(gib)\n".write(to: capFile, atomically: true, encoding: .utf8)
-                showNotice("Live controls are unavailable. Saved \(gib) GiB for the next mount.")
+                try "\(gib)\n".write(to: self.capFile, atomically: true, encoding: .utf8)
+                self.showNotice("Live controls are unavailable. Saved \(gib) GiB for the next mount.")
             } catch {
-                showNotice("Could not save the cap. \(error.localizedDescription)")
+                self.showNotice("Could not save the cap. \(error.localizedDescription)")
             }
         }
     }
@@ -276,10 +754,6 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
             updater.startUpdater()
             updater.checkForUpdates(nil)
         }
-    }
-
-    @objc private func restartProxy() {
-        NSApplication.shared.terminate(nil)
     }
 }
 
@@ -404,30 +878,10 @@ struct DevFSHostApp {
         try? FileManager.default.createDirectory(atPath: mountRoot, withIntermediateDirectories: true)
 
         // Mount bazelfs via FSKit V3 if not already mounted at mountRoot.
-        let check = Process()
-        check.executableURL = URL(fileURLWithPath: "/sbin/mount")
-        let pipe = Pipe()
-        check.standardOutput = pipe
-        try? check.run()
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        check.waitUntilExit()
-        if !out.contains(" on \(mountRoot) (bazelfs,") {
-            let mnt = Process()
-            mnt.executableURL = URL(fileURLWithPath: "/sbin/mount")
-            mnt.arguments = ["-F", "-t", "bazelfs", "-o", "nobrowse", casRoot, mountRoot]
-            try? mnt.run()
-            mnt.waitUntilExit()
-            if mnt.terminationStatus != 0 {
-                fputs("bazel.fskit.app: mount -o nobrowse returned rc=\(mnt.terminationStatus), retrying without -o nobrowse\n", stderr)
-                let fallback = Process()
-                fallback.executableURL = URL(fileURLWithPath: "/sbin/mount")
-                fallback.arguments = ["-F", "-t", "bazelfs", casRoot, mountRoot]
-                try? fallback.run()
-                fallback.waitUntilExit()
-                if fallback.terminationStatus != 0 {
-                    fputs("bazel.fskit.app: mount -F -t bazelfs failed (rc=\(fallback.terminationStatus))\n", stderr)
-                    exit(fallback.terminationStatus)
-                }
+        if !isMounted(mountRoot: mountRoot) {
+            if let mountErr = mountBazelFS(casRoot: casRoot, mountRoot: mountRoot) {
+                fputs("bazel.fskit.app: \(mountErr)\n", stderr)
+                exit(1)
             }
         }
 
@@ -510,6 +964,59 @@ struct DevFSHostApp {
         withExtendedLifetime((delegate, controller, menuBar)) {
             app.run()
         }
+    }
+
+    fileprivate static func isMounted(mountRoot: String) -> Bool {
+        let check = Process()
+        check.executableURL = URL(fileURLWithPath: "/sbin/mount")
+        let pipe = Pipe()
+        check.standardOutput = pipe
+        check.standardError = FileHandle.nullDevice
+        do {
+            try check.run()
+        } catch {
+            return false
+        }
+        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        check.waitUntilExit()
+        return out.contains(" on \(mountRoot) (bazelfs,")
+    }
+
+    /// Mounts `bazelfs` at `mountRoot` with `-o nobrowse` (retrying without it on error).
+    /// Returns `nil` on success, or an error description on failure.
+    fileprivate static func mountBazelFS(casRoot: String, mountRoot: String) -> String? {
+        let mnt = Process()
+        mnt.executableURL = URL(fileURLWithPath: "/sbin/mount")
+        mnt.arguments = ["-F", "-t", "bazelfs", "-o", "nobrowse", casRoot, mountRoot]
+        do {
+            try mnt.run()
+            mnt.waitUntilExit()
+            if mnt.terminationStatus == 0 {
+                return nil
+            }
+            fputs("bazel.fskit.app: mount -o nobrowse returned rc=\(mnt.terminationStatus), retrying without -o nobrowse\n", stderr)
+        } catch {
+            return "Failed to launch /sbin/mount: \(error.localizedDescription)"
+        }
+        let fallback = Process()
+        fallback.executableURL = URL(fileURLWithPath: "/sbin/mount")
+        fallback.arguments = ["-F", "-t", "bazelfs", casRoot, mountRoot]
+        let errPipe = Pipe()
+        fallback.standardError = errPipe
+        do {
+            try fallback.run()
+        } catch {
+            return "Failed to launch /sbin/mount: \(error.localizedDescription)"
+        }
+        let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+            .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        fallback.waitUntilExit()
+        if fallback.terminationStatus == 0 {
+            return nil
+        }
+        return errText.isEmpty
+            ? "mount -F -t bazelfs failed (rc=\(fallback.terminationStatus))"
+            : "mount -F -t bazelfs failed (rc=\(fallback.terminationStatus)): \(errText)"
     }
 
     fileprivate static func fetchMetrics(port: UInt16, path: String) -> String? {
