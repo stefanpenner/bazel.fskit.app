@@ -15,6 +15,7 @@ Each row runs an identical `sc-rs`-shaped tree (15 top config dirs, 100 crate di
 | 2026-12-19 | `06e6169` | 26A428 | 100% | 1.84 ms | 11.6 ms | 67.1 ms | 1.10 / 122 µs | 754 µs | 225 µs | 30.8 ms | 3.9 ms | 55.1 µs | 27.2 ms |
 | 2026-12-20 | `71de8f4` | 26A428 | 100% | 2.39 ms | 14.4 ms | 65.4 ms | 1.08 / 84 µs | 735 µs | 225 µs | 28.6 ms | 4.1 ms | 59.9 µs | 31.4 ms |
 | 2026-12-21 | `113f792` | 26A428 | 100% | 1.69 ms | 13.4 ms | 59.2 ms | 0.75 / 72 µs | 676 µs | 219 µs | 38.9 ms | 3.5 ms | 62.5 µs | 31.6 ms |
+| 2026-12-21 | `d75b3ad` | 26A428 | 100% | 2.09 ms | 15.1 ms | 59.2 ms | 1.08 / 72 µs | 726 µs | 217 µs | 36.0 ms | 4.3 ms | 55.9 µs | 37.4 ms |
 
 ## Delta vs Raw APFS (`bazelfs − APFS` & Ratio) by Commit
 
@@ -27,32 +28,33 @@ Each row runs an identical `sc-rs`-shaped tree (15 top config dirs, 100 crate di
 | 2026-12-19 | `06e6169` | +0.35 ms (1.24×) | +53.8 ms (5.04×) | +0.10 µs | +510 µs (3.09×) | +181 µs (7.15×) | +178 µs (4.78×) | -604.6 ms (**20.6×**) | -1672 µs (**31.4×**) |
 | 2026-12-20 | `71de8f4` | +1.16 ms (1.94×) | +49.1 ms (4.02×) | -0.08 µs | +487 µs (2.96×) | +166 µs (5.88×) | +175 µs (4.52×) | -686.4 ms (**25.0×**) | -1790 µs (**30.9×**) |
 | 2026-12-21 | `113f792` | +0.39 ms (1.30×) | +48.4 ms (5.50×) | -0.25 µs | +509 µs (4.07×) | +179 µs (8.16×) | +176 µs (5.02×) | -564.3 ms (**15.5×**) | -1672 µs (**27.8×**) |
+| 2026-12-21 | `d75b3ad` | +0.65 ms (1.45×) | +47.1 ms (4.89×) | -0.09 µs | +554 µs (4.22×) | +169 µs (7.08×) | +172 µs (4.75×) | -630.2 ms (**18.5×**) | -1833 µs (**33.8×**) |
 
-## Latest Commit (`113f792`): `bazelfs` vs Raw APFS (+ TCB / FSKit IPC Breakdown)
+## Latest Commit (`d75b3ad`): `bazelfs` vs Raw APFS (+ TCB / FSKit IPC Breakdown)
 
-> perf+fix: Cycle 4 disk-cache CAS promotion, zero-decode StageArtifacts/BatchStat proxy, and TCB hardening — macOS 27.0 (26A428), Apple M4 Pro, `kern.num_vnodes = 1048576 / 1048576`
+> feat+fix(v0.4.1): POSIX/nemesis compliance hardening and opt-in local REAPI v2 cache — macOS 27.0 (26A428), Apple M4 Pro, `kern.num_vnodes = 1048576 / 1048576`
 
 | Operation | `bazelfs` (FSKit V3) | Raw APFS | Δ (`bazelfs − APFS`) | Ratio / Speedup |
 |---|---:|---:|---:|---:|
-| `/bin/ls` top 15 (cold / warm) | 3.13 / 1.69 ms | 1.87 / 1.30 ms | +0.39 ms | 1.30× |
-| `eza -la` top 15 (cold / warm) | 15.56 / 13.39 ms | 10.15 / 10.01 ms | +3.38 ms | 1.34× |
-| `/bin/ls` flat 500 (cold / warm) | 4.42 / 3.51 ms | 2.27 / 2.10 ms | +1.42 ms | 1.68× |
-| `eza -la` flat 500 (cold / warm) | 87.42 / 53.42 ms | 32.44 / 24.04 ms | +29.38 ms | 2.22× |
-| `find` 10634 entries (cold / warm) | 68.2 / 59.2 ms | 13.9 / 10.8 ms | +48.4 ms | 5.50× |
-| `lstat` 1k warm | 0.75 µs | 1.00 µs | -0.25 µs | 0.75× |
-| `lstat` 1k cold / 10k cold | 71.8 / 71.3 µs | 1.6 / 1.6 µs | +70.2 µs | 45.2× |
-| `readdir` 500-entry dir | 675.6 µs | 166.2 µs | +509.4 µs | 4.07× |
-| `create + write(128 B)` | 583.2 µs | 55.4 µs | +527.8 µs | 10.53× |
-| `mkdir` / `unlink` / `rmdir` | 327.2 / 203.8 / 219.5 µs | 41.3 / 25.0 / 43.7 µs | +175.7 µs (rmdir) | 5.02× (rmdir) |
-| `read` 1 MiB (cold / warm) | 0.71 / 0.14 ms (7296 MiB/s) | 0.09 / 0.03 ms (31110 MiB/s) | +0.11 ms | 4.28× |
-| Stage 10516 files vs APFS write | 38.9 ms | 603.2 ms | **-564.3 ms** | **15.5× faster** |
-| 1 MiB Bazel SHA-256 digest | 62.5 µs (`devfs.sha256` xattr) | 1734.7 µs (`read+sha256`) | **-1672.2 µs** | **27.8× faster** |
+| `/bin/ls` top 15 (cold / warm) | 3.19 / 2.09 ms | 1.95 / 1.45 ms | +0.64 ms | 1.45× |
+| `eza -la` top 15 (cold / warm) | 16.97 / 15.08 ms | 11.68 / 10.52 ms | +4.56 ms | 1.43× |
+| `/bin/ls` flat 500 (cold / warm) | 6.36 / 4.53 ms | 2.64 / 2.28 ms | +2.26 ms | 1.99× |
+| `eza -la` flat 500 (cold / warm) | 100.50 / 54.05 ms | 31.70 / 25.18 ms | +28.87 ms | 2.15× |
+| `find` 10634 entries (cold / warm) | 67.3 / 59.2 ms | 15.3 / 12.1 ms | +47.1 ms | 4.89× |
+| `lstat` 1k warm | 1.08 µs | 1.16 µs | -0.08 µs | 0.93× |
+| `lstat` 1k cold / 10k cold | 71.7 / 73.8 µs | 1.9 / 1.8 µs | +69.8 µs | 38.6× |
+| `readdir` 500-entry dir | 726.4 µs | 172.1 µs | +554.3 µs | 4.22× |
+| `create + write(128 B)` | 574.7 µs | 57.6 µs | +517.1 µs | 9.97× |
+| `mkdir` / `unlink` / `rmdir` | 312.3 / 196.6 / 217.4 µs | 43.8 / 27.8 / 45.7 µs | +171.7 µs (rmdir) | 4.76× (rmdir) |
+| `read` 1 MiB (cold / warm) | 0.55 / 0.13 ms (7533 MiB/s) | 0.10 / 0.03 ms (29194 MiB/s) | +0.10 ms | 3.91× |
+| Stage 10516 files vs APFS write | 36.0 ms | 666.2 ms | **-630.2 ms** | **18.5× faster** |
+| 1 MiB Bazel SHA-256 digest | 55.9 µs (`devfs.sha256` xattr) | 1888.8 µs (`read+sha256`) | **-1832.8 µs** | **33.8× faster** |
 
 ### Where the Gap to Raw APFS Lives (Rust TCB vs macOS FSKit / gRPC IPC)
 
 | Operation | Rust TCB | macOS FSKit / gRPC IPC | Total `bazelfs` | Raw APFS | TCB Share of `bazelfs` |
 |---|---:|---:|---:|---:|---:|
-| Cold `lstat` (1 lookup) | 0.08 µs | 71.7 µs | 71.8 µs | 1.6 µs | 0.11% |
-| `readdir` 500-entry dir | 17.8 µs | 657.8 µs | 675.6 µs | 166.2 µs | 2.6% |
-| Cold `read` 1 MiB (local CAS) | 22.2 µs | 692.8 µs | 715.0 µs | 93.0 µs | 3.1% |
-| Stage ~10k files | 3.53 ms | 35.39 ms (gRPC+proxy) | 38.92 ms | 603.22 ms | 9.1% |
+| Cold `lstat` (1 lookup) | 0.09 µs | 71.6 µs | 71.7 µs | 1.9 µs | 0.13% |
+| `readdir` 500-entry dir | 16.8 µs | 709.6 µs | 726.4 µs | 172.1 µs | 2.3% |
+| Cold `read` 1 MiB (local CAS) | 24.4 µs | 520.6 µs | 545.0 µs | 104.0 µs | 4.5% |
+| Stage ~10k files | 4.25 ms | 31.78 ms (gRPC+proxy) | 36.04 ms | 666.22 ms | 11.8% |
