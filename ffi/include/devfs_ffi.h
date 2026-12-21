@@ -85,6 +85,7 @@ int32_t devfs_readdir(const DevFsHandle *h, uint64_t dir_ino, uint64_t cookie, D
 int32_t devfs_readdir_names(const DevFsHandle *h, uint64_t dir_ino, uint64_t cookie, bool include_dots, DevFsNameEntry *out_entries, size_t max_entries, size_t *out_count, bool *out_eof, uint64_t *out_verifier);
 
 /* Telemetry & digest xattr */
+void devfs_mark_writable_opened(const DevFsHandle *h, uint64_t ino);
 int32_t devfs_get_digest_xattr(const DevFsHandle *h, uint64_t ino, uint8_t out_sha256[32]);
 void devfs_record_revoke_error(const DevFsHandle *h);
 

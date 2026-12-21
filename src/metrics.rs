@@ -6,11 +6,13 @@
 use std::fmt::Write as _;
 use std::io::{Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
-use std::path::Path;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
+use crate::tcb::cas::{BlobId, LocalCasPromoter, MAX_FILE_SIZE};
 use crate::tcb::core::{FsCore, FsError};
 
 /// Standard latency buckets in seconds (10 us -> 10 s), tuned for VFS, gRPC ROS, and remote CAS fetches.
@@ -380,6 +382,14 @@ impl ExtensionMetrics {
         let _ = writeln!(out, "# TYPE bazelfs_cas_evicted_bytes_total counter");
         let _ = writeln!(out, "bazelfs_cas_evicted_bytes_total {}", snap.cas_evicted_bytes);
 
+        let _ = writeln!(out, "# HELP bazelfs_cas_disk_cache_hits_total Local Bazel --disk_cache CAS blobs promoted via clonefile/copy before remote fetch.");
+        let _ = writeln!(out, "# TYPE bazelfs_cas_disk_cache_hits_total counter");
+        let _ = writeln!(out, "bazelfs_cas_disk_cache_hits_total {}", snap.cas_disk_cache_hits);
+
+        let _ = writeln!(out, "# HELP bazelfs_cas_disk_cache_bytes_total Bytes hydrated from local Bazel --disk_cache without WAN fetch.");
+        let _ = writeln!(out, "# TYPE bazelfs_cas_disk_cache_bytes_total counter");
+        let _ = writeln!(out, "bazelfs_cas_disk_cache_bytes_total {}", snap.cas_disk_cache_bytes);
+
         let _ = writeln!(out, "# HELP bazelfs_dirty_mem_bytes In-RAM small dirty file bytes currently held (auto-spills to APFS above cap).");
         let _ = writeln!(out, "# TYPE bazelfs_dirty_mem_bytes gauge");
         let _ = writeln!(out, "bazelfs_dirty_mem_bytes {}", snap.dirty_mem_bytes);
@@ -740,8 +750,537 @@ pub fn extension_http(method: &str, path: &str, metrics: &ExtensionMetrics, core
     }
 }
 
+/// Callback implementing exclusive zero-copy clone (e.g., APFS `clonefile()` into a brand-new path,
+/// with `create_new(true)` + `io::copy` fallback — NEVER overwriting an existing destination, F1/B35).
+pub type CloneOrCopyFn = Arc<dyn Fn(&Path, &Path) -> std::io::Result<()> + Send + Sync>;
+
+/// Resolves the effective host proxy HTTP port for `<cas_root>` (F15):
+/// 1. `BAZELFS_METRICS_PORT` env var (0 = disabled)
+/// 2. `<cas_root>/proxy_metrics_port` written by `bazel.fskit --serve` before mount & on proxy start (0 = disabled)
+/// 3. `metrics_port` field in `<cas_root>/config.json` or `devfs.json`
+/// 4. Default `9108`.
+pub fn resolve_proxy_metrics_port(cas_root: &Path) -> u16 {
+    if let Ok(v) = std::env::var("BAZELFS_METRICS_PORT")
+        && let Ok(p) = v.trim().parse::<u16>()
+    {
+        return p;
+    }
+    if let Ok(text) = std::fs::read_to_string(cas_root.join("proxy_metrics_port"))
+        && let Ok(p) = text.trim().parse::<u16>()
+    {
+        return p;
+    }
+    for name in ["config.json", "devfs.json"] {
+        if let Ok(text) = std::fs::read_to_string(cas_root.join(name))
+            && let Some(p) = extract_json_u16_field(&text, "metrics_port")
+        {
+            return p;
+        }
+    }
+    9108
+}
+
+/// Loopback candidate stager used by the sandboxed FSKit extension to ask the unsandboxed host proxy
+/// to stage a blob from Bazel's `--disk_cache/cas/` into `<cas_root>/tmp/<name>`.
+/// The host NEVER writes into `blobs/`; `CasStore` verifies SHA-256 + size and publishes (F1/F6).
+pub struct HttpDiskCachePromoter {
+    fixed_port: Option<u16>,
+    cas_root: Option<PathBuf>,
+}
+
+impl HttpDiskCachePromoter {
+    pub fn new(proxy_metrics_port: u16) -> Self {
+        Self { fixed_port: Some(proxy_metrics_port), cas_root: None }
+    }
+
+    /// Dynamically resolves `<cas_root>/proxy_metrics_port` on cold misses so host `--metrics-port`
+    /// overrides (including `0` = disabled) and restarts take effect without remounting (F15).
+    pub fn from_cas_root(cas_root: PathBuf) -> Self {
+        Self { fixed_port: None, cas_root: Some(cas_root) }
+    }
+
+    fn effective_port(&self) -> u16 {
+        if let Some(p) = self.fixed_port {
+            return p;
+        }
+        self.cas_root.as_deref().map(resolve_proxy_metrics_port).unwrap_or(0)
+    }
+}
+
+impl LocalCasPromoter for HttpDiskCachePromoter {
+    fn stage_candidate(&self, blob: BlobId) -> Option<String> {
+        let port = self.effective_port();
+        if port == 0 {
+            return None;
+        }
+        let path = format!("/internal/promote-disk-cache?sha256={}&size={}", blob.hex(), blob.size);
+        match local_http(port, "POST", &path) {
+            Some((200, body)) => {
+                let name = body.trim();
+                (!name.is_empty()).then(|| name.to_string())
+            }
+            _ => None,
+        }
+    }
+}
+
+/// Quote- and inline-comment-aware `.bazelrc` parser extracting `--disk_cache=<path>` and
+/// `--disk_cache <path>` values (F15).
+pub fn parse_bazelrc_disk_caches(rc: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for line in rc.lines() {
+        let mut tokens: Vec<String> = Vec::new();
+        let mut cur = String::new();
+        let mut in_token = false;
+        let mut quote: Option<char> = None;
+        let mut chars = line.chars().peekable();
+        while let Some(c) = chars.next() {
+            match quote {
+                Some(q) => {
+                    if c == '\\' && q == '"'
+                        && let Some(next) = chars.next()
+                    {
+                        cur.push(next);
+                        continue;
+                    }
+                    if c == q {
+                        quote = None;
+                    } else {
+                        cur.push(c);
+                    }
+                }
+                None => match c {
+                    '#' => break,
+                    '"' | '\'' => {
+                        quote = Some(c);
+                        in_token = true;
+                    }
+                    '\\' => {
+                        if let Some(next) = chars.next() {
+                            cur.push(next);
+                            in_token = true;
+                        }
+                    }
+                    c if c.is_whitespace() => {
+                        if in_token {
+                            tokens.push(std::mem::take(&mut cur));
+                            in_token = false;
+                        }
+                    }
+                    _ => {
+                        cur.push(c);
+                        in_token = true;
+                    }
+                },
+            }
+        }
+        if in_token {
+            tokens.push(cur);
+        }
+        let mut i = 0;
+        while i < tokens.len() {
+            if let Some(val) = tokens[i].strip_prefix("--disk_cache=") {
+                if !val.is_empty() {
+                    out.push(val.to_string());
+                }
+            } else if tokens[i] == "--disk_cache" && i + 1 < tokens.len() {
+                if !tokens[i + 1].is_empty() && !tokens[i + 1].starts_with('-') {
+                    out.push(tokens[i + 1].clone());
+                }
+                i += 1;
+            }
+            i += 1;
+        }
+    }
+    out
+}
+
+/// Discovers local Bazel `--disk_cache` roots (containing `cas/`) from env, `config.json`,
+/// `~/.bazelrc`, and the macOS default `~/Library/Caches/bazel-disk-cache`.
+pub fn discover_bazel_disk_caches(cas_root: Option<&Path>) -> Vec<PathBuf> {
+    let home = std::env::var("HOME").ok().map(PathBuf::from);
+    let expand = |raw: &str| -> PathBuf {
+        let trimmed = raw.trim();
+        if let Some(rest) = trimmed.strip_prefix("~/")
+            && let Some(h) = &home
+        {
+            return h.join(rest);
+        }
+        if trimmed == "~"
+            && let Some(h) = &home
+        {
+            return h.clone();
+        }
+        PathBuf::from(trimmed)
+    };
+    let mut candidates: Vec<PathBuf> = Vec::new();
+    if let Ok(env_val) = std::env::var("BAZELFS_DISK_CACHE") {
+        for part in env_val.split(':').filter(|s| !s.trim().is_empty()) {
+            candidates.push(expand(part));
+        }
+    }
+    if let Some(cr) = cas_root {
+        for name in ["config.json", "devfs.json"] {
+            if let Ok(text) = std::fs::read_to_string(cr.join(name))
+                && let Some(val) = extract_json_string_field(&text, "disk_cache")
+            {
+                candidates.push(expand(&val));
+            }
+        }
+    }
+    if let Some(h) = &home {
+        if let Ok(rc) = std::fs::read_to_string(h.join(".bazelrc")) {
+            for val in parse_bazelrc_disk_caches(&rc) {
+                candidates.push(expand(&val));
+            }
+        }
+        candidates.push(h.join("Library/Caches/bazel-disk-cache"));
+    }
+    let mut out = Vec::new();
+    for p in candidates {
+        if p.join("cas").is_dir() && !out.contains(&p) {
+            out.push(p);
+        }
+    }
+    out
+}
+
+/// RFC 8259 conforming JSON string/u16 extractor for config files outside the TCB (F15):
+/// decodes full UTF-8, `\uXXXX` escapes + UTF-16 surrogate pairs, skips nested values structurally,
+/// and validates complete JSON integer tokens without pulling `serde_json` into the workspace.
+struct JsonCursor<'a> {
+    src: &'a str,
+    pos: usize,
+}
+
+impl<'a> JsonCursor<'a> {
+    fn new(src: &'a str) -> Self { Self { src, pos: 0 } }
+    fn rest(&self) -> &'a str { &self.src[self.pos..] }
+    fn peek(&self) -> Option<char> { self.rest().chars().next() }
+    fn next_char(&mut self) -> Option<char> {
+        let ch = self.peek()?;
+        self.pos += ch.len_utf8();
+        Some(ch)
+    }
+    fn skip_ws(&mut self) {
+        while let Some(ch) = self.peek() {
+            if matches!(ch, ' ' | '\t' | '\n' | '\r') {
+                self.pos += 1;
+            } else {
+                break;
+            }
+        }
+    }
+    fn parse_hex4(&mut self) -> Option<u16> {
+        let mut val = 0u16;
+        for _ in 0..4 {
+            let d = self.next_char()?.to_digit(16)? as u16;
+            val = (val << 4) | d;
+        }
+        Some(val)
+    }
+    fn parse_string(&mut self) -> Option<String> {
+        if self.next_char()? != '"' { return None; }
+        let mut out = String::new();
+        while let Some(ch) = self.next_char() {
+            match ch {
+                '"' => return Some(out),
+                c if (c as u32) < 0x20 => return None,
+                '\\' => match self.next_char()? {
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    '/' => out.push('/'),
+                    'b' => out.push('\u{0008}'),
+                    'f' => out.push('\u{000C}'),
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    'u' => {
+                        let u1 = self.parse_hex4()?;
+                        if (0xD800..=0xDBFF).contains(&u1) {
+                            if self.next_char()? != '\\' || self.next_char()? != 'u' { return None; }
+                            let u2 = self.parse_hex4()?;
+                            if !(0xDC00..=0xDFFF).contains(&u2) { return None; }
+                            let cp = 0x10000 + (((u1 as u32 - 0xD800) << 10) | (u2 as u32 - 0xDC00));
+                            out.push(char::from_u32(cp)?);
+                        } else if (0xDC00..=0xDFFF).contains(&u1) {
+                            return None;
+                        } else {
+                            out.push(char::from_u32(u1 as u32)?);
+                        }
+                    }
+                    _ => return None,
+                },
+                other => out.push(other),
+            }
+        }
+        None
+    }
+    fn parse_number_token(&mut self) -> Option<&'a str> {
+        let start = self.pos;
+        if self.peek() == Some('-') { self.next_char(); }
+        match self.next_char()? {
+            '0' => {}
+            '1'..='9' => while matches!(self.peek(), Some('0'..='9')) { self.next_char(); },
+            _ => return None,
+        }
+        if self.peek() == Some('.') {
+            self.next_char();
+            if !matches!(self.next_char(), Some('0'..='9')) { return None; }
+            while matches!(self.peek(), Some('0'..='9')) { self.next_char(); }
+        }
+        if matches!(self.peek(), Some('e' | 'E')) {
+            self.next_char();
+            if matches!(self.peek(), Some('+' | '-')) { self.next_char(); }
+            if !matches!(self.next_char(), Some('0'..='9')) { return None; }
+            while matches!(self.peek(), Some('0'..='9')) { self.next_char(); }
+        }
+        let tok = &self.src[start..self.pos];
+        // Complete token boundary check: next char must be JSON delimiter, whitespace, or EOF.
+        if let Some(next) = self.peek()
+            && !matches!(next, ' ' | '\t' | '\n' | '\r' | ',' | '}' | ']')
+        {
+            return None;
+        }
+        Some(tok)
+    }
+    fn skip_value(&mut self, depth: usize) -> Option<()> {
+        if depth > 64 { return None; }
+        self.skip_ws();
+        match self.peek()? {
+            '"' => { self.parse_string()?; Some(()) }
+            '{' => {
+                self.next_char();
+                self.skip_ws();
+                if self.peek() == Some('}') { self.next_char(); return Some(()); }
+                loop {
+                    self.skip_ws();
+                    self.parse_string()?;
+                    self.skip_ws();
+                    if self.next_char()? != ':' { return None; }
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.next_char()? {
+                        ',' => continue,
+                        '}' => return Some(()),
+                        _ => return None,
+                    }
+                }
+            }
+            '[' => {
+                self.next_char();
+                self.skip_ws();
+                if self.peek() == Some(']') { self.next_char(); return Some(()); }
+                loop {
+                    self.skip_value(depth + 1)?;
+                    self.skip_ws();
+                    match self.next_char()? {
+                        ',' => continue,
+                        ']' => return Some(()),
+                        _ => return None,
+                    }
+                }
+            }
+            't' => self.rest().starts_with("true").then(|| self.pos += 4),
+            'f' => self.rest().starts_with("false").then(|| self.pos += 5),
+            'n' => self.rest().starts_with("null").then(|| self.pos += 4),
+            '-' | '0'..='9' => { self.parse_number_token()?; Some(()) }
+            _ => None,
+        }
+    }
+}
+
+/// Parses and validates an entire top-level JSON object (RFC 8259) and returns the extracted
+/// value for `target_key` ONLY if the complete document is structurally valid with no trailing junk.
+fn parse_top_level_json_field<T>(
+    json: &str,
+    target_key: &str,
+    mut extract: impl FnMut(&mut JsonCursor<'_>) -> Option<T>,
+) -> Option<T> {
+    let mut c = JsonCursor::new(json);
+    c.skip_ws();
+    if c.next_char()? != '{' { return None; }
+    c.skip_ws();
+    let mut found: Option<T> = None;
+    if c.peek() == Some('}') {
+        c.next_char();
+    } else {
+        loop {
+            c.skip_ws();
+            let key = c.parse_string()?;
+            c.skip_ws();
+            if c.next_char()? != ':' { return None; }
+            c.skip_ws();
+            if key == target_key {
+                let start = c.pos;
+                if let Some(v) = extract(&mut c) {
+                    found = Some(v);
+                } else {
+                    c.pos = start;
+                    c.skip_value(1)?;
+                    found = None;
+                }
+            } else {
+                c.skip_value(1)?;
+            }
+            c.skip_ws();
+            match c.next_char()? {
+                ',' => continue,
+                '}' => break,
+                _ => return None,
+            }
+        }
+    }
+    c.skip_ws();
+    if c.peek().is_some() {
+        return None;
+    }
+    found
+}
+
+pub fn extract_json_string_field(json: &str, key: &str) -> Option<String> {
+    parse_top_level_json_field(json, key, |c| {
+        let s = c.parse_string()?;
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_string())
+    })
+}
+
+pub fn extract_json_u16_field(json: &str, key: &str) -> Option<u16> {
+    parse_top_level_json_field(json, key, |c| {
+        let tok = c.parse_number_token()?;
+        if tok.bytes().all(|b| b.is_ascii_digit()) {
+            tok.parse::<u16>().ok()
+        } else {
+            None
+        }
+    })
+}
+
+static PROMOTE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// Exclusive file copy (`O_CREAT|O_EXCL`) that cleans up ONLY a destination it created (F1/B35).
+pub(crate) fn exclusive_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut reader = std::fs::File::open(src)?;
+    let mut writer = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+    if let Err(e) = std::io::copy(&mut reader, &mut writer) {
+        drop(writer);
+        let _ = std::fs::remove_file(dst);
+        return Err(e);
+    }
+    Ok(())
+}
+
+/// Sweeps stale `dc_<my_pid>_*` scratch files older than `max_age` left behind by timed-out HTTP handoffs (F1).
+pub(crate) fn sweep_stale_own_candidates_older_than(tmp_dir: &Path, max_age: Duration) -> usize {
+    let prefix = format!("dc_{}_", std::process::id());
+    let Ok(rd) = std::fs::read_dir(tmp_dir) else { return 0; };
+    let now = SystemTime::now();
+    let mut removed = 0usize;
+    for entry in rd.flatten() {
+        let name = entry.file_name();
+        if !name.to_string_lossy().starts_with(&prefix) {
+            continue;
+        }
+        if let Ok(meta) = entry.metadata()
+            && let Ok(mtime) = meta.modified()
+            && now.duration_since(mtime).unwrap_or_default() >= max_age
+            && std::fs::remove_file(entry.path()).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    removed
+}
+
+/// Sweeps stale `dc_<my_pid>_*` scratch files older than 60s (called periodically by proxy timer and opportunistically).
+pub(crate) fn sweep_stale_own_candidates(tmp_dir: &Path) -> usize {
+    sweep_stale_own_candidates_older_than(tmp_dir, Duration::from_secs(60))
+}
+
+/// Stages a local Bazel `--disk_cache/cas/` blob EXCLUSIVELY into `<cas_root>/tmp/dc_<pid>_<seq>`
+/// and returns the opaque temp filename. NEVER touches `<cas_root>/blobs/` and NEVER unlinks an
+/// unowned destination (B32/B34/B35/F1/F6).
+fn stage_disk_cache_candidate(
+    cas_root: &Path,
+    disk_caches: &[PathBuf],
+    sha256_hex: &str,
+    size: u64,
+    clone_fn: Option<&CloneOrCopyFn>,
+) -> HttpReply {
+    if sha256_hex.len() != 64 || !sha256_hex.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
+        return (400, TEXT, "invalid sha256\n".into());
+    }
+    if size > MAX_FILE_SIZE {
+        return (400, TEXT, "invalid size\n".into());
+    }
+    let shard = &sha256_hex[0..2];
+    let tmp_dir = cas_root.join("tmp");
+    if std::fs::create_dir_all(&tmp_dir).is_err() {
+        return (500, TEXT, "failed to create tmp dir\n".into());
+    }
+    for dc in disk_caches {
+        let src = dc.join("cas").join(shard).join(sha256_hex);
+        let Ok(meta) = std::fs::metadata(&src) else { continue; };
+        if !meta.is_file() || meta.len() != size {
+            continue;
+        }
+        for _ in 0..16 {
+            let seq = PROMOTE_SEQ.fetch_add(1, Ordering::Relaxed);
+            if seq.is_multiple_of(64) {
+                sweep_stale_own_candidates(&tmp_dir);
+            }
+            let name = format!("dc_{}_{seq}", std::process::id());
+            let tmp = tmp_dir.join(&name);
+            let staged = match clone_fn {
+                Some(f) => f(&src, &tmp),
+                None => exclusive_copy(&src, &tmp),
+            };
+            match staged {
+                Ok(()) => {
+                    let _ = std::fs::set_permissions(&tmp, std::fs::Permissions::from_mode(0o444));
+                    return (200, TEXT, format!("{name}\n"));
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                // F1/B35: Clone/copy callback owns cleanup of any partially created destination;
+                // NEVER unlink `tmp` here because destination ownership was not established.
+                Err(_) => break,
+            }
+        }
+    }
+    (404, TEXT, "not in local disk_cache\n".into())
+}
+
+fn parse_promote_query(path: &str) -> Option<(&str, u64)> {
+    let query = path.strip_prefix("/internal/promote-disk-cache?")?;
+    let mut sha: Option<&str> = None;
+    let mut size: Option<u64> = None;
+    for pair in query.split('&') {
+        let (k, v) = pair.split_once('=')?;
+        match k {
+            "sha256" => sha = Some(v),
+            "size" => size = v.parse::<u64>().ok(),
+            _ => {}
+        }
+    }
+    Some((sha?, size?))
+}
+
+#[cfg(test)]
 pub(crate) fn proxy_http(
     method: &str, path: &str, ext_port: u16, metrics: &ProxyMetrics, cas_root: Option<&Path>,
+) -> HttpReply {
+    proxy_http_with_disk_cache(method, path, ext_port, metrics, cas_root, &[], None)
+}
+
+pub(crate) fn proxy_http_with_disk_cache(
+    method: &str,
+    path: &str,
+    ext_port: u16,
+    metrics: &ProxyMetrics,
+    cas_root: Option<&Path>,
+    disk_caches: &[PathBuf],
+    clone_fn: Option<&CloneOrCopyFn>,
 ) -> HttpReply {
     let unavailable = || (503, TEXT, "fskit extension unreachable\n".into());
     match (method, path) {
@@ -757,6 +1296,15 @@ pub(crate) fn proxy_http(
             let mut body = metrics.render_prometheus(cas_root);
             if let Some(ext) = fetch_local_http(ext_port, "/metrics") { body.push_str(&ext); }
             (200, PROM, body)
+        }
+        ("POST", p) if p.starts_with("/internal/promote-disk-cache?") => {
+            let Some(cas) = cas_root else {
+                return (404, TEXT, "no cas root configured\n".into());
+            };
+            let Some((sha, size)) = parse_promote_query(p) else {
+                return (400, TEXT, "expected ?sha256=<64hex>&size=<u64>\n".into());
+            };
+            stage_disk_cache_candidate(cas, disk_caches, sha, size, clone_fn)
         }
         ("POST", p) if matches!(p.split('?').next(), Some("/config/cas-cap" | "/config/gc")) => {
             match local_http(ext_port, "POST", p) {
@@ -831,5 +1379,146 @@ mod tests {
         assert_eq!(request("POST", "/config/cas-cap?gib=50").0, 200);
         assert_eq!(store.max_disk_bytes(), 50 << 30);
         fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn host_proxy_disk_cache_promoter_clones_verifies_and_rejects_bad_queries() {
+        let root = std::env::temp_dir().join(format!("devfs-dc-http-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        let cas_root = root.join("cas");
+        let dc_root = root.join("bazel-disk-cache");
+        let payload = b"promoted-through-host-proxy-clonefile-hook".to_vec();
+        let bid = BlobId::from_bytes(&payload);
+        let hex = bid.hex();
+        let dc_blob = dc_root.join("cas").join(&hex[0..2]).join(&hex);
+        fs::create_dir_all(dc_blob.parent().unwrap()).unwrap();
+        fs::write(&dc_blob, &payload).unwrap();
+
+        let store = Arc::new(CasStore::open_with_override(&cas_root, None).unwrap());
+        let proxy_metrics = ProxyMetrics::new();
+        let cas_for_http = cas_root.clone();
+        let dcs = vec![dc_root.clone()];
+        let clone_calls = Arc::new(AtomicU64::new(0));
+        let clone_calls_cb = Arc::clone(&clone_calls);
+        let clone_fn: CloneOrCopyFn = Arc::new(move |src, dst| {
+            clone_calls_cb.fetch_add(1, Ordering::SeqCst);
+            exclusive_copy(src, dst)
+        });
+        let proxy = spawn_http_metrics_server(0, move |method, path| {
+            proxy_http_with_disk_cache(
+                method,
+                path,
+                0,
+                &proxy_metrics,
+                Some(&cas_for_http),
+                &dcs,
+                Some(&clone_fn),
+            )
+        })
+        .unwrap();
+
+        // Reject path traversal / bad hex / missing params with 400.
+        assert_eq!(local_http(proxy.port(), "POST", "/internal/promote-disk-cache?sha256=../etc/passwd&size=10").unwrap().0, 400);
+        assert_eq!(local_http(proxy.port(), "POST", "/internal/promote-disk-cache?sha256=deadbeef&size=10").unwrap().0, 400);
+        assert_eq!(local_http(proxy.port(), "POST", &format!("/internal/promote-disk-cache?sha256={}&size=999", "0".repeat(64))).unwrap().0, 404);
+
+        // Wire HttpDiskCachePromoter into CasStore and read with NoopFetcher -> 0 remote fetches!
+        // Verify host proxy stages ONLY into `cas/tmp/` and CasStore is sole publisher into `blobs/` (F1).
+        let (st, cand_name) = local_http(
+            proxy.port(),
+            "POST",
+            &format!("/internal/promote-disk-cache?sha256={hex}&size={}", payload.len()),
+        )
+        .unwrap();
+        assert_eq!(st, 200);
+        let cand_name = cand_name.trim();
+        assert!(cas_root.join("tmp").join(cand_name).is_file(), "host must stage into tmp/");
+        assert!(!cas_root.join("blobs").join(&hex[0..2]).join(&hex).exists(), "F1: host must NEVER publish into blobs/!");
+        fs::remove_file(cas_root.join("tmp").join(cand_name)).unwrap();
+
+        store.set_local_promoter(Some(Arc::new(HttpDiskCachePromoter::new(proxy.port()))));
+        let mut buf = vec![0u8; payload.len()];
+        let n = store.read_slice_into(bid, 0, &mut buf, &NoopFetcher).unwrap();
+        assert_eq!(&buf[..n], payload.as_slice());
+        assert_eq!(clone_calls.load(Ordering::SeqCst), 2);
+        assert_eq!(store.disk_cache_stats(), (1, payload.len() as u64));
+        assert!(cas_root.join("blobs").join(&hex[0..2]).join(&hex).is_file());
+
+        // T3 (F1/B35): exclusive_copy must NEVER overwrite a pre-existing sentinel file.
+        let sentinel = root.join("sentinel.tmp");
+        fs::write(&sentinel, b"DO_NOT_OVERWRITE").unwrap();
+        assert_eq!(
+            exclusive_copy(&dc_blob, &sentinel).unwrap_err().kind(),
+            std::io::ErrorKind::AlreadyExists
+        );
+        assert_eq!(fs::read(&sentinel).unwrap(), b"DO_NOT_OVERWRITE");
+
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn f15_bazelrc_and_top_level_json_parsers_handle_quotes_spaces_and_comments() {
+        let rc = r#"
+# build --disk_cache=/commented/out
+build --disk_cache="/Volumes/Build Cache/bazel-disk-cache" # --disk_cache=/after/comment
+build --disk_cache='/tmp/single quoted/dc'
+build --disk_cache /tmp/two-token-dc
+build --disk_cache=
+build --disk_cache=/tmp/escaped\ path/dc
+"#;
+        assert_eq!(
+            parse_bazelrc_disk_caches(rc),
+            vec![
+                "/Volumes/Build Cache/bazel-disk-cache",
+                "/tmp/single quoted/dc",
+                "/tmp/two-token-dc",
+                "/tmp/escaped path/dc",
+            ]
+        );
+
+        let json = r#"{
+            "nested": { "disk_cache": "/wrong/nested", "metrics_port": 1111 },
+            "arr": [{ "disk_cache": "/wrong/arr" }],
+            "disk_cache": "/Users/stéf/café/日本語/\u0064\u0063/\uD83D\uDE80/escaped\"path",
+            "metrics_port": 9208,
+            "bad_float": 9108.5,
+            "bad_overflow": 70000
+        }"#;
+        assert_eq!(
+            extract_json_string_field(json, "disk_cache").as_deref(),
+            Some("/Users/stéf/café/日本語/dc/🚀/escaped\"path")
+        );
+        assert_eq!(extract_json_u16_field(json, "metrics_port"), Some(9208));
+        assert_eq!(extract_json_u16_field(json, "bad_float"), None);
+        assert_eq!(extract_json_u16_field(json, "bad_overflow"), None);
+        assert_eq!(extract_json_u16_field(r#"{"bad_prefix": 9108abc}"#, "bad_prefix"), None);
+        assert_eq!(extract_json_u16_field(r#"{"bad_leading_zero": 09108}"#, "bad_leading_zero"), None);
+        // Truncated or trailing-garbage JSON documents MUST be rejected in full (F15).
+        assert_eq!(extract_json_u16_field(r#"{"metrics_port": 9108"#, "metrics_port"), None);
+        assert_eq!(extract_json_u16_field(r#"{"metrics_port": 9108} trailing"#, "metrics_port"), None);
+        assert_eq!(extract_json_string_field(r#"{"disk_cache": "/a/b", "broken":"#, "disk_cache"), None);
+
+        // Dynamic `proxy_metrics_port` resolution honors explicit 0 (disabled) and live updates.
+        let tmp = std::env::temp_dir().join(format!("devfs-port-resolve-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("config.json"), r#"{"metrics_port": 9199}"#).unwrap();
+        assert_eq!(resolve_proxy_metrics_port(&tmp), 9199);
+        fs::write(tmp.join("proxy_metrics_port"), "0\n").unwrap();
+        assert_eq!(resolve_proxy_metrics_port(&tmp), 0);
+        fs::write(tmp.join("proxy_metrics_port"), "9288\n").unwrap();
+        assert_eq!(resolve_proxy_metrics_port(&tmp), 9288);
+
+        // Time-bounded own-candidate sweep removes abandoned `dc_<pid>_*` scratch files.
+        let cand_dir = tmp.join("tmp");
+        fs::create_dir_all(&cand_dir).unwrap();
+        let own = cand_dir.join(format!("dc_{}_999999", std::process::id()));
+        let other = cand_dir.join("dc_1_999999");
+        fs::write(&own, b"abandoned").unwrap();
+        fs::write(&other, b"other-pid").unwrap();
+        assert_eq!(sweep_stale_own_candidates_older_than(&cand_dir, Duration::ZERO), 1);
+        assert!(!own.exists());
+        assert!(other.exists());
+        fs::remove_dir_all(&tmp).unwrap();
     }
 }

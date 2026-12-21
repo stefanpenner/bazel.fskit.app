@@ -2,13 +2,15 @@
 //! All `unsafe` pointer dereferencing is quarantined strictly in this adapter crate;
 //! the `devfs` core TCB crate remains 100% `#![forbid(unsafe_code)]`.
 
-use std::ffi::{c_char, c_void, CStr};
-use std::path::PathBuf;
+use std::ffi::{c_char, c_void, CStr, CString};
+use std::path::{Path, PathBuf};
 use std::slice;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, OnceLock, RwLock, Weak};
 
-use devfs::metrics::{extension_http, spawn_http_metrics_server, ExtensionMetrics};
+use devfs::metrics::{
+    extension_http, spawn_http_metrics_server, ExtensionMetrics, HttpDiskCachePromoter,
+};
 use devfs::ros::bytestream_fetcher::{RemoteCasConfig, RemoteCasFetcher};
 use devfs::ros::{BazelRosService, RosServer};
 use devfs::tcb::cas::CasStore;
@@ -152,6 +154,47 @@ fn pid_is_alive(pid: u32) -> bool {
     std::io::Error::last_os_error().raw_os_error() != Some(3)
 }
 
+fn exclusive_copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
+    let mut reader = std::fs::File::open(src)?;
+    let mut writer = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
+    if let Err(e) = std::io::copy(&mut reader, &mut writer) {
+        drop(writer);
+        let _ = std::fs::remove_file(dst);
+        return Err(e);
+    }
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
+fn clonefile_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
+    use std::os::unix::ffi::OsStrExt;
+    unsafe extern "C" {
+        fn clonefile(src: *const c_char, dst: *const c_char, flags: u32) -> std::ffi::c_int;
+    }
+    let c_src = CString::new(src.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in src path"))?;
+    let c_dst = CString::new(dst.as_os_str().as_bytes())
+        .map_err(|_| std::io::Error::new(std::io::ErrorKind::InvalidInput, "NUL in dst path"))?;
+    // SAFETY: `c_src` and `c_dst` are valid NUL-terminated paths; APFS `clonefile` creates a CoW
+    // independent inode with 0 bytes copied and fails with EEXIST if `dst` already exists (B35).
+    let rc = unsafe { clonefile(c_src.as_ptr(), c_dst.as_ptr(), 0) };
+    if rc == 0 {
+        return Ok(());
+    }
+    let err = std::io::Error::last_os_error();
+    if err.kind() == std::io::ErrorKind::AlreadyExists {
+        return Err(err);
+    }
+    // Cross-volume / non-APFS fallback still uses O_CREAT|O_EXCL (`create_new`) so an existing
+    // temp destination can NEVER be overwritten (F1/B35).
+    exclusive_copy_file(src, dst)
+}
+
+#[cfg(not(target_os = "macos"))]
+fn clonefile_or_copy(src: &Path, dst: &Path) -> std::io::Result<()> {
+    exclusive_copy_file(src, dst)
+}
+
 /// Opens a `DevFsHandle` backed by a local CAS, REv2 `ByteStream` fetcher, and in-process Bazel ROS server.
 ///
 /// # Safety
@@ -170,9 +213,13 @@ pub unsafe extern "C" fn devfs_open_with_ros(
     out_ros_port: *mut u16,
 ) -> *mut DevFsHandle {
     let Some(cas_str) = opt_cstr(cas_root) else { return std::ptr::null_mut(); };
+    let cas_path = PathBuf::from(&cas_str);
     let mount_path = opt_cstr(mount_root).map(PathBuf::from).unwrap_or_default();
-    let Ok(cas) = CasStore::open(&cas_str).map(Arc::new) else { return std::ptr::null_mut(); };
+    let Ok(cas) = CasStore::open(&cas_path).map(Arc::new) else { return std::ptr::null_mut(); };
     cas.sweep_orphaned_scratch(pid_is_alive);
+    if ros_port != 0 {
+        cas.set_local_promoter(Some(Arc::new(HttpDiskCachePromoter::from_cas_root(cas_path.clone()))));
+    }
     let mut cfg = RemoteCasConfig {
         endpoint: opt_cstr(remote_cache_uri),
         tls_ca_path: opt_cstr(tls_ca_path).map(PathBuf::from),
@@ -185,7 +232,9 @@ pub unsafe extern "C" fn devfs_open_with_ros(
     let metrics = Arc::new(ExtensionMetrics::new());
     remote_fetcher.set_metrics(Arc::clone(&metrics));
     let core = Arc::new(FsCore::new(Arc::clone(&cas), remote_fetcher.clone(), uid, gid));
-    let svc = BazelRosService::new_with_remote(Arc::clone(&core), cas, remote_fetcher, mount_path);
+    let Ok(svc) = BazelRosService::try_new_with_remote(Arc::clone(&core), cas, remote_fetcher, mount_path) else {
+        return std::ptr::null_mut();
+    };
     svc.set_extension_metrics(Arc::clone(&metrics));
     let Ok(ros) = RosServer::start_service(&format!("127.0.0.1:{ros_port}"), svc.clone()) else {
         return std::ptr::null_mut();
@@ -232,9 +281,14 @@ pub unsafe extern "C" fn devfs_run_ros_proxy(
     ext_metrics_port: u16,
 ) -> i32 {
     let Some(mnt) = opt_cstr(mount_root) else { return 22; };
-    match devfs::ros::run_ros_vfs_proxy(
-        listen_port, upstream_port, PathBuf::from(mnt), opt_cstr(cas_root).map(PathBuf::from),
-        metrics_port, ext_metrics_port,
+    match devfs::ros::run_ros_vfs_proxy_with_clone(
+        listen_port,
+        upstream_port,
+        PathBuf::from(mnt),
+        opt_cstr(cas_root).map(PathBuf::from),
+        metrics_port,
+        ext_metrics_port,
+        Some(Arc::new(clonefile_or_copy)),
     ) {
         Ok(()) => 0,
         Err(_) => 5,
@@ -515,13 +569,13 @@ pub unsafe extern "C" fn devfs_read(
     } else {
         unsafe { slice::from_raw_parts_mut(buf, len) }
     };
-    let was_local = local_only || handle.core.is_read_local(ino);
     let t0 = handle.metrics.begin_vfs();
-    match handle.core.read_into(ino, offset, dst, local_only) {
-        Ok((n, _, a)) => {
+    match handle.core.read_into_with_source(ino, offset, dst, local_only) {
+        Ok((n, _, a, used_remote)) => {
             unsafe { *out_read = n; write_attr(out_attr, a); }
             handle.metrics.vfs_bytes_read.fetch_add(n as u64, Ordering::Relaxed);
-            if was_local { handle.metrics.cas_reads_local.fetch_add(1, Ordering::Relaxed); }
+            // Exact per-read source attribution (warm CAS, cold CAS, dirty, and local `--disk_cache` hits).
+            if !used_remote { handle.metrics.cas_reads_local.fetch_add(1, Ordering::Relaxed); }
             handle.metrics.end_vfs(9, t0, 0);
             0
         }
@@ -676,7 +730,19 @@ pub unsafe extern "C" fn devfs_record_revoke_error(h: *const DevFsHandle) {
     }
 }
 
-/// Copies the 32-byte verified SHA-256 digest of an immutable file into `out_sha256` (or returns `ENOATTR`).
+/// Records that FSKit granted writable/write-back UBC coherency on `ino` (F4/F8).
+///
+/// # Safety
+/// `h` must be null or a live handle from [`devfs_open_with_ros`].
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn devfs_mark_writable_opened(h: *const DevFsHandle, ino: u64) {
+    if !h.is_null() {
+        unsafe { &*h }.core.mark_writable_opened(ino);
+    }
+}
+
+/// Copies the 32-byte verified SHA-256 digest of an untouched immutable file into `out_sha256`
+/// (or returns `ENOATTR` for dirty/writable-opened/non-regular items, F4).
 ///
 /// # Safety
 /// `h` must be live and `out_sha256` must be valid for 32 writable bytes.
@@ -738,7 +804,7 @@ mod tests {
                     let mut nread = 0usize;
                     assert_eq!(devfs_read(h, a.ino, 0, rbuf.as_mut_ptr(), rbuf.len(), false, &mut nread, &mut a), 0);
                     assert_eq!(&rbuf[..nread], payload);
-                    // Dirty file has no immutable sha256 xattr -> ENOATTR (93).
+                    // Dirty file has no immutable sha256 xattr -> ENOATTR (93, F4).
                     let mut dig = [0u8; 32];
                     assert_eq!(devfs_get_digest_xattr(h, a.ino, dig.as_mut_ptr()), 93);
                 }

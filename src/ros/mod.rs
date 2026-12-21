@@ -18,18 +18,214 @@ use tokio::net::TcpListener;
 use tokio::sync::{oneshot, Notify, Semaphore};
 use tokio_stream::wrappers::TcpListenerStream;
 use tonic::body::BoxBody;
-use tonic::codegen::http::{Request, Response};
+use tonic::codec::{Codec, DecodeBuf, Decoder, EncodeBuf, Encoder, ProstCodec};
+use tonic::codegen::http::{Request, Response, StatusCode};
+use tonic::codegen::{Body, Bytes};
 use tonic::server::{Grpc, NamedService, UnaryService};
 use tonic::transport::Server;
-use tonic::{codec::ProstCodec, Status};
+use tonic::Status;
 
-use crate::metrics::{proxy_http, spawn_http_metrics_server, ExtensionMetrics, ProxyMetrics};
+use crate::metrics::{
+    discover_bazel_disk_caches, proxy_http_with_disk_cache, spawn_http_metrics_server,
+    sweep_stale_own_candidates, CloneOrCopyFn, ExtensionMetrics, ProxyMetrics, RpcGuard,
+};
 use crate::ros::bytestream_fetcher::RemoteCasFetcher;
 use crate::tcb::cas::{BlobId, CasStore, Fetcher};
 use crate::tcb::core::{FsCore, InodeId, NegHit, PathStat, StageFileItem, ViewId};
 
 // BatchStat can exceed tonic's default on both sides of the proxy, in either direction.
 const GRPC_MESSAGE_LIMIT: usize = 64 * 1024 * 1024;
+
+/// Zero-decode server-side request codec for `ProxyStageArtifactsSvc`: keeps the raw protobuf
+/// bytes as a single ref-counted `Bytes` without allocating 30k+ `StageArtifact` strings in the
+/// proxy, while encoding `Resp` normally via prost.
+#[derive(Clone, Default)]
+struct RawRequestCodec<Resp>(std::marker::PhantomData<Resp>);
+
+struct ProstRespEncoder<Resp>(std::marker::PhantomData<Resp>);
+impl<Resp: Message + 'static> Encoder for ProstRespEncoder<Resp> {
+    type Item = Resp;
+    type Error = Status;
+    fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+        item.encode(dst).map_err(|e| Status::internal(format!("protobuf encode error: {e}")))
+    }
+}
+
+struct RawBytesDecoder;
+impl Decoder for RawBytesDecoder {
+    type Item = Bytes;
+    type Error = Status;
+    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+        let len = prost::bytes::Buf::remaining(src);
+        let bytes = prost::bytes::Buf::copy_to_bytes(src, len);
+        Ok(Some(bytes))
+    }
+}
+
+impl<Resp: Message + 'static> Codec for RawRequestCodec<Resp> {
+    type Encode = Resp;
+    type Decode = Bytes;
+    type Encoder = ProstRespEncoder<Resp>;
+    type Decoder = RawBytesDecoder;
+    fn encoder(&mut self) -> Self::Encoder { ProstRespEncoder(std::marker::PhantomData) }
+    fn decoder(&mut self) -> Self::Decoder { RawBytesDecoder }
+}
+
+/// Extracts `string build_id = 1;` directly from wire-encoded `StageArtifactsRequest` bytes
+/// without decoding repeated `StageArtifact` entries (O(1) heap allocs).
+fn extract_proto_string_field1(mut buf: &[u8]) -> Option<String> {
+    let mut out = String::new();
+    let mut found = false;
+    while !buf.is_empty() {
+        let (tag, wire) = prost::encoding::decode_key(&mut buf).ok()?;
+        if tag == 1 && wire == prost::encoding::WireType::LengthDelimited {
+            prost::encoding::string::merge(wire, &mut out, &mut buf, Default::default()).ok()?;
+            found = true;
+        } else {
+            prost::encoding::skip_field(wire, tag, &mut buf, Default::default()).ok()?;
+        }
+    }
+    found.then_some(out)
+}
+
+/// Zero-clone replayable request codec (F13): sends pre-encoded `Bytes` directly so
+/// `__StageArtifactsInternal` can fall back to legacy `StageArtifacts` on `Code::Unimplemented`
+/// on ANY request — including after an extension rollback!
+#[derive(Clone, Default)]
+struct PreEncodedRequestCodec<Resp>(std::marker::PhantomData<Resp>);
+
+struct RawBytesEncoder;
+impl Encoder for RawBytesEncoder {
+    type Item = Bytes;
+    type Error = Status;
+    fn encode(&mut self, item: Self::Item, dst: &mut EncodeBuf<'_>) -> Result<(), Self::Error> {
+        dst.reserve(item.len());
+        prost::bytes::BufMut::put_slice(dst, &item);
+        Ok(())
+    }
+}
+
+struct ProstRespDecoder<Resp>(std::marker::PhantomData<Resp>);
+impl<Resp: Message + Default + 'static> Decoder for ProstRespDecoder<Resp> {
+    type Item = Resp;
+    type Error = Status;
+    fn decode(&mut self, src: &mut DecodeBuf<'_>) -> Result<Option<Self::Item>, Self::Error> {
+        let msg = Resp::decode(src).map_err(|e| Status::internal(format!("protobuf decode error: {e}")))?;
+        Ok(Some(msg))
+    }
+}
+
+impl<Resp: Message + Default + 'static> Codec for PreEncodedRequestCodec<Resp> {
+    type Encode = Bytes;
+    type Decode = Resp;
+    type Encoder = RawBytesEncoder;
+    type Decoder = ProstRespDecoder<Resp>;
+    fn encoder(&mut self) -> Self::Encoder { RawBytesEncoder }
+    fn decoder(&mut self) -> Self::Decoder { ProstRespDecoder(std::marker::PhantomData) }
+}
+
+/// Terminal-status-aware HTTP/2 body wrapper for zero-decode `BatchStat` passthrough (F12):
+/// requires HTTP 200, preserves initial transport errors, finalizes immediately for trailers-only
+/// ended bodies, and keeps `RpcGuard` alive until trailing `grpc-status`, error, EOF, or cancel.
+struct TrackedGrpcBody<B> {
+    inner: B,
+    guard: Option<RpcGuard>,
+    initial_err: Option<String>,
+    saw_grpc_status: bool,
+}
+
+impl<B: Body> TrackedGrpcBody<B> {
+    fn new(inner: B, guard: RpcGuard, http_status: StatusCode, initial_grpc_status: Option<&str>) -> Self {
+        let saw_grpc_status = initial_grpc_status.is_some();
+        let initial_err = if http_status != StatusCode::OK {
+            Some(format!("http-status={}", http_status.as_u16()))
+        } else if let Some(code) = initial_grpc_status
+            && code != "0"
+        {
+            Some(format!("grpc-status={code}"))
+        } else {
+            None
+        };
+        let mut this = Self { inner, guard: Some(guard), initial_err, saw_grpc_status };
+        // F12: If the upstream body is already ended (trailers-only response), finish `RpcGuard`
+        // immediately so transport skipping `poll_frame()` never records a false cancellation!
+        if this.inner.is_end_stream() {
+            let err = this.initial_err.take().or_else(|| {
+                (!this.saw_grpc_status).then(|| "missing-grpc-status".to_string())
+            });
+            this.finish_guard(err);
+        }
+        this
+    }
+
+    fn finish_guard(&mut self, err: Option<String>) {
+        if let Some(g) = self.guard.take() {
+            g.finish(err.as_deref());
+        }
+    }
+}
+
+impl<B> Body for TrackedGrpcBody<B>
+where
+    B: Body<Data = Bytes> + Unpin,
+    B::Error: std::fmt::Display,
+{
+    type Data = Bytes;
+    type Error = B::Error;
+
+    fn poll_frame(
+        mut self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+    ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        match Pin::new(&mut self.inner).poll_frame(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(Some(Ok(frame))) => {
+                if let Some(trailers) = frame.trailers_ref() {
+                    if let Some(code) = trailers.get("grpc-status").and_then(|v| v.to_str().ok()) {
+                        self.saw_grpc_status = true;
+                        // F12: Retain any initial HTTP error even if trailing grpc-status is 0.
+                        let err = self.initial_err.take().or_else(|| {
+                            (code != "0").then(|| format!("grpc-status={code}"))
+                        });
+                        self.finish_guard(err);
+                    } else if self.inner.is_end_stream() {
+                        // F12: Terminal trailers frame without `grpc-status` ends the stream now.
+                        let err = self.initial_err.take().or_else(|| {
+                            (!self.saw_grpc_status).then(|| "missing-grpc-status".to_string())
+                        });
+                        self.finish_guard(err);
+                    }
+                } else if self.inner.is_end_stream() {
+                    // F12: Final data frame transitioning `is_end_stream()` to true without trailers.
+                    let err = self.initial_err.take().or_else(|| {
+                        (!self.saw_grpc_status).then(|| "missing-grpc-status".to_string())
+                    });
+                    self.finish_guard(err);
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(e))) => {
+                self.finish_guard(Some(format!("stream-error={e}")));
+                Poll::Ready(Some(Err(e)))
+            }
+            Poll::Ready(None) => {
+                let err = self.initial_err.take().or_else(|| {
+                    (!self.saw_grpc_status).then(|| "missing-grpc-status".to_string())
+                });
+                self.finish_guard(err);
+                Poll::Ready(None)
+            }
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
+}
 
 fn grpc_server<Out, In>() -> Grpc<ProstCodec<Out, In>>
 where
@@ -308,7 +504,61 @@ pub struct BazelRosService {
     view_hard_ttl: Duration,
 }
 
-fn current_mount_epoch() -> u64 {
+static MONOTONIC_MOUNT_EPOCH: Mutex<u64> = Mutex::new(0);
+
+fn current_unix_nanos() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos().min(u64::MAX as u128) as u64)
+        .unwrap_or(1)
+}
+
+/// Allocates and durably persists a strictly increasing mount epoch under `cas_root` (F10).
+/// Never ignores read, parse, write, sync, or rename errors so extension restarts cannot reuse an epoch.
+pub fn try_allocate_mount_epoch(cas_root: &Path) -> std::io::Result<u64> {
+    let mut cur = MONOTONIC_MOUNT_EPOCH.lock().unwrap();
+    let path = cas_root.join("mount_epoch");
+    let persisted = match std::fs::read_to_string(&path) {
+        Ok(s) => s
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("invalid mount_epoch: {e}")))?,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => 0,
+        Err(e) => return Err(e),
+    };
+    let wall = current_unix_nanos();
+    let min_from_cur = cur.checked_add(1).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "in-process mount_epoch exhausted")
+    })?;
+    let min_from_persisted = persisted.checked_add(1).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "persisted mount_epoch exhausted")
+    })?;
+    let next = wall.max(min_from_cur).max(min_from_persisted);
+    let tmp = cas_root.join(format!("mount_epoch.tmp.{}.{next}", std::process::id()));
+    let write_res = (|| -> std::io::Result<()> {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new().write(true).create_new(true).open(&tmp)?;
+        writeln!(f, "{next}")?;
+        f.sync_all()?;
+        drop(f);
+        std::fs::rename(&tmp, &path)
+    })();
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(e);
+    }
+    *cur = next;
+    Ok(next)
+}
+
+fn allocate_in_memory_mount_epoch() -> u64 {
+    let mut cur = MONOTONIC_MOUNT_EPOCH.lock().unwrap();
+    let next = current_unix_nanos().max(cur.saturating_add(1));
+    *cur = next;
+    next
+}
+
+fn current_unix_secs() -> u64 {
     SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs()).unwrap_or(1)
 }
 
@@ -316,9 +566,13 @@ type RpcResult<T> = Result<T, Box<Status>>;
 
 impl BazelRosService {
     pub fn new(core: Arc<FsCore>, mount_root: PathBuf) -> Self {
+        Self::new_with_epoch(core, mount_root, allocate_in_memory_mount_epoch())
+    }
+
+    fn new_with_epoch(core: Arc<FsCore>, mount_root: PathBuf, mount_epoch: u64) -> Self {
         Self {
             core, cas: None, fetcher: None, remote_fetcher: None, mount_root,
-            mount_epoch: current_mount_epoch(),
+            mount_epoch,
             view_gen: Arc::new(AtomicU64::new(1)),
             lifecycle: Arc::new((Mutex::new(LifecycleState::default()), Condvar::new())),
             ext_metrics: Arc::new(Mutex::new(None)),
@@ -329,11 +583,33 @@ impl BazelRosService {
         }
     }
 
+    pub fn mount_epoch(&self) -> u64 {
+        self.mount_epoch
+    }
+
     pub fn with_view_eviction(mut self, max_views: usize, idle_ttl: Duration, hard_ttl: Duration) -> Self {
         self.max_views = max_views.max(1);
         self.view_idle_ttl = idle_ttl;
         self.view_hard_ttl = hard_ttl;
         self
+    }
+
+    /// Creates a `BazelRosService` with durable strictly increasing `mount_epoch` persistence (F10).
+    pub fn try_new_with_remote(
+        core: Arc<FsCore>,
+        cas: Arc<CasStore>,
+        remote_fetcher: Arc<RemoteCasFetcher>,
+        mount_root: PathBuf,
+    ) -> std::io::Result<Self> {
+        let cas_root = cas.dirty_dir().parent().ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidInput, "cas dirty_dir has no parent")
+        })?;
+        let mount_epoch = try_allocate_mount_epoch(cas_root)?;
+        let mut s = Self::new_with_epoch(core, mount_root, mount_epoch);
+        s.cas = Some(cas);
+        s.fetcher = Some(remote_fetcher.clone());
+        s.remote_fetcher = Some(remote_fetcher);
+        Ok(s)
     }
 
     pub fn new_with_remote(
@@ -342,11 +618,8 @@ impl BazelRosService {
         remote_fetcher: Arc<RemoteCasFetcher>,
         mount_root: PathBuf,
     ) -> Self {
-        let mut s = Self::new(core, mount_root);
-        s.cas = Some(cas);
-        s.fetcher = Some(remote_fetcher.clone());
-        s.remote_fetcher = Some(remote_fetcher);
-        s
+        Self::try_new_with_remote(core, cas, remote_fetcher, mount_root)
+            .expect("failed to persist monotonic mount_epoch")
     }
 
     pub fn set_extension_metrics(&self, m: Arc<ExtensionMetrics>) {
@@ -922,20 +1195,32 @@ impl BustTracker {
         self.state.lock().unwrap().out_of_order_done.len()
     }
 
+    /// Centralizes monotonic epoch transitions for both `finish_all` and `wait_for` (E49/F10):
+    /// returns `(valid, advanced)` — `valid = false` if `epoch < st.epoch`; `advanced = true` if
+    /// `epoch > st.epoch` reset prior-epoch state (callers wake obsolete waiters after unlocking!).
+    fn observe_epoch(st: &mut BustTrackerState, epoch: u64) -> (bool, bool) {
+        if epoch == 0 {
+            return (true, false);
+        }
+        if epoch < st.epoch {
+            return (false, false);
+        }
+        if epoch > st.epoch {
+            st.epoch = epoch;
+            st.contiguous_done = 0;
+            st.out_of_order_done.clear();
+            st.failed_seqs.clear();
+            return (true, true);
+        }
+        (true, false)
+    }
+
     fn finish_all(&self, epoch: u64, seqs: &[u64], ok: bool) {
         if seqs.is_empty() { return; }
         let mut st = self.state.lock().unwrap();
-        // E49: Monotonic epoch guard — a delayed worker from an older epoch MUST NOT reset a newer epoch!
-        if epoch != 0 {
-            if epoch < st.epoch {
-                return;
-            }
-            if epoch > st.epoch {
-                st.epoch = epoch;
-                st.contiguous_done = 0;
-                st.out_of_order_done.clear();
-                st.failed_seqs.clear();
-            }
+        let (valid, _) = Self::observe_epoch(&mut st, epoch);
+        if !valid {
+            return;
         }
         for &s in seqs {
             if !ok {
@@ -966,7 +1251,7 @@ impl BustTracker {
     }
 
     /// Waits ONLY until every exact causal dependency in `seqs` has completed (zero global HOL!).
-    /// Returns `true` iff all deps succeeded in this epoch; `false` on timeout, failed dep, or stale epoch (E48/E49).
+    /// Returns `true` iff all deps succeeded in this epoch; `false` on timeout, failed dep, or stale epoch (E48/E49/F10).
     pub async fn wait_for(&self, epoch: u64, seqs: &[u64]) -> bool {
         if seqs.is_empty() { return true; }
         let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
@@ -974,17 +1259,25 @@ impl BustTracker {
             let notified = self.notify.notified();
             tokio::pin!(notified);
             notified.as_mut().enable();
-            {
-                let st = self.state.lock().unwrap();
-                if epoch != 0 && st.epoch != 0 && epoch < st.epoch {
-                    return false; // E49: obsolete epoch fails explicitly rather than certifying true!
+            let (outcome, advanced) = {
+                let mut st = self.state.lock().unwrap();
+                let (valid, advanced) = Self::observe_epoch(&mut st, epoch);
+                if !valid {
+                    (Some(false), false) // E49: obsolete epoch fails explicitly rather than certifying true!
+                } else if seqs.iter().any(|s| st.failed_seqs.contains(s)) {
+                    (Some(false), advanced) // E48: failed prerequisite wakes dependent immediately!
+                } else if seqs.iter().all(|&s| s <= st.contiguous_done || st.out_of_order_done.contains(&s)) {
+                    (Some(true), advanced)
+                } else {
+                    (None, advanced)
                 }
-                if seqs.iter().any(|s| st.failed_seqs.contains(s)) {
-                    return false; // E48: failed prerequisite wakes dependent immediately!
-                }
-                if seqs.iter().all(|&s| s <= st.contiguous_done || st.out_of_order_done.contains(&s)) {
-                    return true;
-                }
+            };
+            if advanced {
+                // F10: Wake any older-epoch waiters immediately so they observe obsolescence now.
+                self.notify.notify_waiters();
+            }
+            if let Some(res) = outcome {
+                return res;
             }
             if tokio::time::timeout_at(deadline, notified).await.is_err() { return false; }
         }
@@ -1019,6 +1312,70 @@ fn load_persisted_build_views(state_path: &Path, mount_root: &Path) -> HashMap<S
 }
 
 impl RosVfsProxy {
+    /// Zero-decode HTTP/2 gRPC passthrough for read-only `BatchStat` RPCs (F12): skips prost
+    /// decode/alloc and re-encode while wrapping the response body in `TrackedGrpcBody` so
+    /// `RpcGuard` observes trailers (`grpc-status`), mid-body errors, and post-header cancellation!
+    async fn forward_raw_grpc(
+        self,
+        method_idx: usize,
+        mut req: Request<BoxBody>,
+    ) -> Result<Response<BoxBody>, std::convert::Infallible> {
+        let guard = self.metrics.start_rpc(method_idx);
+        req.headers_mut().remove(tonic::codegen::http::header::HOST);
+        let mut ch = self.upstream.clone();
+        if let Err(e) = std::future::poll_fn(|cx| tonic::codegen::Service::poll_ready(&mut ch, cx)).await {
+            let st = Status::unavailable(format!("upstream FSKit ROS unavailable: {e}"));
+            guard.finish(Some(&format!("{:?}: {}", st.code(), st.message())));
+            return Ok(st.into_http());
+        }
+        match tonic::codegen::Service::call(&mut ch, req).await {
+            Ok(resp) => {
+                let (parts, body) = resp.into_parts();
+                let initial_grpc_status = parts
+                    .headers
+                    .get("grpc-status")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_string);
+                let tracked = TrackedGrpcBody::new(
+                    body,
+                    guard,
+                    parts.status,
+                    initial_grpc_status.as_deref(),
+                );
+                Ok(Response::from_parts(parts, tonic::body::boxed(tracked)))
+            }
+            Err(e) => {
+                let st = Status::unavailable(format!("upstream FSKit ROS call failed: {e}"));
+                guard.finish(Some(&format!("{:?}: {}", st.code(), st.message())));
+                Ok(st.into_http())
+            }
+        }
+    }
+
+    async fn forward_preencoded_unary<Resp>(
+        &self,
+        path: &'static str,
+        payload: Bytes,
+    ) -> RpcResult<Resp>
+    where
+        Resp: prost::Message + Default + 'static,
+    {
+        let mut client = grpc_client(self.upstream.clone());
+        client
+            .ready()
+            .await
+            .map_err(|e| Box::new(Status::unavailable(format!("upstream FSKit ROS unavailable: {e}"))))?;
+        let resp = client
+            .unary(
+                tonic::Request::new(payload),
+                tonic::codegen::http::uri::PathAndQuery::from_static(path),
+                PreEncodedRequestCodec::<Resp>::default(),
+            )
+            .await
+            .map_err(Box::new)?;
+        Ok(resp.into_inner())
+    }
+
     fn persist_build_views(&self, bv: &HashMap<String, (String, PathBuf)>) {
         let Some(ref path) = self.views_state_path else { return; };
         let mut buf = String::with_capacity(bv.len() * 128);
@@ -1061,20 +1418,35 @@ impl RosVfsProxy {
     }
 }
 
-fn bust_neg_entry(view_root: &Path, rel_path: &Path) -> i32 {
+/// Busts an XNU negative dentry and unconditionally proves positive visibility via `symlink_metadata` (F9).
+/// Returns `Ok(bust_errno)` ONLY when any probe created by this function was cleanly removed AND
+/// `symlink_metadata` succeeds; `Err(last_errno)` otherwise so callers never certify an absent path
+/// or a lingering uncleaned probe as complete in `BustTracker`.
+pub fn bust_neg_entry(view_root: &Path, rel_path: &Path) -> Result<i32, i32> {
     let raw = rel_path.to_string_lossy();
     let is_dir = raw.ends_with('/');
     let trimmed = raw.trim_end_matches('/');
     let full = view_root.join(trimmed);
     let rc = if is_dir {
         match std::fs::create_dir(&full) {
-            Ok(()) => { let _ = std::fs::remove_dir(&full); 0 }
+            Ok(()) => {
+                if let Err(e) = std::fs::remove_dir(&full) {
+                    return Err(e.raw_os_error().unwrap_or(-1));
+                }
+                0
+            }
             Err(e) => e.raw_os_error().unwrap_or(-1),
         }
     } else {
         // 1-syscall regular-file bust: O_CREAT|O_EXCL returning EEXIST (17) normally purges XNU's negative dentry.
         match std::fs::OpenOptions::new().write(true).create_new(true).open(&full) {
-            Ok(f) => { drop(f); let _ = std::fs::remove_file(&full); 0 }
+            Ok(f) => {
+                drop(f);
+                if let Err(e) = std::fs::remove_file(&full) {
+                    return Err(e.raw_os_error().unwrap_or(-1));
+                }
+                0
+            }
             Err(e) => e.raw_os_error().unwrap_or(-1),
         }
     };
@@ -1083,44 +1455,32 @@ fn bust_neg_entry(view_root: &Path, rel_path: &Path) -> i32 {
     // occasionally leave a stale negative dentry after rapid delete -> re-stage cycles; retry if still ENOENT.
     for _ in 0..3 {
         match std::fs::symlink_metadata(&full) {
-            Ok(_) => break,
+            Ok(_) => return Ok(rc),
             Err(e) if e.raw_os_error() == Some(2) => {
                 if let Ok(f) = std::fs::OpenOptions::new().write(true).create_new(true).open(&full) {
                     drop(f);
-                    let _ = std::fs::remove_file(&full);
-                } else if !is_dir && std::fs::create_dir(&full).is_ok() {
-                    let _ = std::fs::remove_dir(&full);
+                    if let Err(re) = std::fs::remove_file(&full) {
+                        return Err(re.raw_os_error().unwrap_or(-1));
+                    }
+                } else if !is_dir
+                    && std::fs::create_dir(&full).is_ok()
+                    && let Err(re) = std::fs::remove_dir(&full)
+                {
+                    return Err(re.raw_os_error().unwrap_or(-1));
                 }
             }
-            Err(_) => break,
+            Err(e) => return Err(e.raw_os_error().unwrap_or(-1)),
         }
     }
-    rc
+    match std::fs::symlink_metadata(&full) {
+        Ok(_) => Ok(rc),
+        Err(e) => Err(e.raw_os_error().unwrap_or(2)),
+    }
 }
 
 static LAST_SLOW_BUST_SEC: AtomicU64 = AtomicU64::new(0);
 
-macro_rules! proxy_forward_svc {
-    ($name:ident, $req:ty, $resp:ty, $idx:expr, $path:literal) => {
-        struct $name(RosVfsProxy);
-        impl UnaryService<$req> for $name {
-            type Response = $resp;
-            type Future = Pin<Box<dyn Future<Output = Result<tonic::Response<$resp>, Status>> + Send>>;
-            fn call(&mut self, request: tonic::Request<$req>) -> Self::Future {
-                let p = self.0.clone();
-                Box::pin(async move {
-                    let guard = p.metrics.start_rpc($idx);
-                    let res: RpcResult<$resp> = p.forward_unary($path, request.into_inner()).await;
-                    let err_s = res.as_ref().err().map(|e| format!("{:?}: {}", e.code(), e.message()));
-                    guard.finish(err_s.as_deref());
-                    Ok(tonic::Response::new(res.map_err(|e| *e)?))
-                })
-            }
-        }
-    };
-}
-
-proxy_forward_svc!(ProxyBatchStatSvc, BatchStatRequest, BatchStatResponse, 5, "/bazel_output_service.BazelOutputService/BatchStat");
+// `BatchStat` is forwarded zero-decode via `RosVfsProxy::forward_raw_grpc` directly in `Service::call`.
 
 struct ProxyCleanSvc(RosVfsProxy);
 impl UnaryService<CleanRequest> for ProxyCleanSvc {
@@ -1179,32 +1539,33 @@ impl UnaryService<StartBuildRequest> for ProxyStartBuildSvc {
 }
 
 struct ProxyStageArtifactsSvc(RosVfsProxy);
-impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
+impl UnaryService<Bytes> for ProxyStageArtifactsSvc {
     type Response = StageArtifactsResponse;
     type Future = Pin<Box<dyn Future<Output = Result<tonic::Response<Self::Response>, Status>> + Send>>;
-    fn call(&mut self, request: tonic::Request<StageArtifactsRequest>) -> Self::Future {
+    fn call(&mut self, request: tonic::Request<Bytes>) -> Self::Future {
         let p = self.0.clone();
         Box::pin(async move {
             let guard = p.metrics.start_rpc(2);
-            let req = request.into_inner();
-            // E41: Capture owned view_root BEFORE forwarding so concurrent FinalizeBuild cannot
-            // erase the mapping out from under the detached bust task!
-            let captured_vr = p.build_views.lock().unwrap().get(&req.build_id).map(|(_, vr)| vr.clone());
+            let encoded = request.into_inner();
+            // E41: Extract `build_id` directly from raw wire bytes (zero `StageArtifact` decoding
+            // or re-encoding in the proxy!) and capture owned view_root BEFORE forwarding.
+            let captured_vr = extract_proto_string_field1(&encoded)
+                .and_then(|bid| p.build_views.lock().unwrap().get(&bid).map(|(_, vr)| vr.clone()));
 
             // Detached task guarantees assigned bust sequences always reach a terminal Ok/Failed outcome
             // even if the client cancels, preventing hung dependents or unbounded out_of_order_done.
             let p_task = p.clone();
             let task = tokio::spawn(async move {
+                // F13: Forward ref-counted raw request `Bytes` directly (zero decode, zero re-encode,
+                // zero deep-clone) so rolling downgrade to legacy `StageArtifacts` ALWAYS works!
                 let internal: StageArtifactsInternalResponse = match p_task
-                    .forward_unary(STAGE_INTERNAL_PATH, req.clone())
+                    .forward_preencoded_unary(STAGE_INTERNAL_PATH, encoded.clone())
                     .await
                 {
                     Ok(v) => v,
                     Err(e) if e.code() == tonic::Code::Unimplemented => {
-                        // Zero-downtime rolling upgrade fallback when host proxy restarts ahead of an older
-                        // mounted BazelFSExtension that does not yet serve __StageArtifactsInternal.
                         let resp: StageArtifactsResponse = p_task
-                            .forward_unary("/bazel_output_service.BazelOutputService/StageArtifacts", req)
+                            .forward_preencoded_unary("/bazel_output_service.BazelOutputService/StageArtifacts", encoded)
                             .await?;
                         return Ok::<_, Box<Status>>((resp, 0u64, Vec::new()));
                     }
@@ -1243,25 +1604,28 @@ impl UnaryService<StageArtifactsRequest> for ProxyStageArtifactsSvc {
                                 let join_res = tokio::task::spawn_blocking(move || {
                                     let inflight = metrics.inflight_neg_busts.fetch_add(1, Ordering::Relaxed) + 1;
                                     let tb = std::time::Instant::now();
-                                    let err_no = bust_neg_entry(&vr, &rel_path);
+                                    let bust_res = bust_neg_entry(&vr, &rel_path);
                                     let elapsed = tb.elapsed();
                                     metrics.neg_bust_latency.observe(elapsed);
                                     metrics.neg_bust_paths_total.fetch_add(1, Ordering::Relaxed);
                                     metrics.inflight_neg_busts.fetch_sub(1, Ordering::Relaxed);
                                     if elapsed.as_millis() >= 100 {
-                                        let now_sec = current_mount_epoch();
+                                        let now_sec = current_unix_secs();
                                         let prev = LAST_SLOW_BUST_SEC.load(Ordering::Relaxed);
                                         if now_sec >= prev + 5
                                             && LAST_SLOW_BUST_SEC.compare_exchange(prev, now_sec, Ordering::Relaxed, Ordering::Relaxed).is_ok()
                                         {
+                                            let err_no = match bust_res { Ok(rc) | Err(rc) => rc };
                                             eprintln!(
-                                                "bazel.fskit: slow neg-bust {}ms errno={} inflight={} path={}",
-                                                elapsed.as_millis(), err_no, inflight, rel_path.display()
+                                                "bazel.fskit: slow neg-bust {}ms errno={} ok={} inflight={} path={}",
+                                                elapsed.as_millis(), err_no, bust_res.is_ok(), inflight, rel_path.display()
                                             );
                                         }
                                     }
+                                    bust_res
                                 }).await;
-                                if join_res.is_ok() {
+                                // F9: Mark sequence complete ONLY when positive XNU visibility was verified!
+                                if matches!(join_res, Ok(Ok(_))) {
                                     bt.complete_all(epoch, &[seq]);
                                     true
                                 } else {
@@ -1363,10 +1727,15 @@ impl tonic::codegen::Service<Request<BoxBody>> for RosVfsProxy {
         match req.uri().path() {
             "/bazel_output_service.BazelOutputService/Clean" => Box::pin(async move { Ok(grpc_server().unary(ProxyCleanSvc(svc), req).await) }),
             "/bazel_output_service.BazelOutputService/StartBuild" => Box::pin(async move { Ok(grpc_server().unary(ProxyStartBuildSvc(svc), req).await) }),
-            "/bazel_output_service.BazelOutputService/StageArtifacts" => Box::pin(async move { Ok(grpc_server().unary(ProxyStageArtifactsSvc(svc), req).await) }),
+            "/bazel_output_service.BazelOutputService/StageArtifacts" => Box::pin(async move {
+                let mut srv = Grpc::new(RawRequestCodec::<StageArtifactsResponse>::default())
+                    .max_decoding_message_size(GRPC_MESSAGE_LIMIT)
+                    .max_encoding_message_size(GRPC_MESSAGE_LIMIT);
+                Ok(srv.unary(ProxyStageArtifactsSvc(svc), req).await)
+            }),
             "/bazel_output_service.BazelOutputService/FinalizeArtifacts" => Box::pin(async move { Ok(grpc_server().unary(ProxyFinalizeArtifactsSvc(svc), req).await) }),
             "/bazel_output_service.BazelOutputService/FinalizeBuild" => Box::pin(async move { Ok(grpc_server().unary(ProxyFinalizeBuildSvc(svc), req).await) }),
-            "/bazel_output_service.BazelOutputService/BatchStat" => Box::pin(async move { Ok(grpc_server().unary(ProxyBatchStatSvc(svc), req).await) }),
+            "/bazel_output_service.BazelOutputService/BatchStat" => Box::pin(svc.forward_raw_grpc(5, req)),
             _ => Box::pin(async move { Ok(Status::unimplemented("unknown BazelOutputService method").into_http()) }),
         }
     }
@@ -1437,16 +1806,72 @@ pub fn run_ros_vfs_proxy(
     metrics_port: u16,
     ext_metrics_port: u16,
 ) -> std::io::Result<()> {
+    run_ros_vfs_proxy_with_clone(
+        listen_port,
+        upstream_port,
+        mount_root,
+        cas_root,
+        metrics_port,
+        ext_metrics_port,
+        None,
+    )
+}
+
+/// Same as [`run_ros_vfs_proxy`], additionally wiring an optional fast APFS `clonefile()` callback
+/// for `/internal/promote-disk-cache` promotion from local Bazel `--disk_cache/cas/`.
+pub fn run_ros_vfs_proxy_with_clone(
+    listen_port: u16,
+    upstream_port: u16,
+    mount_root: PathBuf,
+    cas_root: Option<PathBuf>,
+    metrics_port: u16,
+    ext_metrics_port: u16,
+    clone_fn: Option<CloneOrCopyFn>,
+) -> std::io::Result<()> {
     let metrics = Arc::new(ProxyMetrics::new());
+    // F15: Always persist the effective host metrics port (including 0 = disabled) into
+    // `<cas_root>/proxy_metrics_port` so the sandboxed extension matches CLI `--metrics-port`
+    // and never retains a stale port file when metrics are disabled.
+    if let Some(cr) = cas_root.as_deref() {
+        let tmp = cr.join(format!("proxy_metrics_port.tmp.{}", std::process::id()));
+        if std::fs::write(&tmp, format!("{metrics_port}\n")).is_ok() {
+            let _ = std::fs::rename(&tmp, cr.join("proxy_metrics_port"));
+        }
+    }
     if metrics_port != 0 {
         let m_clone = Arc::clone(&metrics);
         let cas_clone = cas_root.clone();
+        let disk_caches = discover_bazel_disk_caches(cas_root.as_deref());
+        if !disk_caches.is_empty() {
+            eprintln!("bazel.fskit: local Bazel --disk_cache fallback enabled: {disk_caches:?}");
+        }
         let _ = spawn_http_metrics_server(metrics_port, move |method, path| {
-            proxy_http(method, path, ext_metrics_port, &m_clone, cas_clone.as_deref())
+            proxy_http_with_disk_cache(
+                method,
+                path,
+                ext_metrics_port,
+                &m_clone,
+                cas_clone.as_deref(),
+                &disk_caches,
+                clone_fn.as_ref(),
+            )
         });
     }
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build()?;
     rt.block_on(async move {
+        // F1: Periodically sweep abandoned `dc_<my_pid>_*` candidates older than 60s so scratch
+        // files are time-bounded even with zero subsequent promotion requests.
+        if let Some(tmp_dir) = cas_root.as_ref().map(|c| c.join("tmp")) {
+            tokio::spawn(async move {
+                let mut tick = tokio::time::interval(Duration::from_secs(60));
+                tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+                loop {
+                    tick.tick().await;
+                    let dir = tmp_dir.clone();
+                    let _ = tokio::task::spawn_blocking(move || sweep_stale_own_candidates(&dir)).await;
+                }
+            });
+        }
         let ep = tonic::transport::Endpoint::from_shared(format!("http://127.0.0.1:{upstream_port}"))
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidInput, e))?
             .tcp_nodelay(true);
@@ -1476,4 +1901,131 @@ pub fn run_ros_vfs_proxy(
             .await
             .map_err(std::io::Error::other)
     })
+}
+
+#[cfg(test)]
+mod tracked_body_tests {
+    use super::*;
+    use std::collections::VecDeque;
+
+    struct ScriptBody {
+        frames: VecDeque<Result<http_body::Frame<Bytes>, &'static str>>,
+        ended_on_start: bool,
+    }
+    impl Body for ScriptBody {
+        type Data = Bytes;
+        type Error = &'static str;
+        fn poll_frame(
+            mut self: Pin<&mut Self>,
+            _cx: &mut Context<'_>,
+        ) -> Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+            Poll::Ready(self.frames.pop_front())
+        }
+        fn is_end_stream(&self) -> bool {
+            self.ended_on_start && self.frames.is_empty()
+        }
+    }
+
+    fn drain_body<B: Body<Data = Bytes> + Unpin>(mut body: B)
+    where
+        B::Error: std::fmt::Display,
+    {
+        let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+        rt.block_on(async {
+            while std::future::poll_fn(|cx| Pin::new(&mut body).poll_frame(cx))
+                .await
+                .is_some()
+            {}
+        });
+    }
+
+    #[test]
+    fn f12_tracked_grpc_body_handles_trailers_only_http_errors_trailing_errors_and_cancel() {
+        let m = Arc::new(ProxyMetrics::new());
+
+        // 1. Trailers-only already-ended error (HTTP 200 + grpc-status: 9) must finalize in `new()`
+        // and NOT count as cancellation even if transport skips `poll_frame()`!
+        {
+            let b = TrackedGrpcBody::new(
+                ScriptBody { frames: VecDeque::new(), ended_on_start: true },
+                m.start_rpc(5),
+                StatusCode::OK,
+                Some("9"),
+            );
+            drop(b);
+        }
+        let p = m.render_prometheus(None);
+        assert!(p.contains("bazelfs_ros_errors_total{method=\"BatchStat\"} 1"), "{p}");
+        assert!(p.contains("bazelfs_ros_cancelled_total 0"), "{p}");
+        assert!(p.contains("bazelfs_inflight_ros_rpcs 0"), "{p}");
+
+        // 2. Trailing `grpc-status: 13` after HTTP 200 data frame records error (not success).
+        let mut trailers_err = tonic::codegen::http::HeaderMap::new();
+        trailers_err.insert("grpc-status", "13".parse().unwrap());
+        let mut frames = VecDeque::new();
+        frames.push_back(Ok(http_body::Frame::data(Bytes::from_static(b"payload"))));
+        frames.push_back(Ok(http_body::Frame::trailers(trailers_err)));
+        drain_body(TrackedGrpcBody::new(
+            ScriptBody { frames, ended_on_start: false },
+            m.start_rpc(5),
+            StatusCode::OK,
+            None,
+        ));
+        let p = m.render_prometheus(None);
+        assert!(p.contains("bazelfs_ros_errors_total{method=\"BatchStat\"} 2"), "{p}");
+
+        // 3. HTTP 500 with `grpc-status: 0` must STILL record an error (never masked by grpc-status 0).
+        let mut trailers_ok = tonic::codegen::http::HeaderMap::new();
+        trailers_ok.insert("grpc-status", "0".parse().unwrap());
+        let mut frames2 = VecDeque::new();
+        frames2.push_back(Ok(http_body::Frame::trailers(trailers_ok)));
+        drain_body(TrackedGrpcBody::new(
+            ScriptBody { frames: frames2, ended_on_start: false },
+            m.start_rpc(5),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Some("0"),
+        ));
+        let p = m.render_prometheus(None);
+        assert!(p.contains("bazelfs_ros_errors_total{method=\"BatchStat\"} 3"), "{p}");
+
+        // 4. Final data frame transitioning `is_end_stream()` to true without trailers MUST record
+        // `missing-grpc-status` error (not cancellation) even if the consumer stops polling!
+        {
+            let mut frames_end = VecDeque::new();
+            frames_end.push_back(Ok(http_body::Frame::data(Bytes::from_static(b"only-data"))));
+            let mut b = TrackedGrpcBody::new(
+                ScriptBody { frames: frames_end, ended_on_start: true },
+                m.start_rpc(5),
+                StatusCode::OK,
+                None,
+            );
+            // `ended_on_start: true` with non-empty frames means `is_end_stream()` is false BEFORE
+            // polling the single frame, and becomes true immediately AFTER popping it!
+            assert!(!b.is_end_stream());
+            let rt = tokio::runtime::Builder::new_current_thread().build().unwrap();
+            let f = rt.block_on(std::future::poll_fn(|cx| Pin::new(&mut b).poll_frame(cx)));
+            assert!(f.is_some());
+            assert!(b.is_end_stream());
+            drop(b);
+        }
+        let p = m.render_prometheus(None);
+        assert!(p.contains("bazelfs_ros_errors_total{method=\"BatchStat\"} 4"), "{p}");
+        assert!(p.contains("bazelfs_ros_cancelled_total 0"), "{p}");
+
+        // 5. Mid-body drop before trailers records cancellation and clears inflight.
+        {
+            let mut frames3 = VecDeque::new();
+            frames3.push_back(Ok(http_body::Frame::data(Bytes::from_static(b"partial"))));
+            let b = TrackedGrpcBody::new(
+                ScriptBody { frames: frames3, ended_on_start: false },
+                m.start_rpc(5),
+                StatusCode::OK,
+                None,
+            );
+            drop(b);
+        }
+        let p = m.render_prometheus(None);
+        assert!(p.contains("bazelfs_ros_cancelled_total 1"), "{p}");
+        assert!(p.contains("bazelfs_inflight_ros_rpcs 0"), "{p}");
+    }
 }

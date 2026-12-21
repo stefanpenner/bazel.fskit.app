@@ -1,10 +1,9 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::fs::{self, File, OpenOptions};
-use std::io::Write;
 use std::ops::Bound;
 use std::os::unix::fs::FileExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, RwLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -95,11 +94,20 @@ fn env_neg_entries_cap() -> usize {
         .unwrap_or(NEG_ENTRIES_CAP)
 }
 
+const DIRTY_FD_CACHE_CAP: usize = 16; // Bounded dirty-file FD cache (B37: never leaks FDs).
+
+#[derive(Default)]
+struct DirtyFdCache {
+    order: VecDeque<PathBuf>,
+    map: HashMap<PathBuf, Arc<File>>,
+}
+
 #[derive(Default)]
 struct DirtyBudget {
     mem_bytes: AtomicU64,
     disk_files: AtomicU64,
     spills: AtomicU64,
+    fd_cache: Mutex<DirtyFdCache>,
 }
 
 impl DirtyBudget {
@@ -111,10 +119,47 @@ impl DirtyBudget {
         }
     }
     fn mem_bytes(&self) -> u64 { self.mem_bytes.load(Ordering::Relaxed) }
+
+    fn open_disk_rw(&self, path: &Path) -> Result<Arc<File>, FsError> {
+        {
+            let cache = self.fd_cache.lock().unwrap();
+            if let Some(f) = cache.map.get(path) {
+                return Ok(Arc::clone(f));
+            }
+        }
+        let opened = Arc::new(
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(path)
+                .map_err(io_err)?,
+        );
+        let mut cache = self.fd_cache.lock().unwrap();
+        if let Some(existing) = cache.map.get(path) {
+            // F11: Deduplicate concurrent misses by returning the winning descriptor and dropping ours.
+            return Ok(Arc::clone(existing));
+        }
+        if cache.order.len() >= DIRTY_FD_CACHE_CAP
+            && let Some(evict) = cache.order.pop_front()
+        {
+            cache.map.remove(&evict);
+        }
+        let key = path.to_path_buf();
+        cache.order.push_back(key.clone());
+        cache.map.insert(key, Arc::clone(&opened));
+        Ok(opened)
+    }
+
+    fn evict_fd(&self, path: &Path) {
+        let mut cache = self.fd_cache.lock().unwrap();
+        if cache.map.remove(path).is_some() {
+            cache.order.retain(|p| p != path);
+        }
+    }
 }
 
 /// Private writable storage for a Dirty inode:
-/// - `Mem`: zero APFS syscalls for small ephemeral files (<=256 KiB) within global 256 MiB cap
+/// - `Mem`: zero APFS syscalls for small ephemeral files (<=1 MiB) within global cap
 /// - `Disk`: on-demand APFS backing for large/sparse files or when global RAM budget is full (B08, B36, B37)
 enum DirtyStore {
     Mem(Mutex<Vec<u8>>),
@@ -129,14 +174,22 @@ struct Backing {
 
 impl Backing {
     fn new_mem(budget: Arc<DirtyBudget>) -> Self {
-        Self { store: DirtyStore::Mem(Mutex::new(Vec::new())), budget, tracked_mem: AtomicU64::new(0) }
+        Self {
+            store: DirtyStore::Mem(Mutex::new(Vec::new())),
+            budget,
+            tracked_mem: AtomicU64::new(0),
+        }
     }
 
     fn new_disk(dir: &Path, id: u64, budget: Arc<DirtyBudget>) -> Result<Self, FsError> {
         let path = dir.join(format!("d_{}_{id}", std::process::id()));
-        OpenOptions::new().write(true).create_new(true).open(&path).map_err(io_err)?;
+        OpenOptions::new().read(true).write(true).create_new(true).open(&path).map_err(io_err)?;
         budget.disk_files.fetch_add(1, Ordering::Relaxed);
-        Ok(Self { store: DirtyStore::Disk(path), budget, tracked_mem: AtomicU64::new(0) })
+        Ok(Self {
+            store: DirtyStore::Disk(path),
+            budget,
+            tracked_mem: AtomicU64::new(0),
+        })
     }
 
     fn update_tracked_mem(&self, new_len: u64) {
@@ -154,8 +207,15 @@ impl Backing {
                 Ok(())
             }
             DirtyStore::Disk(path) => {
-                let mut f = OpenOptions::new().write(true).truncate(true).open(path).map_err(io_err)?;
-                f.write_all(data).map_err(io_err)
+                let f = self.budget.open_disk_rw(path)?;
+                f.set_len(0).map_err(io_err)?;
+                let mut done = 0usize;
+                while done < data.len() {
+                    let n = f.write_at(&data[done..], done as u64).map_err(io_err)?;
+                    if n == 0 { return Err(FsError::Io("short write on backing".into())); }
+                    done += n;
+                }
+                Ok(())
             }
         }
     }
@@ -172,7 +232,7 @@ impl Backing {
                 Ok(data.len())
             }
             DirtyStore::Disk(path) => {
-                let f = OpenOptions::new().write(true).open(path).map_err(io_err)?;
+                let f = self.budget.open_disk_rw(path)?;
                 let mut done = 0usize;
                 while done < data.len() {
                     let n = f.write_at(&data[done..], offset + done as u64).map_err(io_err)?;
@@ -204,7 +264,7 @@ impl Backing {
                 Ok(want)
             }
             DirtyStore::Disk(path) => {
-                let f = File::open(path).map_err(io_err)?;
+                let f = self.budget.open_disk_rw(path)?;
                 let mut done = 0usize;
                 while done < want {
                     let n = f.read_at(&mut out[done..], offset + done as u64).map_err(io_err)?;
@@ -227,7 +287,7 @@ impl Backing {
                 Ok(())
             }
             DirtyStore::Disk(path) => {
-                OpenOptions::new().write(true).open(path).map_err(io_err)?.set_len(new_size).map_err(io_err)
+                self.budget.open_disk_rw(path)?.set_len(new_size).map_err(io_err)
             }
         }
     }
@@ -247,6 +307,7 @@ impl Drop for Backing {
         match &self.store {
             DirtyStore::Mem(_) => self.update_tracked_mem(0),
             DirtyStore::Disk(path) => {
+                self.budget.evict_fd(path);
                 let _ = fs::remove_file(path);
                 self.budget.disk_files.fetch_sub(1, Ordering::Relaxed);
             }
@@ -311,6 +372,9 @@ struct Inode {
     /// M1 (E2-E4): Counted FSKit item/publication ownership reservations.
     /// Incremented under `state.read()`/`write()` only on `*_published` FSKit entrypoints; decremented via `release_owner`.
     kernel_owners: AtomicU64,
+    /// F4/F8: Set once FSKit grants writable/write-back UBC coherency (or on CoW write). Disables
+    /// immutable digest advertisement and idempotent re-stage reuse so unflushed UBC pages can never leak!
+    writable_opened: AtomicBool,
     kind: InodeKind,
 }
 
@@ -320,7 +384,7 @@ impl Inode {
         Self {
             ino, parent_ino: ROOT_INO, view_id, mode: mode & 0o777, nlink, uid, gid,
             atime: now, mtime: now, ctime: now, rev: 1, bust_seq: 0,
-            kernel_owners: AtomicU64::new(0), kind,
+            kernel_owners: AtomicU64::new(0), writable_opened: AtomicBool::new(false), kind,
         }
     }
     fn attr(&self) -> Attr {
@@ -363,6 +427,11 @@ enum RemoveKind {
     NonDir,
     EmptyDir,
     Any,
+}
+
+enum StageLeaf {
+    File { blob: BlobId, mode: u32 },
+    Symlink { target: Vec<u8> },
 }
 
 impl State {
@@ -457,6 +526,8 @@ pub struct CoreSnapshot {
     pub cas_verified_blobs: usize,
     pub cas_evicted_blobs: u64,
     pub cas_evicted_bytes: u64,
+    pub cas_disk_cache_hits: u64,
+    pub cas_disk_cache_bytes: u64,
     pub cas_max_disk_bytes: u64,
     pub dirty_mem_bytes: u64,
     pub dirty_mem_cap_bytes: u64,
@@ -605,12 +676,18 @@ impl FsCore {
 
     pub fn root_ino(&self) -> InodeId { ROOT_INO }
 
+    /// Exact number of descriptors currently retained in the bounded `DirtyFdCache` (B37/F11).
+    pub fn dirty_fd_cache_len(&self) -> usize {
+        self.dirty_budget.fd_cache.lock().unwrap().map.len()
+    }
+
     pub(crate) fn cas(&self) -> &CasStore { &self.cas }
 
     pub fn telemetry_snapshot(&self) -> CoreSnapshot {
         let st = self.state.read().unwrap();
         let neg = self.neg_entries.lock().unwrap();
         let (cas_evicted_blobs, cas_evicted_bytes) = self.cas.evicted_stats();
+        let (cas_disk_cache_hits, cas_disk_cache_bytes) = self.cas.disk_cache_stats();
         CoreSnapshot {
             active_views: st.views.values().filter(|v| !v.retired).count(),
             inodes_total: st.inodes.len(),
@@ -620,6 +697,8 @@ impl FsCore {
             cas_verified_blobs: self.cas.verified_count(),
             cas_evicted_blobs,
             cas_evicted_bytes,
+            cas_disk_cache_hits,
+            cas_disk_cache_bytes,
             cas_max_disk_bytes: self.cas.max_disk_bytes(),
             dirty_mem_bytes: self.dirty_budget.mem_bytes(),
             dirty_mem_cap_bytes: self.dirty_mem_limit,
@@ -740,19 +819,12 @@ impl FsCore {
     pub fn stage_file_tracked(&self, view_id: ViewId, rel_path: &[u8], blob: BlobId, executable: bool) -> Result<StageOutcome, FsError> {
         if blob.size > MAX_FILE_SIZE { return Err(FsError::InvalidInput); }
         let mode = if executable { 0o755 } else { 0o644 };
-        self.stage_entry(view_id, rel_path, |ino, vid, now, uid, gid| {
-            Inode::new(ino, vid, mode, 1, uid, gid, now, InodeKind::File {
-                state: FileState::Immutable(blob),
-                write_lock: None,
-            })
-        })
+        self.stage_entry(view_id, rel_path, StageLeaf::File { blob, mode })
     }
 
     pub fn stage_symlink_tracked(&self, view_id: ViewId, rel_path: &[u8], target: Vec<u8>) -> Result<StageOutcome, FsError> {
         if target.is_empty() || target.contains(&0) { return Err(FsError::InvalidInput); }
-        self.stage_entry(view_id, rel_path, |ino, vid, now, uid, gid| {
-            Inode::new(ino, vid, 0o777, 1, uid, gid, now, InodeKind::Symlink { target })
-        })
+        self.stage_entry(view_id, rel_path, StageLeaf::Symlink { target })
     }
 
     pub fn stage_dir_tracked(&self, view_id: ViewId, rel_path: &[u8]) -> Result<StageOutcome, FsError> {
@@ -851,7 +923,7 @@ impl FsCore {
         now: TimeSpec,
         uid: u32,
         gid: u32,
-        build: impl FnOnce(InodeId, ViewId, TimeSpec, u32, u32) -> Inode,
+        proposed: StageLeaf,
         neg_hits: &mut Vec<NegHit>,
         wait_seqs: &mut Vec<u64>,
     ) -> Result<(InodeId, Option<InodeId>, Option<Inode>), FsError> {
@@ -861,6 +933,34 @@ impl FsCore {
         };
         let mut leaf_deps = Vec::new();
         if parent_bust_seq != 0 { leaf_deps.push(parent_bust_seq); }
+
+        // Idempotent re-stage fast path (F8): keep the existing inode untouched iff it is already
+        // an identical Immutable file (same BlobId & mode, NEVER opened writable in XNU UBC) or
+        // identical symlink, preserving any existing causal wait_seq with 0 detach/revoke/bust.
+        if let Some(ex_ino) = existing {
+            let ex = st.require_live(ex_ino)?;
+            let identical = match (&ex.kind, &proposed) {
+                (
+                    InodeKind::File { state: FileState::Immutable(ex_blob), .. },
+                    StageLeaf::File { blob, mode },
+                ) => {
+                    *ex_blob == *blob
+                        && ex.mode == (*mode & 0o777)
+                        && !ex.writable_opened.load(Ordering::Acquire)
+                }
+                (InodeKind::Symlink { target: ex_t }, StageLeaf::Symlink { target }) => {
+                    ex_t.as_slice() == target.as_slice()
+                }
+                _ => false,
+            };
+            if identical {
+                if ex.bust_seq != 0 {
+                    wait_seqs.push(ex.bust_seq);
+                }
+                return Ok((ex_ino, None, None));
+            }
+        }
+
         // E9: Capture displaced inode ID independently of whether detach retains or destroys it.
         let (replaced_ino, dropped_node) = if let Some(ex_ino) = existing {
             let ex = st.require_live(ex_ino)?;
@@ -876,7 +976,16 @@ impl FsCore {
             (None, None)
         };
         let fino = st.alloc_ino();
-        let mut node = build(fino, view_id, now, uid, gid);
+        let mut node = match proposed {
+            StageLeaf::File { blob, mode } => Inode::new(
+                fino, view_id, mode, 1, uid, gid, now,
+                InodeKind::File { state: FileState::Immutable(blob), write_lock: None },
+            ),
+            StageLeaf::Symlink { target } => Inode::new(
+                fino, view_id, 0o777, 1, uid, gid, now,
+                InodeKind::Symlink { target },
+            ),
+        };
         // C17: consume negative entry once (attach_child receives neg=None).
         if neg.remove(parent, leaf) || replaced_ino.is_some() {
             let seq = st.alloc_bust_seq();
@@ -891,7 +1000,7 @@ impl FsCore {
         &self,
         view_id: ViewId,
         rel_path: &[u8],
-        build: impl FnOnce(InodeId, ViewId, TimeSpec, u32, u32) -> Inode,
+        proposed: StageLeaf,
     ) -> Result<StageOutcome, FsError> {
         let comps = split_rel_path(rel_path)?;
         let (outcome, dropped) = {
@@ -914,7 +1023,7 @@ impl FsCore {
             cur_rel.extend_from_slice(leaf);
             let (fino, replaced_ino, dropped_node) = Self::stage_leaf_locked(
                 &mut st, &mut neg, view_id, cur, cur_bust_seq, leaf, cur_rel,
-                now, self.uid, self.gid, build, &mut neg_hits, &mut wait_seqs,
+                now, self.uid, self.gid, proposed, &mut neg_hits, &mut wait_seqs,
             )?;
             (StageOutcome { ino: fino, replaced_ino, neg_hits, wait_seqs }, dropped_node)
         };
@@ -1031,10 +1140,7 @@ impl FsCore {
                     match Self::stage_leaf_locked(
                         &mut st, &mut neg, view_id, parent_ino, parent_bust_seq, leaf, full_rel,
                         now, self.uid, self.gid,
-                        |ino, vid, ts, uid, gid| Inode::new(ino, vid, mode, 1, uid, gid, ts, InodeKind::File {
-                            state: FileState::Immutable(blob),
-                            write_lock: None,
-                        }),
+                        StageLeaf::File { blob, mode },
                         &mut neg_hits, &mut local_waits,
                     ) {
                         Ok((_, repl, dropped)) => {
@@ -1088,7 +1194,10 @@ impl FsCore {
         Ok(Some(match &node.kind {
             InodeKind::Dir(_) => PathStat::Dir,
             InodeKind::Symlink { target } => PathStat::Symlink { target: target.clone() },
-            InodeKind::File { state: FileState::Immutable(b), .. } => PathStat::File { blob: Some(*b), size: b.size },
+            InodeKind::File { state: FileState::Immutable(b), .. } => PathStat::File {
+                blob: (!node.writable_opened.load(Ordering::Acquire)).then_some(*b),
+                size: b.size,
+            },
             InodeKind::File { state: FileState::Dirty { size, .. }, .. } => PathStat::File { blob: None, size: *size },
         }))
     }
@@ -1111,10 +1220,24 @@ impl FsCore {
         blob.is_none_or(|b| self.cas.is_verified_in_mem(b))
     }
 
-    /// Returns verified CAS `BlobId` for `Immutable` files (O(1), zero reads) for `devfs.sha256` xattr.
+    /// Records that FSKit granted writable/write-back UBC coherency on `ino` (F4/F8).
+    /// Suppresses immutable digest xattr and idempotent re-stage reuse so unflushed UBC pages never leak.
+    pub fn mark_writable_opened(&self, ino: InodeId) {
+        let st = self.state.read().unwrap();
+        if let Ok(n) = st.require_live(ino) {
+            n.writable_opened.store(true, Ordering::Release);
+        }
+    }
+
+    /// Returns verified CAS `BlobId` for untouched `Immutable` files (O(1), zero reads) for `devfs.sha256` xattr.
+    /// Returns `None` once an inode has been exposed to writable UBC coherency (F4).
     pub fn immutable_blob_id(&self, ino: InodeId) -> Result<Option<BlobId>, FsError> {
         let st = self.state.read().unwrap();
-        match &st.require_live(ino)?.kind {
+        let n = st.require_live(ino)?;
+        if n.writable_opened.load(Ordering::Acquire) {
+            return Ok(None);
+        }
+        match &n.kind {
             InodeKind::File { state: FileState::Immutable(b), .. } => Ok(Some(*b)),
             _ => Ok(None),
         }
@@ -1211,13 +1334,13 @@ impl FsCore {
         offset: u64,
         dst: &mut [u8],
         local_only: bool,
-    ) -> Result<(usize, bool, Attr), FsError> {
-        let n = match snap {
-            FileState::Immutable(blob) if local_only => self.cas.read_slice_local_into(blob, offset, dst)?,
-            FileState::Immutable(blob) => self.cas.read_slice_into(blob, offset, dst, self.fetcher.as_ref())?,
-            FileState::Dirty { backing, size } => backing.pread_into(offset, dst, size)?,
+    ) -> Result<(usize, bool, Attr, bool), FsError> {
+        let (n, used_remote) = match snap {
+            FileState::Immutable(blob) if local_only => (self.cas.read_slice_local_into(blob, offset, dst)?, false),
+            FileState::Immutable(blob) => self.cas.read_slice_into_with_source(blob, offset, dst, self.fetcher.as_ref())?,
+            FileState::Dirty { backing, size } => (backing.pread_into(offset, dst, size)?, false),
         };
-        Ok((n, offset.saturating_add(n as u64) >= attr.size, attr))
+        Ok((n, offset.saturating_add(n as u64) >= attr.size, attr, used_remote))
     }
 
     /// Direct bounded read into caller buffer `dst` (M3/E25-E29).
@@ -1228,6 +1351,18 @@ impl FsCore {
         dst: &mut [u8],
         local_only: bool,
     ) -> Result<(usize, bool, Attr), FsError> {
+        let (n, eof, attr, _) = self.read_into_with_source(ino, offset, dst, local_only)?;
+        Ok((n, eof, attr))
+    }
+
+    /// Like `read_into`, also returning `used_remote` (`true` iff the remote `Fetcher` ran).
+    pub fn read_into_with_source(
+        &self,
+        ino: InodeId,
+        offset: u64,
+        dst: &mut [u8],
+        local_only: bool,
+    ) -> Result<(usize, bool, Attr, bool), FsError> {
         let (snap, attr) = self.read_snapshot(ino)?;
         self.read_from_snap_into(snap, attr, offset, dst, local_only)
     }
@@ -1236,7 +1371,7 @@ impl FsCore {
         let (snap, attr) = self.read_snapshot(ino)?;
         let want = if offset >= attr.size || len == 0 { 0 } else { (attr.size - offset).min(len as u64) as usize };
         let mut buf = vec![0u8; want];
-        let (n, eof, attr) = self.read_from_snap_into(snap, attr, offset, &mut buf, false)?;
+        let (n, eof, attr, _) = self.read_from_snap_into(snap, attr, offset, &mut buf, false)?;
         buf.truncate(n);
         Ok((buf, eof, attr))
     }
@@ -1247,7 +1382,7 @@ impl FsCore {
         let (snap, attr) = self.read_snapshot(ino)?;
         let want = if offset >= attr.size || len == 0 { 0 } else { (attr.size - offset).min(len as u64) as usize };
         let mut buf = vec![0u8; want];
-        let (n, eof, attr) = self.read_from_snap_into(snap, attr, offset, &mut buf, true)?;
+        let (n, eof, attr, _) = self.read_from_snap_into(snap, attr, offset, &mut buf, true)?;
         buf.truncate(n);
         Ok((buf, eof, attr))
     }

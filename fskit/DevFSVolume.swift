@@ -279,7 +279,7 @@ public final class DevFSVolume: FSVolume,
         let caps = FSVolume.SupportedCapabilities()
         caps.supportsSymbolicLinks = true
         caps.supportsHardLinks = false
-        caps.supportsFastStatFS = false
+        caps.supportsFastStatFS = true
         caps.supportsHiddenFiles = true
         caps.supports64BitObjectIDs = true
         caps.supports2TBFiles = true
@@ -837,7 +837,11 @@ public final class DevFSVolume: FSVolume,
         context: FSContext,
         replyHandler reply: @escaping (FSOpenItemResult?, (any Error)?) -> Void
     ) {
-        reply(FSOpenItemResult(grantedCoherency: negotiateCoherency(for: cacheMode)), nil)
+        let coherency = negotiateCoherency(for: cacheMode)
+        if let di = item as? DevFSItem, (coherency == .writeBack || modes.contains(.write)) {
+            devfs_mark_writable_opened(handle, di.ino)
+        }
+        reply(FSOpenItemResult(grantedCoherency: coherency), nil)
     }
 
     public func upgrade(
@@ -846,7 +850,11 @@ public final class DevFSVolume: FSVolume,
         context: FSContext,
         replyHandler reply: @escaping (FSUpgradeItemResult?, (any Error)?) -> Void
     ) {
-        reply(FSUpgradeItemResult(grantedCoherency: negotiateCoherency(for: cacheMode)), nil)
+        let coherency = negotiateCoherency(for: cacheMode)
+        if let di = item as? DevFSItem, coherency == .writeBack {
+            devfs_mark_writable_opened(handle, di.ino)
+        }
+        reply(FSUpgradeItemResult(grantedCoherency: coherency), nil)
     }
 
     public func close(

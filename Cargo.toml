@@ -22,6 +22,7 @@ crate-type = ["rlib", "staticlib"]
 sha2 = "0.10"
 
 # Out-of-TCB Bazel Remote Output Service gRPC adapter (src/ros/):
+http-body = "1"
 httparse = "1"
 prost = "0.13"
 prost-types = "0.13"

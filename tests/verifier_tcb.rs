@@ -1435,3 +1435,340 @@ fn dirty_mem_limit_and_neg_cap_defaults_and_spill_boundary() {
     assert_eq!(core.telemetry_snapshot().dirty_disk_files, 0);
     core.check_invariants().unwrap();
 }
+
+#[test]
+fn idempotent_restage_respects_writable_ubc_flag_and_preserves_causal_waits() {
+    let dir = CleanupDir(tmp_dir("idempotent_restage"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let core = FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20);
+    let vid = core.create_view(b"v").unwrap();
+    let (vdir, _) = core.lookup(core.root_ino(), b"v").unwrap();
+
+    // Prime a negative entry so the initial stage allocates a bust_seq.
+    assert_eq!(core.lookup(vdir, b"same.rlib").unwrap_err(), FsError::NotFound);
+    let b1 = BlobId::from_bytes(b"identical-rlib-bytes");
+    let b2 = BlobId::from_bytes(b"changed-rlib-bytes");
+
+    let first = core.stage_file_tracked(vid, b"same.rlib", b1, true).unwrap();
+    assert_eq!(first.neg_hits.len(), 1);
+    let seq1 = first.neg_hits[0].seq;
+    assert_eq!(core.immutable_blob_id(first.ino).unwrap(), Some(b1));
+
+    // T15: Re-staging the exact same (blob, executable) on an untouched immutable inode MUST be
+    // an idempotent no-op: same inode, no replaced_ino, no new neg_hit, preserves wait_seqs.
+    let again = core.stage_file_tracked(vid, b"same.rlib", b1, true).unwrap();
+    assert_eq!(again.ino, first.ino);
+    assert!(again.replaced_ino.is_none());
+    assert!(again.neg_hits.is_empty());
+    assert_eq!(again.wait_seqs, vec![seq1]);
+
+    // Same via stage_file_batch.
+    let batch = core.stage_file_batch(
+        vid,
+        &[devfs::tcb::core::StageFileItem { rel_path: b"same.rlib", blob: b1, executable: true }],
+    );
+    assert!(batch.results[0].is_ok());
+    assert!(batch.replaced_inos.is_empty());
+    assert!(batch.neg_hits.is_empty());
+    assert_eq!(batch.wait_seqs, vec![seq1]);
+
+    // T13 (F4/F8): Once FSKit grants writable UBC coherency (`mark_writable_opened`), BOTH digest
+    // xattr AND idempotent re-stage MUST be conservatively suppressed so unflushed UBC pages never leak!
+    core.mark_writable_opened(first.ino);
+    assert_eq!(core.immutable_blob_id(first.ino).unwrap(), None);
+    assert_eq!(
+        core.stat_path(vid, b"same.rlib").unwrap(),
+        Some(devfs::tcb::core::PathStat::File { blob: None, size: b1.size })
+    );
+    let forced_replace = core.stage_file_tracked(vid, b"same.rlib", b1, true).unwrap();
+    assert_ne!(forced_replace.ino, first.ino, "F8: writable-opened inode must NOT be idempotently reused");
+    assert_eq!(forced_replace.replaced_ino, Some(first.ino));
+    assert_eq!(forced_replace.neg_hits.len(), 1);
+
+    // Changing mode OR blob MUST still allocate a new inode & emit replacement/bust.
+    let diff_mode = core.stage_file_tracked(vid, b"same.rlib", b1, false).unwrap();
+    assert_ne!(diff_mode.ino, forced_replace.ino);
+    assert_eq!(diff_mode.replaced_ino, Some(forced_replace.ino));
+    assert_eq!(diff_mode.neg_hits.len(), 1);
+
+    let diff_blob = core.stage_file_tracked(vid, b"same.rlib", b2, false).unwrap();
+    assert_ne!(diff_blob.ino, diff_mode.ino);
+    assert_eq!(diff_blob.replaced_ino, Some(diff_mode.ino));
+
+    // Identical symlink re-stage is also idempotent without cloning target.
+    let s1 = core.stage_symlink_tracked(vid, b"link", b"target/a".to_vec()).unwrap();
+    let s2 = core.stage_symlink_tracked(vid, b"link", b"target/a".to_vec()).unwrap();
+    assert_eq!(s1.ino, s2.ino);
+    assert!(s2.replaced_ino.is_none());
+    assert!(s2.neg_hits.is_empty());
+    core.check_invariants().unwrap();
+}
+
+#[test]
+fn dirty_fd_cache_concurrent_miss_dedup_and_bounded_fds() {
+    let dir = CleanupDir(tmp_dir("dirty_fd_cache_stress"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let core = Arc::new(
+        FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20)
+            .with_dirty_mem_limit(16 * 1024),
+    );
+    let vid = core.create_view(b"v").unwrap();
+    let (vdir, _) = core.lookup(core.root_ino(), b"v").unwrap();
+
+    // T14 (F11/B37): 48 spilled APFS dirty files + 16-thread concurrent reads stay strictly
+    // bounded at <= 16 retained descriptors in DirtyFdCache and drain to 0 after view drop.
+    let mut inos = Vec::new();
+    for i in 0..48u8 {
+        let name = format!("spill_{i}.bin");
+        let (ino, _) = core.create(vdir, name.as_bytes(), 0o644).unwrap();
+        core.write(ino, 0, &vec![i.wrapping_add(1); 24 * 1024]).unwrap();
+        inos.push((ino, i.wrapping_add(1)));
+    }
+    assert!(core.dirty_fd_cache_len() <= 16, "DirtyFdCache exceeded 16-FD cap during writes!");
+    let barrier = Arc::new(std::sync::Barrier::new(16));
+    let mut handles = Vec::new();
+    for t in 0..16 {
+        let c = Arc::clone(&core);
+        let b = Arc::clone(&barrier);
+        let list = inos.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            for step in 0..list.len() {
+                let (ino, byte) = list[(step + t) % list.len()];
+                let (data, _, _) = c.read(ino, 0, 24 * 1024).unwrap();
+                assert_eq!(data.len(), 24 * 1024);
+                assert!(data.iter().all(|&x| x == byte));
+                assert!(c.dirty_fd_cache_len() <= 16);
+            }
+        }));
+    }
+    for h in handles {
+        h.join().unwrap();
+    }
+    assert!(core.dirty_fd_cache_len() <= 16, "DirtyFdCache retained FDs exceeded cap!");
+    core.drop_view(vid).unwrap();
+    assert_eq!(core.telemetry_snapshot().dirty_disk_files, 0);
+    assert_eq!(core.dirty_fd_cache_len(), 0, "DirtyFdCache leaked FDs after drop_view!");
+    core.check_invariants().unwrap();
+}
+
+#[test]
+fn t1_t2_t5_t7_single_publisher_disk_cache_integrity_gc_and_local_only() {
+    use devfs::tcb::cas::LocalCasPromoter;
+    let dir = CleanupDir(tmp_dir("disk_cache_single_pub"));
+    let cas_root = dir.0.join("cas");
+    let dc_root = dir.0.join("bazel-disk-cache");
+
+    // 1. T7 (D24/D25): Panicking promoter & fetcher must NEVER be called by read_slice_local_into or EOF/zero-len.
+    struct PanicPromoter;
+    impl LocalCasPromoter for PanicPromoter {
+        fn stage_candidate(&self, _: BlobId) -> Option<String> {
+            panic!("promoter must not be called on local_only / EOF / zero-len!");
+        }
+    }
+    let cas_panic = CasStore::open(&cas_root).unwrap();
+    cas_panic.set_local_promoter(Some(Arc::new(PanicPromoter)));
+    let dummy = BlobId::from_bytes(b"hello");
+    assert_eq!(cas_panic.read_slice_local_into(dummy, 0, &mut [0u8; 4]).unwrap_err(), FsError::WouldBlock);
+    assert_eq!(cas_panic.read_slice_into(dummy, dummy.size, &mut [0u8; 4], &NoopFetcher).unwrap(), 0);
+    assert_eq!(cas_panic.read_slice_into(dummy, 0, &mut [], &NoopFetcher).unwrap(), 0);
+
+    // 2. T1/T2 (F1/B32/B34): Promoter stages a same-size CORRUPT candidate into tmp/ (NEVER blobs/).
+    // CasStore MUST reject & unlink it, NEVER touch blobs/, and fall back to authentic remote fetch!
+    let authentic = b"authentic-remote-bytes-f1".to_vec();
+    let auth_id = BlobId::from_bytes(&authentic);
+    let tmp_dir = cas_root.join("tmp");
+    struct CorruptTmpPromoter {
+        tmp_dir: PathBuf,
+        len: usize,
+    }
+    impl LocalCasPromoter for CorruptTmpPromoter {
+        fn stage_candidate(&self, _blob: BlobId) -> Option<String> {
+            let name = "dc_corrupt_cand".to_string();
+            fs::write(self.tmp_dir.join(&name), vec![b'Z'; self.len]).unwrap();
+            Some(name)
+        }
+    }
+    let cas = Arc::new(CasStore::open(&cas_root).unwrap().with_max_bytes(48 * 1024));
+    cas.set_local_promoter(Some(Arc::new(CorruptTmpPromoter {
+        tmp_dir: tmp_dir.clone(),
+        len: authentic.len(),
+    })));
+    let fetcher = Arc::new(MapFetcher::new(Duration::ZERO));
+    assert_eq!(fetcher.insert(authentic.clone()), auth_id);
+
+    let mut out = vec![0u8; authentic.len()];
+    let n = cas.read_slice_into(auth_id, 0, &mut out, fetcher.as_ref()).unwrap();
+    assert_eq!(&out[..n], authentic.as_slice());
+    assert_eq!(fetcher.fetches.load(Ordering::SeqCst), 1, "must fall back to remote after corrupt tmp candidate");
+    assert!(!tmp_dir.join("dc_corrupt_cand").exists(), "rejected tmp candidate must be unlinked (T4)");
+    assert_eq!(cas.disk_cache_stats(), (0, 0));
+
+    // 3. T5 (F6): Hydrating exclusively through local disk_cache updates approx_disk_bytes & triggers GC!
+    cas.set_local_promoter(None);
+    cas.set_local_disk_caches(vec![dc_root.clone()]);
+    let mut ids = Vec::new();
+    for i in 0..5u8 {
+        let data = vec![i + 10; 20 * 1024]; // 5 * 20 KiB = 100 KiB > 48 KiB cap
+        let bid = BlobId::from_bytes(&data);
+        let hex = bid.hex();
+        let p = dc_root.join("cas").join(&hex[0..2]).join(&hex);
+        fs::create_dir_all(p.parent().unwrap()).unwrap();
+        fs::write(&p, &data).unwrap();
+        ids.push((bid, data));
+    }
+    for (bid, data) in &ids {
+        let mut buf = vec![0u8; data.len()];
+        let n = cas.read_slice_into(*bid, 0, &mut buf, &NoopFetcher).unwrap();
+        assert_eq!(&buf[..n], data.as_slice());
+    }
+    assert_eq!(cas.disk_cache_stats(), (5, 100 * 1024));
+    assert!(
+        cas.evicted_stats().0 >= 1,
+        "F6/T5: local disk_cache hydration must feed approx_disk_bytes and trigger LRU GC!"
+    );
+
+    // 4. F1: Rejected symlink candidate in tmp/ must NOT chmod its target before unlinking!
+    let target_file = dir.0.join("symlink_target.txt");
+    fs::write(&target_file, b"secret").unwrap();
+    use std::os::unix::fs::PermissionsExt;
+    fs::set_permissions(&target_file, fs::Permissions::from_mode(0o400)).unwrap();
+    struct SymlinkTmpPromoter {
+        tmp_dir: PathBuf,
+        target: PathBuf,
+    }
+    impl LocalCasPromoter for SymlinkTmpPromoter {
+        fn stage_candidate(&self, _blob: BlobId) -> Option<String> {
+            let name = "dc_symlink_cand".to_string();
+            let _ = std::os::unix::fs::symlink(&self.target, self.tmp_dir.join(&name));
+            Some(name)
+        }
+    }
+    cas.set_local_disk_caches(Vec::new());
+    cas.set_local_promoter(Some(Arc::new(SymlinkTmpPromoter {
+        tmp_dir: tmp_dir.clone(),
+        target: target_file.clone(),
+    })));
+    let miss_blob = BlobId::from_bytes(b"secret");
+    assert_eq!(cas.read_slice_into(miss_blob, 0, &mut [0u8; 6], &NoopFetcher).unwrap_err(), FsError::NotFound);
+    assert!(!tmp_dir.join("dc_symlink_cand").exists(), "rejected symlink candidate must be unlinked");
+    assert_eq!(
+        fs::metadata(&target_file).unwrap().permissions().mode() & 0o777,
+        0o400,
+        "F1: rejecting symlink candidate must NOT chmod symlink target!"
+    );
+
+    // 5. T6 (F6): Concurrent publishers + concurrent GC runs never lose/corrupt verified reads.
+    let cas_gc = Arc::new(CasStore::open(dir.0.join("cas_conc_gc")).unwrap().with_max_bytes(40 * 1024));
+    let bar = Arc::new(std::sync::Barrier::new(5));
+    let mut threads = Vec::new();
+    for t in 0..4u8 {
+        let c = Arc::clone(&cas_gc);
+        let b = Arc::clone(&bar);
+        threads.push(std::thread::spawn(move || {
+            b.wait();
+            for j in 0..12u8 {
+                let payload = vec![t.wrapping_mul(17).wrapping_add(j); 8 * 1024];
+                let id = c.put_bytes(&payload).unwrap();
+                // Re-read may either hit local CAS or observe eviction (NotFound from NoopFetcher),
+                // but MUST NEVER return corrupt bytes!
+                if let Ok(got) = c.read_slice(id, 0, payload.len(), &NoopFetcher) {
+                    assert_eq!(got, payload);
+                }
+            }
+        }));
+    }
+    {
+        let c = Arc::clone(&cas_gc);
+        let b = Arc::clone(&bar);
+        threads.push(std::thread::spawn(move || {
+            b.wait();
+            for _ in 0..10 {
+                let _ = c.gc_to_max_bytes(40 * 1024);
+                std::thread::yield_now();
+            }
+        }));
+    }
+    for th in threads {
+        th.join().unwrap();
+    }
+    // F6: Exact post-concurrency accounting verification — `approx_disk_bytes()` MUST equal the
+    // exact byte sum of files remaining in `blobs/` on disk (zero double-count or lost update!).
+    let mut actual_disk_bytes = 0u64;
+    if let Ok(shards) = fs::read_dir(dir.0.join("cas_conc_gc/blobs")) {
+        for shard in shards.flatten() {
+            if let Ok(files) = fs::read_dir(shard.path()) {
+                for f in files.flatten() {
+                    if let Ok(m) = f.metadata()
+                        && m.is_file()
+                    {
+                        actual_disk_bytes += m.len();
+                    }
+                }
+            }
+        }
+    }
+    assert_eq!(
+        cas_gc.approx_disk_bytes(),
+        actual_disk_bytes,
+        "F6: approx_disk_bytes drifted from actual blobs/ size under concurrent publish + GC!"
+    );
+
+    // 6. Per-read source attribution: local CAS & disk-cache hits report `used_remote = false`,
+    // while remote `Fetcher` reads report `used_remote = true` (zero global-counter race).
+    let remote_payload = b"fetched-from-remote-source-test".to_vec();
+    let mem_fetcher = Arc::new(MapFetcher::new(Duration::ZERO));
+    let remote_bid = mem_fetcher.insert(remote_payload.clone());
+    let cas_src = Arc::new(CasStore::open(dir.0.join("cas_src")).unwrap());
+    let core_src = FsCore::new(Arc::clone(&cas_src), mem_fetcher, 501, 20);
+    let v_src = core_src.create_view(b"v_src").unwrap();
+    let v_src_root = core_src.lookup(2, b"v_src").unwrap().0;
+    let _ = core_src.stage_file_batch(
+        v_src,
+        &[devfs::tcb::core::StageFileItem { rel_path: b"r.bin", blob: remote_bid, executable: false }],
+    );
+    let (ino_src, _) = core_src.lookup(v_src_root, b"r.bin").unwrap();
+    let mut buf_src = vec![0u8; remote_payload.len()];
+    let (n1, _, _, used_remote1) = core_src.read_into_with_source(ino_src, 0, &mut buf_src, false).unwrap();
+    assert_eq!((n1, used_remote1), (remote_payload.len(), true));
+    let (n2, _, _, used_remote2) = core_src.read_into_with_source(ino_src, 0, &mut buf_src, false).unwrap();
+    assert_eq!((n2, used_remote2), (remote_payload.len(), false));
+}
+
+#[test]
+fn t18_f10_bust_tracker_new_epoch_wait_never_consumes_prior_epoch_watermark() {
+    let bt = Arc::new(devfs::ros::BustTracker::new());
+    // Complete sequences 1..=100 in epoch 100.
+    let seqs: Vec<u64> = (1..=100).collect();
+    bt.complete_all(100, &seqs);
+
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(async {
+        // Spawn an epoch-100 waiter sleeping on incomplete seq=101; when epoch 101 arrives via
+        // `wait_for(101, &[1])`, the obsolete epoch-100 waiter MUST wake immediately with `false`!
+        let bt_old = Arc::clone(&bt);
+        let old_waiter = tokio::spawn(async move {
+            let t0 = std::time::Instant::now();
+            let ok = bt_old.wait_for(100, &[101]).await;
+            (ok, t0.elapsed())
+        });
+        tokio::time::sleep(Duration::from_millis(15)).await;
+
+        let bt_bg = Arc::clone(&bt);
+        let waiter = tokio::spawn(async move {
+            // Wait for seq=1 in NEW epoch 101 BEFORE epoch 101 has completed seq=1!
+            let t0 = std::time::Instant::now();
+            let ok = bt_bg.wait_for(101, &[1]).await;
+            (ok, t0.elapsed())
+        });
+        let (old_ok, old_dt) = old_waiter.await.unwrap();
+        assert!(!old_ok, "F10: obsolete epoch-100 waiter must return false");
+        assert!(old_dt < Duration::from_secs(2), "F10: obsolete waiter must wake immediately on epoch advance, took {old_dt:?}");
+
+        tokio::time::sleep(Duration::from_millis(35)).await;
+        assert!(!waiter.is_finished(), "F10: epoch 101 wait_for([1]) falsely consumed epoch 100 watermark!");
+        bt.complete_all(101, &[1]);
+        let (ok, dt) = waiter.await.unwrap();
+        assert!(ok && dt >= Duration::from_millis(30));
+    });
+}

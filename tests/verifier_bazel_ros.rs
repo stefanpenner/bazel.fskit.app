@@ -337,7 +337,8 @@ fn ros_proxy_tree_artifact_unknown_fields_and_large_neg_bust_batch_no_h2_overflo
             ProstCodec::<StartBuildRequest, StartBuildResponse>::default(),
         ).await.unwrap().into_inner();
         let v_root = mnt_prefix.join(&start_resp.output_path_suffix);
-        fs::create_dir_all(&v_root).unwrap();
+        fs::create_dir_all(v_root.join("batch")).unwrap();
+        fs::create_dir_all(v_root.join("my_tree_lifted")).unwrap();
 
         // Populate 250 neg_entries in FsCore before staging a single batch (>60 KiB header equivalent!).
         let (vdir, _) = core.lookup(core.root_ino(), start_resp.output_path_suffix.as_bytes()).unwrap();
@@ -347,6 +348,7 @@ fn ros_proxy_tree_artifact_unknown_fields_and_large_neg_bust_batch_no_h2_overflo
         for i in 0..250 {
             let fname = format!("very_long_crate_artifact_name_padding_for_header_test_{i:04}.rlib");
             assert!(core.lookup(batch_dir, fname.as_bytes()).is_err());
+            fs::write(v_root.join("batch").join(&fname), b"").unwrap();
             arts.push(StageArtifact {
                 path: format!("batch/{fname}"),
                 locator: Some(blob_to_locator_any(batch_blob)),
@@ -501,6 +503,8 @@ fn ros_c23_crossed_staging_batches_never_deadlock() {
         for i in 0..32 {
             let x = format!("X_{i}");
             let y = format!("Y_{i}");
+            fs::create_dir_all(v_root.join(&x)).unwrap();
+            fs::create_dir_all(v_root.join(&y)).unwrap();
             assert!(core.lookup(vdir, x.as_bytes()).is_err());
             assert!(core.lookup(vdir, y.as_bytes()).is_err());
 
@@ -719,6 +723,7 @@ fn ros_proxy_restart_mid_build_recovers_view_root_without_deadline_exceeded() {
 
     // Simulate tracked negative dentry on the live view before host proxy restarts.
     fs::create_dir_all(mnt_prefix.join(&view_suffix)).unwrap();
+    fs::write(mnt_prefix.join(&view_suffix).join("restarted.o"), b"").unwrap();
     let (vdir, _) = core.lookup(core.root_ino(), view_suffix.as_bytes()).unwrap();
     assert!(core.lookup(vdir, b"restarted.o").is_err());
 
@@ -912,5 +917,105 @@ fn ros_idle_stale_views_evicted_while_active_views_survive() {
 
     core.check_invariants().unwrap();
     ros.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn t23_f12_raw_batch_stat_passthrough_propagates_grpc_error_status() {
+    let base = tmp_dir("raw_batch_stat_err");
+    let cas = Arc::new(CasStore::open(base.join("cas")).unwrap());
+    let core = Arc::new(FsCore::new(
+        Arc::clone(&cas),
+        Arc::new(devfs::tcb::cas::NoopFetcher),
+        501,
+        20,
+    ));
+    let mnt = base.join("mnt");
+    fs::create_dir_all(&mnt).unwrap();
+    let ros = RosServer::start(Arc::clone(&core), mnt.clone()).unwrap();
+    let proxy = devfs::ros::RosProxyServer::start(ros.addr().port(), mnt.clone()).unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+    rt.block_on(async {
+        let ch = Endpoint::from_shared(format!("http://127.0.0.1:{}", proxy.addr().port()))
+            .unwrap()
+            .connect()
+            .await
+            .unwrap();
+        let mut grpc = Grpc::new(ch);
+        grpc.ready().await.unwrap();
+        let err = grpc
+            .unary(
+                tonic::Request::new(BatchStatRequest {
+                    build_id: "nonexistent-build-id".into(),
+                    paths: vec!["a.rlib".into()],
+                }),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/BatchStat"),
+                ProstCodec::<BatchStatRequest, BatchStatResponse>::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(err.code(), tonic::Code::FailedPrecondition);
+    });
+
+    proxy.shutdown();
+    ros.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}
+
+#[test]
+fn t17_f9_f10_missing_path_bust_fails_visibility_and_rapid_remount_epochs_strictly_increase() {
+    let base = tmp_dir("f9_f10_strict");
+    let mnt = base.join("mnt");
+    fs::create_dir_all(&mnt).unwrap();
+
+    // F9: Missing path in bust_neg_entry MUST fail with ENOENT (never falsely return Ok(0)!) and leave no probe behind.
+    assert_eq!(
+        devfs::ros::bust_neg_entry(&mnt, std::path::Path::new("absent_file.rlib")),
+        Err(2)
+    );
+    assert!(!mnt.join("absent_file.rlib").exists());
+    assert_eq!(
+        devfs::ros::bust_neg_entry(&mnt, std::path::Path::new("absent_dir/")),
+        Err(2)
+    );
+    assert!(!mnt.join("absent_dir").exists());
+    // Present path succeeds with positive symlink_metadata verification.
+    fs::write(mnt.join("present.rlib"), b"ok").unwrap();
+    assert!(devfs::ros::bust_neg_entry(&mnt, std::path::Path::new("present.rlib")).is_ok());
+
+    // F10: Persisted mount epochs strictly increase across simulated restarts even when wall clock
+    // is behind the persisted watermark, and corrupt/unwritable epoch files fail explicitly!
+    let cas_root = base.join("cas");
+    let cas = Arc::new(CasStore::open(&cas_root).unwrap());
+    let future_epoch = (u64::MAX / 4) + 1000;
+    fs::write(cas_root.join("mount_epoch"), format!("{future_epoch}\n")).unwrap();
+    let e1 = devfs::ros::try_allocate_mount_epoch(&cas_root).unwrap();
+    assert_eq!(e1, future_epoch + 1, "F10: must advance past persisted future watermark");
+    let persisted1: u64 = fs::read_to_string(cas_root.join("mount_epoch")).unwrap().trim().parse().unwrap();
+    assert_eq!(persisted1, e1);
+    let e2 = devfs::ros::try_allocate_mount_epoch(&cas_root).unwrap();
+    assert!(e2 > e1, "F10: subsequent restart must strictly advance epoch");
+    assert_eq!(fs::read_to_string(cas_root.join("mount_epoch")).unwrap().trim().parse::<u64>().unwrap(), e2);
+
+    // Corrupt or exhausted (u64::MAX) persisted mount_epoch file must fail explicitly (never reuse!).
+    let bad_cas = base.join("cas_bad_epoch");
+    fs::create_dir_all(&bad_cas).unwrap();
+    fs::write(bad_cas.join("mount_epoch"), "not-a-number\n").unwrap();
+    assert!(devfs::ros::try_allocate_mount_epoch(&bad_cas).is_err());
+    fs::write(bad_cas.join("mount_epoch"), format!("{}\n", u64::MAX)).unwrap();
+    assert!(devfs::ros::try_allocate_mount_epoch(&bad_cas).is_err());
+
+    // Rapid in-memory BazelRosService mounts also allocate strictly increasing epochs.
+    let core = Arc::new(FsCore::new(
+        Arc::clone(&cas),
+        Arc::new(devfs::tcb::cas::NoopFetcher),
+        501,
+        20,
+    ));
+    let s1 = BazelRosService::new(Arc::clone(&core), mnt.clone());
+    let s2 = BazelRosService::new(Arc::clone(&core), mnt.clone());
+    assert!(s1.mount_epoch() < s2.mount_epoch());
+
     let _ = fs::remove_dir_all(&base);
 }

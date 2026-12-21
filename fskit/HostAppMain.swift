@@ -60,6 +60,8 @@ private struct MenuSnapshot: Sendable {
     var netFetchedBytes: Double = 0
     var casLocal: Double = 0
     var casRemote: Double = 0
+    var casDiskCacheHits: UInt64 = 0
+    var casDiskCacheBytes: Double = 0
     var casBlobs: UInt64 = 0
     var casBytes: Double = 0
     var casCapBytes: Double = 0
@@ -101,6 +103,10 @@ private struct MenuSnapshot: Sendable {
                 s.stagedBytes = val
             } else if key == "bazelfs_cas_bytes_fetched_total" {
                 s.netFetchedBytes = val
+            } else if key == "bazelfs_cas_disk_cache_hits_total" {
+                s.casDiskCacheHits = UInt64(max(0, val))
+            } else if key == "bazelfs_cas_disk_cache_bytes_total" {
+                s.casDiskCacheBytes = val
             } else if key == "bazelfs_cas_disk_blobs" {
                 s.casBlobs = UInt64(max(0, val))
             } else if key == "bazelfs_cas_disk_bytes" {
@@ -489,9 +495,18 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
             return
         }
 
-        let degraded = s.errors > 0
-        if degraded {
+        let vnodeInfo: (num: Int32, max: Int32, pct: Double)? = {
+            guard let n = DevFSHostApp.sysctlInt32("kern.num_vnodes"),
+                  let m = DevFSHostApp.sysctlInt32("kern.maxvnodes"), m > 0 else { return nil }
+            return (n, m, Double(n) / Double(m) * 100.0)
+        }()
+        let vnodesFull = (vnodeInfo?.pct ?? 0.0) >= 95.0
+        let degraded = s.errors > 0 || vnodesFull
+        if s.errors > 0 {
             headerItem.attributedTitle = Self.headerAttributed("bazel.fskit.app v\(ver)", subtitle: "Degraded • \(s.errors) err")
+            headerItem.image = Self.tintedSymbol("exclamationmark.triangle.fill", color: .systemOrange)
+        } else if vnodesFull {
+            headerItem.attributedTitle = Self.headerAttributed("bazel.fskit.app v\(ver)", subtitle: "Vnodes Full • up \(Self.fmtUptime(s.uptimeSecs))")
             headerItem.image = Self.tintedSymbol("exclamationmark.triangle.fill", color: .systemOrange)
         } else {
             headerItem.attributedTitle = Self.headerAttributed("bazel.fskit.app v\(ver)", subtitle: "Healthy • up \(Self.fmtUptime(s.uptimeSecs))")
@@ -503,12 +518,16 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
         let totalReads = s.casLocal + s.casRemote
         let hitPct = totalReads > 0 ? (s.casLocal / totalReads) * 100.0 : 100.0
         let capStr = s.casCapBytes > 0 ? " / \(Self.fmtCap(s.casCapBytes))" : ""
+        let dcSuffix = s.casDiskCacheHits > 0
+            ? " • \(Self.fmtCount(s.casDiskCacheHits)) disk-cache hits (\(DevFSHostApp.fmtBytes(s.casDiskCacheBytes)))"
+            : ""
         casItem.attributedTitle = Self.detailAttributed(String(
-            format: "CAS Cache: %@%@ • %@ blobs (%.1f%% hit)",
+            format: "CAS Cache: %@%@ • %@ blobs (%.1f%% hit)%@",
             DevFSHostApp.fmtBytes(s.casBytes),
             capStr,
             Self.fmtCount(s.casBlobs),
-            hitPct
+            hitPct,
+            dcSuffix
         ))
 
         if s.stagedBytes > 0 {
@@ -527,6 +546,9 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
         var volParts = ["Volume: \(viewLabel)"]
         if s.dirtyMemCapBytes > 0 {
             volParts.append("\(DevFSHostApp.fmtBytes(s.dirtyMemBytes)) / \(Self.fmtCap(s.dirtyMemCapBytes)) RAM")
+        }
+        if let v = vnodeInfo, v.pct >= 90.0 {
+            volParts.append(String(format: "vnodes %.0f%%", v.pct))
         }
         let inflight = s.inflightRos + s.inflightVfs
         if inflight > 0 {
@@ -929,6 +951,11 @@ struct DevFSHostApp {
         try? FileManager.default.createDirectory(atPath: casRoot, withIntermediateDirectories: true)
         try? FileManager.default.createDirectory(atPath: mountRoot, withIntermediateDirectories: true)
 
+        // F15: Persist effective proxy HTTP metrics port BEFORE mounting so the sandboxed
+        // FSKit extension observes CLI `--metrics-port` (including 0 = disabled) immediately on mount.
+        let portPath = URL(fileURLWithPath: casRoot).appendingPathComponent("proxy_metrics_port")
+        try? "\(metricsPort)\n".write(to: portPath, atomically: true, encoding: .utf8)
+
         // Mount bazelfs via FSKit V3 if not already mounted at mountRoot.
         if !isMounted(mountRoot: mountRoot) {
             if let mountErr = mountBazelFS(casRoot: casRoot, mountRoot: mountRoot) {
@@ -1240,7 +1267,7 @@ struct DevFSHostApp {
         return nil
     }
 
-    private static func sysctlInt32(_ name: String) -> Int32? {
+    fileprivate static func sysctlInt32(_ name: String) -> Int32? {
         var val: Int32 = 0
         var size = MemoryLayout<Int32>.size
         if sysctlbyname(name, &val, &size, nil, 0) == 0 {
@@ -1297,6 +1324,8 @@ struct DevFSHostApp {
         let casLocal = UInt64(parseMetricValue(lines, name: "bazelfs_cas_reads_total", labelMatch: "source=\"local\""))
         let casRemote = UInt64(parseMetricValue(lines, name: "bazelfs_cas_reads_total", labelMatch: "source=\"remote\""))
         let casNetBytes = parseMetricValue(lines, name: "bazelfs_cas_bytes_fetched_total")
+        let casDiskCacheHits = UInt64(parseMetricValue(lines, name: "bazelfs_cas_disk_cache_hits_total"))
+        let casDiskCacheBytes = parseMetricValue(lines, name: "bazelfs_cas_disk_cache_bytes_total")
         let negBusts = UInt64(parseMetricValue(lines, name: "bazelfs_vfs_neg_bust_paths_total"))
 
         let vfsErr = UInt64(sumMetric(lines, name: "bazelfs_vfs_errors_total"))
@@ -1360,6 +1389,9 @@ struct DevFSHostApp {
         print("  VFS ops            : \(vfsOps)  (read=\(fmtBytes(bytesRead)), write=\(fmtBytes(bytesWritten)))")
         print("  ROS RPCs           : \(rosRpcs)  (staged=\(staged) files / \(fmtBytes(stagedBytes)), neg_busts=\(negBusts))")
         print("  CAS reads          : local=\(casLocal), remote=\(casRemote) (\(String(format: "%.1f%%", hitRate)) local hit) | net_fetched=\(fmtBytes(casNetBytes))")
+        if casDiskCacheHits > 0 {
+            print("  Disk-cache hits    : \(casDiskCacheHits) blobs (\(fmtBytes(casDiskCacheBytes)) hydrated from --disk_cache without WAN fetch)")
+        }
         if stagedBytes > 0 {
             print("  Network avoided    : \(String(format: "%.1f%%", avoidedPct))  (\(fmtBytes(max(0, stagedBytes - casNetBytes))) never downloaded)")
         }
