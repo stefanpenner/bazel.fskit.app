@@ -616,10 +616,31 @@ where
     Ok(addr)
 }
 
+fn is_loopback_host(host: &[u8], port: u16, strict_ip_only: bool) -> bool {
+    let ip_port = format!("127.0.0.1:{port}");
+    if host == b"127.0.0.1" || host == ip_port.as_bytes() {
+        return true;
+    }
+    if strict_ip_only {
+        return false;
+    }
+    let localhost_port = format!("localhost:{port}");
+    let v6_port = format!("[::1]:{port}");
+    host.eq_ignore_ascii_case(b"localhost")
+        || host.eq_ignore_ascii_case(localhost_port.as_bytes())
+        || host == b"[::1]"
+        || host == v6_port.as_bytes()
+}
+
 fn handle_http_conn<F>(mut stream: TcpStream, render: &F)
 where
     F: Fn(&str, &str) -> HttpReply,
 {
+    let Ok(peer) = stream.peer_addr() else { return };
+    if !peer.ip().is_loopback() {
+        return;
+    }
+    let local_port = stream.local_addr().map(|a| a.port()).unwrap_or(0);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
     // Control requests are bodyless. Wait for complete, bounded headers even over split reads.
@@ -637,14 +658,15 @@ where
             Ok(httparse::Status::Complete(_)) => {}
         }
         let method = req.method.unwrap_or_default();
-        if method == "POST" {
-            // No browser-originated mutations or non-loopback Host headers.
-            let expected = format!("127.0.0.1:{}", stream.local_addr().unwrap().port());
-            let local = req.headers.iter().any(|h| h.name.eq_ignore_ascii_case("host")
-                && (h.value == b"127.0.0.1" || h.value == expected.as_bytes()));
-            if !local || req.headers.iter().any(|h| h.name.eq_ignore_ascii_case("origin")) {
-                break (403, TEXT, "local requests only\n".into());
-            }
+        // Reject non-loopback Host headers on every request (DNS-rebinding defense)
+        // and block browser-originated POSTs carrying an Origin header.
+        let strict_ip = method == "POST";
+        let host_ok = req.headers.iter().any(|h| {
+            h.name.eq_ignore_ascii_case("host") && is_loopback_host(h.value, local_port, strict_ip)
+        });
+        let has_origin = req.headers.iter().any(|h| h.name.eq_ignore_ascii_case("origin"));
+        if !host_ok || (method == "POST" && has_origin) {
+            break (403, TEXT, "local requests only\n".into());
         }
         break render(method, req.path.unwrap_or_default());
     };
@@ -658,8 +680,13 @@ where
         503 => "Service Unavailable",
         _ => "Error",
     };
+    let extra_headers = if ctype == HTML {
+        "X-Frame-Options: DENY\r\nContent-Security-Policy: frame-ancestors 'none'\r\n"
+    } else {
+        ""
+    };
     let resp = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {ctype}\r\n{extra_headers}Content-Length: {}\r\nConnection: close\r\n\r\n{body}",
         body.len()
     );
     let _ = stream.write_all(resp.as_bytes());
@@ -789,6 +816,14 @@ mod tests {
         assert!(metrics.lines().any(|l| l.starts_with("bazelfs_extension_binary_inode ")));
         let dashboard = fetch_local_http(proxy.port(), "/").unwrap();
         assert!(dashboard.contains("<!DOCTYPE html>") && dashboard.contains("bazel.fskit.app"));
+
+        // Non-loopback Host header (DNS rebinding) must be rejected with 403 on GET too.
+        let mut s = TcpStream::connect(("127.0.0.1", proxy.port())).unwrap();
+        let req = format!("GET / HTTP/1.1\r\nHost: evil.example:{}\r\nConnection: close\r\n\r\n", proxy.port());
+        s.write_all(req.as_bytes()).unwrap();
+        let mut raw = String::new();
+        s.read_to_string(&mut raw).unwrap();
+        assert!(raw.starts_with("HTTP/1.1 403 Forbidden"));
         create_blob();
         assert_eq!(request("POST", "/config/gc").0, 200);
         assert!(!blob.exists());

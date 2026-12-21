@@ -27,7 +27,7 @@
 - **Deduplicated across worktrees** — every git worktree shares `~/.bazel/cas/blobs/` (raw/uncompressed for zero-copy macOS page-cache reads, LRU-evicted at a configurable cap, default `25 GiB`).
 - **Zero-read hashing (`devfs.sha256`)** — Bazel reads 32-byte SHA-256 digests straight from the xattr (`~60 µs`) instead of reading and hashing files on disk.
 - **Bounded memory & zero indexer churn** — small dirty writes stay in RAM up to `1 MiB`/file (`1 GiB` global cap) before spilling to APFS; the mount defaults to `-o nobrowse` with `/.fseventsd/no_log` and `/.metadata_never_index` markers, and evicts idle views automatically.
-- **Native macOS UX** — instant menu bar app with live CAS cap/GC controls, upgrade remount prompts, a built-in SRE Golden-4 web dashboard (`http://127.0.0.1:9108/`), Prometheus `/metrics`, and automatic signed [Sparkle 2](https://sparkle-project.org/) updates.
+- **Native macOS UX** — instant menu bar app with live CAS cap/GC controls, upgrade remount prompts, a built-in SRE Golden-4 dashboard, Prometheus metrics, and automatic signed [Sparkle 2](https://sparkle-project.org/) updates.
 
 ## Performance
 
@@ -129,11 +129,11 @@ readlink -f bazel-out
 
 | Interface | Location / Command | Purpose |
 |---|---|---|
-| **SRE Web Dashboard** | `http://127.0.0.1:9108/` (menu `⌘M`) | Live Four Golden Signals, rate/bandwidth charts, log-scale p50–p99 latency whiskers, saturation meters, raw `/metrics` inspector |
+| **SRE Dashboard** | Menu Bar → **Open Metrics Dashboard** (`⌘M`) | Live Four Golden Signals, rate/bandwidth charts, log-scale p50–p99 latency whiskers, saturation meters, raw metrics inspector |
 | **Menu Bar App** | Automatic under `--serve` (`BAZELFS_NO_MENUBAR=1` to disable) | Status & hit rate, live **CAS Cache Cap** (`10–200 GiB` / `Custom…`), **Run GC**, **Remount Volume…** (`⌘R`), automatic upgrade remount prompt |
 | **Terminal Status** | `bazel.fskit --status` | Golden-4 snapshot, live RSS, `kern.num_vnodes` saturation warning |
-| **Prometheus / Health** | `http://127.0.0.1:9108/metrics` · `/healthz` | Standard Prometheus `0.0.4` scrape endpoint & `200`/`503` health check |
-| **Live CAS Controls** | `POST /config/cas-cap?gib=<1..1024>` · `POST /config/gc` | Loopback-only (`127.0.0.1`, CSRF-guarded); persists to `~/.bazel/cas/cas-cap-gib` |
+| **Prometheus / Health** | `bazel.fskit --metrics` · `/metrics` · `/healthz` | Standard Prometheus `0.0.4` exposition & `200`/`503` health check |
+| **Live CAS Controls** | Menu Bar or `POST /config/cas-cap?gib=<1..1024>` · `POST /config/gc` | Persists to `~/.bazel/cas/cas-cap-gib` and immediately triggers LRU GC when shrinking |
 
 ### Environment Overrides
 
