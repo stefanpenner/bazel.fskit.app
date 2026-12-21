@@ -15,7 +15,7 @@ use std::sync::Arc;
 
 use crate::tcb::core::InodeId;
 
-pub const NEG_ENTRIES_CAP: usize = 524_288; // > kern.maxvnodes across multi-worktree fleets.
+pub const NEG_ENTRIES_CAP: usize = 2_097_152; // > kern.maxvnodes across multi-worktree fleets.
 
 pub(crate) struct DetachedNegDir {
     owned: BTreeMap<Arc<[u8]>, u64>,

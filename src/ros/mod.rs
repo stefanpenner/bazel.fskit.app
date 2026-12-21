@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::task::{Context, Poll};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use prost::Message;
 use tokio::net::TcpListener;
@@ -229,7 +229,31 @@ pub struct BatchStatResponse { #[prost(message, repeated, tag = "1")] pub respon
 // Extension-Side BazelOutputService (runs inside BazelFSExtension on :8981)
 // ============================================================================
 
-struct OutputBaseState { view_id: ViewId, view_name: String }
+const DEFAULT_MAX_VIEWS: usize = 16;
+const DEFAULT_VIEW_IDLE_SECS: u64 = 30 * 60;
+const DEFAULT_VIEW_HARD_TTL_SECS: u64 = 6 * 3600;
+
+fn env_usize(name: &str, default: usize, min: usize, max: usize) -> usize {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(min, max))
+        .unwrap_or(default)
+}
+
+fn env_u64(name: &str, default: u64, min: u64, max: u64) -> u64 {
+    std::env::var(name)
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|v| v.clamp(min, max))
+        .unwrap_or(default)
+}
+
+struct OutputBaseState {
+    view_id: ViewId,
+    view_name: String,
+    last_used: Instant,
+}
 
 /// Per-build admission state serialized with `bases` under one lifecycle guard (E42/E43).
 struct ActiveBuild {
@@ -279,6 +303,9 @@ pub struct BazelRosService {
     lifecycle: Arc<(Mutex<LifecycleState>, Condvar)>,
     ext_metrics: Arc<Mutex<Option<Arc<ExtensionMetrics>>>>,
     on_revoke: Arc<Mutex<Option<RevokeHook>>>,
+    max_views: usize,
+    view_idle_ttl: Duration,
+    view_hard_ttl: Duration,
 }
 
 fn current_mount_epoch() -> u64 {
@@ -296,7 +323,17 @@ impl BazelRosService {
             lifecycle: Arc::new((Mutex::new(LifecycleState::default()), Condvar::new())),
             ext_metrics: Arc::new(Mutex::new(None)),
             on_revoke: Arc::new(Mutex::new(None)),
+            max_views: env_usize("BAZELFS_MAX_VIEWS", DEFAULT_MAX_VIEWS, 2, 256),
+            view_idle_ttl: Duration::from_secs(env_u64("BAZELFS_VIEW_IDLE_SECS", DEFAULT_VIEW_IDLE_SECS, 1, 86_400)),
+            view_hard_ttl: Duration::from_secs(env_u64("BAZELFS_VIEW_HARD_TTL_SECS", DEFAULT_VIEW_HARD_TTL_SECS, 1, 7 * 86_400)),
         }
+    }
+
+    pub fn with_view_eviction(mut self, max_views: usize, idle_ttl: Duration, hard_ttl: Duration) -> Self {
+        self.max_views = max_views.max(1);
+        self.view_idle_ttl = idle_ttl;
+        self.view_hard_ttl = hard_ttl;
+        self
     }
 
     pub fn new_with_remote(
@@ -361,16 +398,18 @@ impl BazelRosService {
             rf.apply_start_build_args(&args.remote_cache, &args.instance_name);
         }
         // E42/E43: Serialize base lookup/creation, prior-build drain, clean-check, and registration atomically.
+        let now = Instant::now();
         let (lock, cvar) = &*self.lifecycle;
         let mut lc = lock.lock().unwrap();
-        let (view_id, view_name, is_existing) = if let Some(existing) = lc.bases.get(&req.output_base_id) {
+        let (view_id, view_name, is_existing) = if let Some(existing) = lc.bases.get_mut(&req.output_base_id) {
+            existing.last_used = now;
             (existing.view_id, existing.view_name.clone(), true)
         } else {
             let view_num = self.view_gen.fetch_add(1, Ordering::SeqCst);
             let vname = format!("{}_{}_{view_num}", req.output_base_id, self.mount_epoch);
             let vid = self.core.create_view(vname.as_bytes())
                 .map_err(|e| Box::new(Status::internal(format!("create_view failed: {e:?}"))))?;
-            lc.bases.insert(req.output_base_id.clone(), OutputBaseState { view_id: vid, view_name: vname.clone() });
+            lc.bases.insert(req.output_base_id.clone(), OutputBaseState { view_id: vid, view_name: vname.clone(), last_used: now });
             (vid, vname, false)
         };
         if is_existing {
@@ -379,14 +418,15 @@ impl BazelRosService {
         // Per Bazel proto: starting a new build on output_base_id supersedes any unfinalized build on that view.
         lc.builds.retain(|_, b| b.view_id != view_id);
         // Re-check base wasn't cleaned while draining; if cleaned, create fresh view.
-        let (view_id, view_name, is_existing) = if lc.bases.get(&req.output_base_id).is_some_and(|b| b.view_id == view_id) {
+        let (view_id, view_name, is_existing) = if let Some(existing) = lc.bases.get_mut(&req.output_base_id).filter(|b| b.view_id == view_id) {
+            existing.last_used = now;
             (view_id, view_name, is_existing)
         } else {
             let view_num = self.view_gen.fetch_add(1, Ordering::SeqCst);
             let vname = format!("{}_{}_{view_num}", req.output_base_id, self.mount_epoch);
             let vid = self.core.create_view(vname.as_bytes())
                 .map_err(|e| Box::new(Status::internal(format!("create_view failed: {e:?}"))))?;
-            lc.bases.insert(req.output_base_id.clone(), OutputBaseState { view_id: vid, view_name: vname.clone() });
+            lc.bases.insert(req.output_base_id.clone(), OutputBaseState { view_id: vid, view_name: vname.clone(), last_used: now });
             (vid, vname, false)
         };
         let initial_output_path_contents = if is_existing {
@@ -398,7 +438,11 @@ impl BazelRosService {
             None
         };
         lc.builds.insert(req.build_id, ActiveBuild { view_id, view_name: view_name.clone(), active_stages: 0, closed: false });
+        let evicted_views = self.collect_evictable_views(&mut lc, view_id, now);
         drop(lc);
+        for evicted_vid in evicted_views {
+            let _ = self.core.drop_view(evicted_vid);
+        }
         let output_path_suffix = if req.output_path_prefix.is_empty() {
             self.mount_root.join(&view_name).to_string_lossy().into_owned()
         } else {
@@ -518,6 +562,28 @@ impl BazelRosService {
 
     fn handle_stage_artifacts(&self, req: StageArtifactsRequest) -> RpcResult<StageArtifactsResponse> {
         Ok(self.handle_stage_artifacts_internal(req)?.response.unwrap_or_default())
+    }
+
+    fn collect_evictable_views(&self, lc: &mut LifecycleState, keep_vid: ViewId, now: Instant) -> Vec<ViewId> {
+        let active_vids: HashSet<ViewId> = lc.builds.values().map(|b| b.view_id).collect();
+        let mut idle: Vec<(Instant, String, ViewId)> = lc
+            .bases
+            .iter()
+            .filter(|(_, st)| st.view_id != keep_vid && !active_vids.contains(&st.view_id))
+            .map(|(k, st)| (st.last_used, k.clone(), st.view_id))
+            .collect();
+        idle.sort_by_key(|(ts, _, _)| *ts);
+
+        let mut evicted = Vec::new();
+        for (ts, key, vid) in idle {
+            let age = now.saturating_duration_since(ts);
+            let over_hard_ttl = age >= self.view_hard_ttl;
+            let over_soft_cap = lc.bases.len() > self.max_views && age >= self.view_idle_ttl;
+            if (over_hard_ttl || over_soft_cap) && lc.bases.remove(&key).is_some() {
+                evicted.push(vid);
+            }
+        }
+        evicted
     }
 
     fn handle_finalize_artifacts(&self, _req: FinalizeArtifactsRequest) -> RpcResult<FinalizeArtifactsResponse> {

@@ -845,3 +845,72 @@ fn check_large_batch_stat(addr: SocketAddr, mount: PathBuf) {
         }
     });
 }
+
+#[test]
+fn ros_idle_stale_views_evicted_while_active_views_survive() {
+    let base = tmp_dir("idle_view_evict");
+    let cas = Arc::new(CasStore::open(base.join("cas")).unwrap());
+    let core = Arc::new(FsCore::new(
+        Arc::clone(&cas),
+        Arc::new(devfs::tcb::cas::NoopFetcher),
+        501,
+        20,
+    ));
+    let svc = BazelRosService::new(Arc::clone(&core), base.join("mnt")).with_view_eviction(
+        2,
+        std::time::Duration::from_millis(20),
+        std::time::Duration::from_secs(3600),
+    );
+    let ros = RosServer::start_service("127.0.0.1:0", svc).unwrap();
+    let uri = format!("http://127.0.0.1:{}", ros.addr().port());
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+
+    rt.block_on(async {
+        let ch = Endpoint::from_shared(uri.clone()).unwrap().connect().await.unwrap();
+        let mut grpc = Grpc::new(ch);
+
+        async fn start(grpc: &mut Grpc<tonic::transport::Channel>, ob: &str, bid: &str) {
+            grpc.ready().await.unwrap();
+            grpc.unary(
+                tonic::Request::new(StartBuildRequest {
+                    version: 1,
+                    output_base_id: ob.into(),
+                    build_id: bid.into(),
+                    args: None,
+                    output_path_prefix: "/mnt".into(),
+                    output_path_aliases: Default::default(),
+                }),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/StartBuild"),
+                ProstCodec::<StartBuildRequest, StartBuildResponse>::default(),
+            )
+            .await
+            .unwrap();
+        }
+        async fn finalize(grpc: &mut Grpc<tonic::transport::Channel>, bid: &str) {
+            grpc.ready().await.unwrap();
+            grpc.unary(
+                tonic::Request::new(FinalizeBuildRequest { build_id: bid.into(), build_successful: true }),
+                PathAndQuery::from_static("/bazel_output_service.BazelOutputService/FinalizeBuild"),
+                ProstCodec::<FinalizeBuildRequest, FinalizeBuildResponse>::default(),
+            )
+            .await
+            .unwrap();
+        }
+
+        // View 1 finalized (idle); View 2 stays active (unfinalized).
+        start(&mut grpc, "ob_idle_1", "b1").await;
+        finalize(&mut grpc, "b1").await;
+        start(&mut grpc, "ob_active_2", "b2").await;
+        assert_eq!(core.telemetry_snapshot().active_views, 2);
+
+        tokio::time::sleep(std::time::Duration::from_millis(35)).await;
+
+        // Starting View 3 pushes count > max_views(2): ob_idle_1 must be evicted, ob_active_2 preserved.
+        start(&mut grpc, "ob_new_3", "b3").await;
+        assert_eq!(core.telemetry_snapshot().active_views, 2);
+    });
+
+    core.check_invariants().unwrap();
+    ros.shutdown();
+    let _ = fs::remove_dir_all(&base);
+}

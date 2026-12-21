@@ -76,8 +76,24 @@ pub enum PathStat {
     Dir,
 }
 
-const INLINE_DIRTY_LIMIT: u64 = 256 * 1024; // Per-file RAM threshold (<=256 KiB); larger spills to APFS.
-const MAX_TOTAL_DIRTY_MEM: u64 = 256 * 1024 * 1024; // Global in-RAM dirty cap (256 MiB); excess spills to APFS.
+const INLINE_DIRTY_LIMIT: u64 = 1024 * 1024; // Per-file RAM threshold (<=1 MiB); larger spills to APFS.
+const MAX_TOTAL_DIRTY_MEM: u64 = 1024 * 1024 * 1024; // Default global in-RAM dirty cap (1 GiB); excess spills to APFS.
+
+fn env_dirty_mem_limit() -> u64 {
+    std::env::var("BAZELFS_DIRTY_MEM_MIB")
+        .ok()
+        .and_then(|s| s.trim().parse::<u64>().ok())
+        .map(|mib| mib.clamp(16, 16_384) * 1024 * 1024)
+        .unwrap_or(MAX_TOTAL_DIRTY_MEM)
+}
+
+fn env_neg_entries_cap() -> usize {
+    std::env::var("BAZELFS_NEG_ENTRIES_CAP")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|n| n.clamp(4_096, 8_388_608))
+        .unwrap_or(NEG_ENTRIES_CAP)
+}
 
 #[derive(Default)]
 struct DirtyBudget {
@@ -492,6 +508,7 @@ pub struct FsCore {
     gid: u32,
     backing_seq: AtomicU64,
     dirty_budget: Arc<DirtyBudget>,
+    dirty_mem_limit: u64,
     /// Lock-order invariant: always acquire `state` before `neg_entries` (never reverse).
     state: RwLock<State>,
     neg_entries: Mutex<NegTracker>,
@@ -570,13 +587,19 @@ impl FsCore {
         Self {
             cas, fetcher, uid, gid, backing_seq: AtomicU64::new(1),
             dirty_budget,
+            dirty_mem_limit: env_dirty_mem_limit(),
             state: RwLock::new(st),
-            neg_entries: Mutex::new(NegTracker::new(NEG_ENTRIES_CAP)),
+            neg_entries: Mutex::new(NegTracker::new(env_neg_entries_cap())),
         }
     }
 
     pub fn with_neg_cap(self, cap: usize) -> Self {
         *self.neg_entries.lock().unwrap() = NegTracker::new(cap);
+        self
+    }
+
+    pub fn with_dirty_mem_limit(mut self, bytes: u64) -> Self {
+        self.dirty_mem_limit = bytes.max(1);
         self
     }
 
@@ -599,7 +622,7 @@ impl FsCore {
             cas_evicted_bytes,
             cas_max_disk_bytes: self.cas.max_disk_bytes(),
             dirty_mem_bytes: self.dirty_budget.mem_bytes(),
-            dirty_mem_cap_bytes: MAX_TOTAL_DIRTY_MEM,
+            dirty_mem_cap_bytes: self.dirty_mem_limit,
             dirty_disk_files: self.dirty_budget.disk_files.load(Ordering::Relaxed),
             dirty_spills_total: self.dirty_budget.spills.load(Ordering::Relaxed),
         }
@@ -1284,7 +1307,7 @@ impl FsCore {
                 let est = target_end.max(size);
                 let delta = est.saturating_sub(size);
                 let over_cap = est > INLINE_DIRTY_LIMIT
-                    || self.dirty_budget.mem_bytes().saturating_add(delta) > MAX_TOTAL_DIRTY_MEM;
+                    || self.dirty_budget.mem_bytes().saturating_add(delta) > self.dirty_mem_limit;
                 if backing.is_mem() && over_cap {
                     let disk = Arc::new(Backing::new_disk(
                         self.cas.dirty_dir(),
@@ -1322,7 +1345,7 @@ impl FsCore {
                 };
                 let final_est = target_end.max(copy_len);
                 let fits_ram = final_est <= INLINE_DIRTY_LIMIT
-                    && self.dirty_budget.mem_bytes().saturating_add(final_est) <= MAX_TOTAL_DIRTY_MEM;
+                    && self.dirty_budget.mem_bytes().saturating_add(final_est) <= self.dirty_mem_limit;
                 let backing = if fits_ram {
                     Arc::new(Backing::new_mem(Arc::clone(&self.dirty_budget)))
                 } else {

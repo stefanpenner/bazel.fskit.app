@@ -280,8 +280,8 @@ fn l3_b08_drop_view_reclaims_dirty_backings() {
     let vid = core.create_view(b"v2").unwrap();
     let (vdir, _) = core.lookup(core.root_ino(), b"v2").unwrap();
     let (d_ino, _) = core.create(vdir, b"dirty.bin", 0o644).unwrap();
-    // Write >256 KiB to force APFS dirty spill file.
-    core.write(d_ino, 0, &vec![0xAB; 300 * 1024]).unwrap();
+    // Write >1 MiB (INLINE_DIRTY_LIMIT) to force APFS dirty spill file.
+    core.write(d_ino, 0, &vec![0xAB; 1024 * 1024 + 4096]).unwrap();
     assert_eq!(core.telemetry_snapshot().dirty_disk_files, 1);
 
     core.drop_view(vid).unwrap();
@@ -1406,4 +1406,32 @@ fn cas_open_preserves_other_pid_scratch_and_sweep_respects_liveness() {
     assert!(other_d.exists(), "unparsed filename must survive sweep");
     assert!(!dead_d.exists(), "dead PID dirty file must be swept");
     assert!(!dead_t.exists(), "dead PID tmp file must be swept");
+}
+
+#[test]
+fn dirty_mem_limit_and_neg_cap_defaults_and_spill_boundary() {
+    let dir = CleanupDir(tmp_dir("dirty_cap_defaults"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let core_default = FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20);
+    let snap_def = core_default.telemetry_snapshot();
+    assert_eq!(snap_def.dirty_mem_cap_bytes, 1024 * 1024 * 1024);
+    assert_eq!(snap_def.neg_entries_cap, 2_097_152);
+
+    // Custom small dirty RAM limit spills the second 64 KiB file to APFS cleanly.
+    let core = FsCore::new(Arc::clone(&cas), Arc::new(NoopFetcher), 501, 20)
+        .with_dirty_mem_limit(80 * 1024);
+    assert_eq!(core.telemetry_snapshot().dirty_mem_cap_bytes, 80 * 1024);
+    let vid = core.create_view(b"v").unwrap();
+    let (vdir, _) = core.lookup(core.root_ino(), b"v").unwrap();
+    let (f1, _) = core.create(vdir, b"f1", 0o644).unwrap();
+    let (f2, _) = core.create(vdir, b"f2", 0o644).unwrap();
+    let payload = vec![0xABu8; 64 * 1024];
+    core.write(f1, 0, &payload).unwrap();
+    assert_eq!(core.telemetry_snapshot().dirty_disk_files, 0);
+    core.write(f2, 0, &payload).unwrap();
+    assert_eq!(core.telemetry_snapshot().dirty_disk_files, 1);
+    assert_eq!(core.telemetry_snapshot().dirty_spills_total, 1);
+    core.drop_view(vid).unwrap();
+    assert_eq!(core.telemetry_snapshot().dirty_disk_files, 0);
+    core.check_invariants().unwrap();
 }
