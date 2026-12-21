@@ -109,23 +109,9 @@ impl CasStore {
         for d in [&blobs_dir, &tmp_dir, &dirty_dir] {
             fs::create_dir_all(d).map_err(io_err)?;
         }
-        // Sweep orphaned dirty/tmp files from previous (dead) mount processes.
-        let my_pid = std::process::id().to_string();
-        for dir in [&dirty_dir, &tmp_dir] {
-            if let Ok(entries) = fs::read_dir(dir) {
-                for e in entries.flatten() {
-                    let name = e.file_name();
-                    let s = name.to_string_lossy();
-                    let is_mine = s
-                        .split('_')
-                        .nth(1)
-                        .is_some_and(|pid_part| pid_part == my_pid);
-                    if !is_mine {
-                        let _ = fs::remove_file(e.path());
-                    }
-                }
-            }
-        }
+        // NOTE: Do NOT sweep `dirty/` or `tmp/` in generic `CasStore::open()` — secondary processes
+        // (tests, CLI tools, verifiers) opening a live mount's CAS would otherwise unlink active
+        // extension dirty backing files! Mount owners explicitly call `sweep_orphaned_scratch`.
         let initial_bytes = scan_blobs_bytes(&blobs_dir);
         let cap_path = root.join("cas-cap-gib");
         let max_bytes = env_cap.or_else(|| {
@@ -273,6 +259,32 @@ impl CasStore {
 
     pub fn dirty_dir(&self) -> &Path {
         &self.dirty_dir
+    }
+
+    /// Removes orphaned `d_<pid>_*` / `t_<pid>_*` scratch files whose owning PID is confirmed dead.
+    /// Must only be invoked by the mount owner (never generic `CasStore::open()`), and never
+    /// touches files belonging to the current process, live PIDs, or unparseable names.
+    pub fn sweep_orphaned_scratch(&self, is_pid_alive: impl Fn(u32) -> bool) -> usize {
+        let my_pid = std::process::id();
+        let mut removed = 0usize;
+        for dir in [&self.dirty_dir, &self.tmp_dir] {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    let name = e.file_name();
+                    let s = name.to_string_lossy();
+                    let Some(owner_pid) = s.split('_').nth(1).and_then(|p| p.parse::<u32>().ok()) else {
+                        continue;
+                    };
+                    if owner_pid == my_pid || is_pid_alive(owner_pid) {
+                        continue;
+                    }
+                    if fs::remove_file(e.path()).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        removed
     }
 
     pub fn hash_ops(&self) -> u64 {

@@ -176,17 +176,34 @@ int main(int argc, const char *argv[]) {
             CHECK(system(cmd) == 0, "StartBuild gRPC failed on port %u", (unsigned)ros_port);
         }
 
-        // Locate the newly created view directory under root_ino.
+        // Locate the newly created view directory under root_ino (alongside .fseventsd and .metadata_never_index).
+        CHECK(root_ino == FSItemIDRootDirectory, "expected root_ino == FSItemIDRootDirectory (2), got %llu",
+              (unsigned long long)root_ino);
         DevFsNameEntry root_entries[8];
         size_t root_count = 0;
         bool root_eof = false;
         uint64_t root_ver = 0;
         CHECK(devfs_readdir_names(h, root_ino, 0, false, root_entries, 8, &root_count, &root_eof, &root_ver) == 0,
               "devfs_readdir_names(root) failed");
-        CHECK(root_count == 1, "expected 1 view under root, got %zu", root_count);
+        CHECK(root_count == 3, "expected 3 root entries (.fseventsd, .metadata_never_index, 1 view), got %zu", root_count);
+
+        size_t view_idx = root_count;
+        bool saw_fsevents = false;
+        bool saw_never_index = false;
+        for (size_t i = 0; i < root_count; i++) {
+            if (root_entries[i].name_len == 10 && memcmp(root_entries[i].name, ".fseventsd", 10) == 0) {
+                saw_fsevents = true;
+            } else if (root_entries[i].name_len == 21 && memcmp(root_entries[i].name, ".metadata_never_index", 21) == 0) {
+                saw_never_index = true;
+            } else {
+                view_idx = i;
+            }
+        }
+        CHECK(saw_fsevents && saw_never_index && view_idx < root_count,
+              "missing expected root markers or view directory");
 
         DevFsAttr view_attr = {0};
-        CHECK(devfs_lookup(h, root_ino, root_entries[0].name, root_entries[0].name_len, &view_attr) == 0,
+        CHECK(devfs_lookup(h, root_ino, root_entries[view_idx].name, root_entries[view_idx].name_len, &view_attr) == 0,
               "devfs_lookup(view) failed");
         DevFsAttr dir_attr = {0}, parent_attr = {0};
         const char *dname = "bench_dir";

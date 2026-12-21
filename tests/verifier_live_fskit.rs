@@ -27,6 +27,15 @@ fn live_fskit_tree_neg_dentry_0555_large_batch_and_readdir_delete() {
         .map(PathBuf::from)
         .unwrap_or_else(|_| PathBuf::from(&home).join(".bazel/cas"));
     assert!(mnt.exists(), "mnt missing");
+    // 0. Root volume opt-out markers (`/.fseventsd/no_log` + `/.metadata_never_index`) must exist as 0-byte read-only files.
+    for marker in [".fseventsd/no_log", ".metadata_never_index"] {
+        let p = mnt.join(marker);
+        let meta = fs::symlink_metadata(&p)
+            .unwrap_or_else(|e| panic!("missing volume opt-out marker {}: {e}", p.display()));
+        assert!(meta.is_file(), "marker {} must be a regular file", p.display());
+        assert_eq!(meta.len(), 0, "marker {} must be empty", p.display());
+        assert!(fs::write(&p, b"nope").is_err(), "marker {} must be read-only", p.display());
+    }
 
     let cas = devfs::tcb::cas::CasStore::open(&cas_root).unwrap();
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
@@ -305,5 +314,8 @@ fn live_fskit_tree_neg_dentry_0555_large_batch_and_readdir_delete() {
             .await
             .unwrap()
             .into_inner();
+        // Markers must survive Clean.
+        assert!(fs::symlink_metadata(mnt.join(".fseventsd/no_log")).is_ok());
+        assert!(fs::symlink_metadata(mnt.join(".metadata_never_index")).is_ok());
     });
 }

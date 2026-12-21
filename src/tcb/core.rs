@@ -15,7 +15,9 @@ use crate::tcb::neg::{DetachedNegDir, NegTracker};
 pub type InodeId = u64;
 pub type ViewId = u64;
 
-const ROOT_INO: InodeId = 1;
+// Matches Apple FSKit's `FSItemIDRootDirectory = 2` (0 = Invalid, 1 = ParentOfRoot)
+// so no root child can ever collide with FSKit's reserved special identifiers.
+const ROOT_INO: InodeId = 2;
 const ROOT_VIEW: ViewId = 0;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -498,19 +500,77 @@ pub struct FsCore {
 impl FsCore {
     pub fn new(cas: Arc<CasStore>, fetcher: Arc<dyn Fetcher>, uid: u32, gid: u32) -> Self {
         let now = TimeSpec::now();
+        let dirty_budget = Arc::new(DirtyBudget::default());
         let mut inodes = HashMap::new();
         inodes.insert(ROOT_INO, Inode::new(ROOT_INO, ROOT_VIEW, 0o555, 2, uid, gid, now, InodeKind::Dir(DirData::new(ROOT_INO))));
+        let mut st = State {
+            next_ino: ROOT_INO + 1,
+            next_view: 1,
+            next_bust_seq: 0,
+            views: HashMap::new(),
+            inodes,
+            detached_by_view: HashMap::new(),
+        };
+        // Pre-populate read-only macOS volume opt-out markers under ROOT_VIEW before activation:
+        // - `/.fseventsd/no_log` instructs macOS `fseventsd` to disable persistent event logging on this volume.
+        // - `/.metadata_never_index` instructs Spotlight (`mds`) to skip indexing this ephemeral mount.
+        // Zero-length in-memory Dirty backings allocate 0 bytes from `dirty_budget` and 0 CAS/APFS objects,
+        // while `ROOT_VIEW` structurally rejects every mutation with `FsError::ReadOnly`.
+        let fsevents_dir_ino = st.alloc_ino();
+        let fsevents_dir = Inode::new(
+            fsevents_dir_ino,
+            ROOT_VIEW,
+            0o555,
+            2,
+            uid,
+            gid,
+            now,
+            InodeKind::Dir(DirData::new(ROOT_INO)),
+        );
+        st.attach_child(None, ROOT_INO, b".fseventsd", fsevents_dir, true, now);
+
+        let no_log_ino = st.alloc_ino();
+        let no_log_file = Inode::new(
+            no_log_ino,
+            ROOT_VIEW,
+            0o444,
+            1,
+            uid,
+            gid,
+            now,
+            InodeKind::File {
+                state: FileState::Dirty {
+                    backing: Arc::new(Backing::new_mem(Arc::clone(&dirty_budget))),
+                    size: 0,
+                },
+                write_lock: None,
+            },
+        );
+        st.attach_child(None, fsevents_dir_ino, b"no_log", no_log_file, false, now);
+
+        let never_index_ino = st.alloc_ino();
+        let never_index_file = Inode::new(
+            never_index_ino,
+            ROOT_VIEW,
+            0o444,
+            1,
+            uid,
+            gid,
+            now,
+            InodeKind::File {
+                state: FileState::Dirty {
+                    backing: Arc::new(Backing::new_mem(Arc::clone(&dirty_budget))),
+                    size: 0,
+                },
+                write_lock: None,
+            },
+        );
+        st.attach_child(None, ROOT_INO, b".metadata_never_index", never_index_file, false, now);
+
         Self {
             cas, fetcher, uid, gid, backing_seq: AtomicU64::new(1),
-            dirty_budget: Arc::new(DirtyBudget::default()),
-            state: RwLock::new(State {
-                next_ino: ROOT_INO + 1,
-                next_view: 1,
-                next_bust_seq: 0,
-                views: HashMap::new(),
-                inodes,
-                detached_by_view: HashMap::new(),
-            }),
+            dirty_budget,
+            state: RwLock::new(st),
             neg_entries: Mutex::new(NegTracker::new(NEG_ENTRIES_CAP)),
         }
     }

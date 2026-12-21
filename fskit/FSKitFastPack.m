@@ -11,7 +11,7 @@ static inline FSItemType devfs_to_fs_item_type(uint32_t ftype) {
 static inline FSItemAttributes *devfs_to_fs_attributes(const DevFsAttr *a) {
     FSItemAttributes *attrs = [[FSItemAttributes alloc] init];
     attrs.fileID = (FSItemID)a->ino;
-    attrs.parentID = (FSItemID)a->parent_ino;
+    attrs.parentID = (a->ino == FSItemIDRootDirectory) ? FSItemIDParentOfRoot : (FSItemID)a->parent_ino;
     attrs.type = devfs_to_fs_item_type(a->ftype);
     attrs.mode = a->mode;
     attrs.linkCount = a->nlink;

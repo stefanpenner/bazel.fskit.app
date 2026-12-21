@@ -132,6 +132,26 @@ unsafe fn write_attr(out: *mut DevFsAttr, a: Attr) {
 
 // ---- Lifecycle & Host Proxy ----
 
+fn pid_is_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return true;
+    }
+    let Ok(cpid) = std::ffi::c_int::try_from(pid) else {
+        return true;
+    };
+    unsafe extern "C" {
+        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
+    }
+    // SAFETY: `kill(pid, 0)` performs a POSIX process existence probe without sending a signal.
+    let rc = unsafe { kill(cpid, 0) };
+    if rc == 0 {
+        return true;
+    }
+    // Only ESRCH (3 on macOS/BSD/Linux) confirms the PID does not exist; treat EPERM or other
+    // errors conservatively as alive so we never delete an active process's scratch files.
+    std::io::Error::last_os_error().raw_os_error() != Some(3)
+}
+
 /// Opens a `DevFsHandle` backed by a local CAS, REv2 `ByteStream` fetcher, and in-process Bazel ROS server.
 ///
 /// # Safety
@@ -152,6 +172,7 @@ pub unsafe extern "C" fn devfs_open_with_ros(
     let Some(cas_str) = opt_cstr(cas_root) else { return std::ptr::null_mut(); };
     let mount_path = opt_cstr(mount_root).map(PathBuf::from).unwrap_or_default();
     let Ok(cas) = CasStore::open(&cas_str).map(Arc::new) else { return std::ptr::null_mut(); };
+    cas.sweep_orphaned_scratch(pid_is_alive);
     let mut cfg = RemoteCasConfig {
         endpoint: opt_cstr(remote_cache_uri),
         tls_ca_path: opt_cstr(tls_ca_path).map(PathBuf::from),

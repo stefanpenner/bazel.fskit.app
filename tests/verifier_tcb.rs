@@ -1266,3 +1266,144 @@ fn m3_m4_t12_t14_direct_read_into_poisoned_buf_and_remove_errno_precedence() {
     assert_eq!(core.readdir_names(vdir, u64::MAX, 16, true).unwrap_err(), FsError::InvalidInput);
     core.check_invariants().unwrap();
 }
+
+#[test]
+fn root_fsevents_and_spotlight_markers_are_readonly_and_survive_views() {
+    let dir = CleanupDir(tmp_dir("root_markers"));
+    let cas = Arc::new(CasStore::open(&dir.0).unwrap());
+    let fetcher = Arc::new(MapFetcher::new(Duration::ZERO));
+    let core = FsCore::new(Arc::clone(&cas), fetcher.clone(), 501, 20);
+
+    // Root matches Apple FSKit FSItemIDRootDirectory (2), so no child collides with 0/1/2.
+    let root = core.root_ino();
+    assert_eq!(root, 2);
+    let root_attr = core.getattr(root).unwrap();
+    assert_eq!(root_attr.ftype, FileType::Dir);
+    assert_eq!(root_attr.mode, 0o555);
+    assert_eq!(root_attr.nlink, 3); // `.`, `..`, `.fseventsd`
+
+    let snap = core.telemetry_snapshot();
+    assert_eq!(snap.active_views, 0);
+    assert_eq!(snap.inodes_total, 4);
+    assert_eq!(snap.dirty_mem_bytes, 0);
+    assert_eq!(snap.dirty_disk_files, 0);
+
+    let (fsev_dir, fsev_attr) = core.lookup(root, b".fseventsd").unwrap();
+    assert!(fsev_dir > 2);
+    assert_eq!(fsev_attr.ftype, FileType::Dir);
+    assert_eq!(fsev_attr.mode, 0o555);
+    assert_eq!(fsev_attr.nlink, 2);
+
+    let (no_log, no_log_attr) = core.lookup(fsev_dir, b"no_log").unwrap();
+    assert!(no_log > 2);
+    assert_eq!(no_log_attr.ftype, FileType::Reg);
+    assert_eq!(no_log_attr.mode, 0o444);
+    assert_eq!(no_log_attr.size, 0);
+    assert_eq!(no_log_attr.nlink, 1);
+
+    let (never_idx, never_idx_attr) = core.lookup(root, b".metadata_never_index").unwrap();
+    assert!(never_idx > 2);
+    assert_eq!(never_idx_attr.ftype, FileType::Reg);
+    assert_eq!(never_idx_attr.mode, 0o444);
+    assert_eq!(never_idx_attr.size, 0);
+    assert_eq!(never_idx_attr.nlink, 1);
+
+    // Zero-byte reads complete locally with 0 fetcher calls and 0 dirty budget impact.
+    for ino in [no_log, never_idx] {
+        let (bytes, eof, _) = core.read(ino, 0, 64).unwrap();
+        assert!(bytes.is_empty() && eof);
+        let (bytes_l, eof_l, _) = core.read_local_only(ino, 0, 64).unwrap();
+        assert!(bytes_l.is_empty() && eof_l);
+    }
+    assert_eq!(fetcher.fetch_count(), 0);
+
+    // Reserved names cannot be hijacked by views.
+    assert_eq!(core.create_view(b".fseventsd").unwrap_err(), FsError::AlreadyExists);
+    assert_eq!(core.create_view(b".metadata_never_index").unwrap_err(), FsError::AlreadyExists);
+
+    // Every mutation on ROOT_VIEW directories/files is rejected with ReadOnly.
+    assert_eq!(core.create(root, b"x", 0o644).unwrap_err(), FsError::ReadOnly);
+    assert_eq!(core.mkdir(root, b"d", 0o755).unwrap_err(), FsError::ReadOnly);
+    assert_eq!(core.symlink(root, b"s", b"t").unwrap_err(), FsError::ReadOnly);
+    assert_eq!(core.remove(root, b".metadata_never_index").unwrap_err(), FsError::ReadOnly);
+    assert_eq!(core.rmdir(root, b".fseventsd").unwrap_err(), FsError::ReadOnly);
+    assert_eq!(core.create(fsev_dir, b"log1", 0o644).unwrap_err(), FsError::ReadOnly);
+    assert_eq!(core.remove(fsev_dir, b"no_log").unwrap_err(), FsError::ReadOnly);
+    assert_eq!(core.write(no_log, 0, b"x").unwrap_err(), FsError::ReadOnly);
+    assert_eq!(core.write(never_idx, 0, b"x").unwrap_err(), FsError::ReadOnly);
+    assert_eq!(
+        core.setattr(no_log, SetAttr { mode: Some(0o644), ..Default::default() }).unwrap_err(),
+        FsError::ReadOnly
+    );
+    assert_eq!(
+        core.setattr(no_log, SetAttr { size: Some(10), ..Default::default() }).unwrap_err(),
+        FsError::ReadOnly
+    );
+
+    // Paginated readdir / readdir_names on root & .fseventsd.
+    let mut seen_root = Vec::new();
+    let mut cookie = 0u64;
+    loop {
+        let (batch, eof, _) = core.readdir_names(root, cookie, 1, true).unwrap();
+        for e in &batch {
+            seen_root.push(e.name.to_vec());
+            cookie = e.cookie;
+        }
+        if eof { break; }
+    }
+    assert_eq!(seen_root[0], b".");
+    assert_eq!(seen_root[1], b"..");
+    assert!(seen_root.contains(&b".fseventsd".to_vec()));
+    assert!(seen_root.contains(&b".metadata_never_index".to_vec()));
+
+    let (fsev_entries, fsev_eof, _) = core.readdir(fsev_dir, 0, 16).unwrap();
+    assert!(fsev_eof);
+    assert_eq!(fsev_entries.len(), 1);
+    assert_eq!(fsev_entries[0].name, b"no_log");
+
+    // Rename across views or into/out of ROOT_VIEW is rejected; markers survive view create + drop.
+    let vid = core.create_view(b"v_temp").unwrap();
+    let (vdir, _) = core.lookup(root, b"v_temp").unwrap();
+    assert_eq!(core.getattr(root).unwrap().nlink, 4);
+    core.create(vdir, b"a.txt", 0o644).unwrap();
+    assert_eq!(core.rename(vdir, b"a.txt", fsev_dir, b"a.txt").unwrap_err(), FsError::ReadOnly);
+    assert_eq!(core.rename(fsev_dir, b"no_log", vdir, b"no_log").unwrap_err(), FsError::ReadOnly);
+    core.drop_view(vid).unwrap();
+    assert_eq!(core.getattr(root).unwrap().nlink, 3);
+    assert_eq!(core.lookup(fsev_dir, b"no_log").unwrap().0, no_log);
+    assert_eq!(core.lookup(root, b".metadata_never_index").unwrap().0, never_idx);
+    core.check_invariants().unwrap();
+}
+
+#[test]
+fn cas_open_preserves_other_pid_scratch_and_sweep_respects_liveness() {
+    let dir = CleanupDir(tmp_dir("cas_sweep"));
+    let dirty = dir.0.join("dirty");
+    let tmp = dir.0.join("tmp");
+    fs::create_dir_all(&dirty).unwrap();
+    fs::create_dir_all(&tmp).unwrap();
+
+    let live_d = dirty.join("d_424242_1");
+    let dead_d = dirty.join("d_999999_2");
+    let other_d = dirty.join("keep_me");
+    let live_t = tmp.join("t_424242_1");
+    let dead_t = tmp.join("t_999999_2");
+    for p in [&live_d, &dead_d, &other_d, &live_t, &dead_t] {
+        fs::write(p, b"payload").unwrap();
+    }
+
+    // Generic CasStore::open() must NEVER unlink another process's active dirty/tmp files.
+    let cas = CasStore::open(&dir.0).unwrap();
+    for p in [&live_d, &dead_d, &other_d, &live_t, &dead_t] {
+        assert!(p.exists(), "CasStore::open() unexpectedly deleted {}", p.display());
+    }
+
+    // Explicit mount-owner sweep removes ONLY confirmed-dead PIDs.
+    let removed = cas.sweep_orphaned_scratch(|pid| pid == 424242);
+    assert_eq!(removed, 2);
+    assert!(live_d.exists(), "live PID dirty file must survive sweep");
+    assert!(live_t.exists(), "live PID tmp file must survive sweep");
+    assert!(other_d.exists(), "unparsed filename must survive sweep");
+    assert!(!dead_d.exists(), "dead PID dirty file must be swept");
+    assert!(!dead_t.exists(), "dead PID tmp file must be swept");
+}

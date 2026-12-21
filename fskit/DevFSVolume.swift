@@ -243,7 +243,9 @@ public final class DevFSVolume: FSVolume,
     private static func toFSAttributes(_ a: DevFsAttr) -> FSItem.Attributes {
         let attrs = FSItem.Attributes()
         attrs.fileID = FSItem.Identifier(a.ino)
-        attrs.parentID = FSItem.Identifier(a.parent_ino)
+        attrs.parentID = (a.ino == FSItem.Identifier.rootDirectory.rawValue)
+            ? .parentOfRoot
+            : FSItem.Identifier(a.parent_ino)
         attrs.type = toFSItemType(a.ftype)
         attrs.mode = a.mode
         attrs.linkCount = a.nlink

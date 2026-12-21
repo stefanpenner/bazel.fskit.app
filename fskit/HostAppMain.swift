@@ -414,12 +414,20 @@ struct DevFSHostApp {
         if !out.contains(" on \(mountRoot) (bazelfs,") {
             let mnt = Process()
             mnt.executableURL = URL(fileURLWithPath: "/sbin/mount")
-            mnt.arguments = ["-F", "-t", "bazelfs", casRoot, mountRoot]
+            mnt.arguments = ["-F", "-t", "bazelfs", "-o", "nobrowse", casRoot, mountRoot]
             try? mnt.run()
             mnt.waitUntilExit()
             if mnt.terminationStatus != 0 {
-                fputs("bazel.fskit.app: mount -F -t bazelfs failed (rc=\(mnt.terminationStatus))\n", stderr)
-                exit(mnt.terminationStatus)
+                fputs("bazel.fskit.app: mount -o nobrowse returned rc=\(mnt.terminationStatus), retrying without -o nobrowse\n", stderr)
+                let fallback = Process()
+                fallback.executableURL = URL(fileURLWithPath: "/sbin/mount")
+                fallback.arguments = ["-F", "-t", "bazelfs", casRoot, mountRoot]
+                try? fallback.run()
+                fallback.waitUntilExit()
+                if fallback.terminationStatus != 0 {
+                    fputs("bazel.fskit.app: mount -F -t bazelfs failed (rc=\(fallback.terminationStatus))\n", stderr)
+                    exit(fallback.terminationStatus)
+                }
             }
         }
 
