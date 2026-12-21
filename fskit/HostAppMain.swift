@@ -32,6 +32,16 @@ private final class SparkleDelegate: NSObject, SPUUpdaterDelegate {
     }
 }
 
+private struct RemountBlocker: Sendable {
+    let pid: Int
+    let command: String
+}
+
+private enum RemountError: Error, Sendable {
+    case busy(mountRoot: String, detail: String, blockers: [RemountBlocker])
+    case failed(String)
+}
+
 private struct DiskBinaryIdentity: Sendable, Equatable {
     let inode: UInt64
     let mtime: TimeInterval
@@ -579,11 +589,11 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
         }
     }
 
-    private func performRemount() {
+    private func performRemount(force: Bool = false) {
         guard !remountPending else { NSSound.beep(); return }
         remountPending = true
         remountItem.isEnabled = false
-        remountItem.title = "Remounting…"
+        remountItem.title = force ? "Force Remounting…" : "Remounting…"
         let mnt = self.mountRoot
         let cas = self.casRoot
 
@@ -591,20 +601,14 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
             let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
                 // 1. Unmount if currently mounted.
                 if DevFSHostApp.isMounted(mountRoot: mnt) {
-                    let umnt = Process()
-                    umnt.executableURL = URL(fileURLWithPath: "/sbin/umount")
-                    umnt.arguments = [mnt]
-                    let errPipe = Pipe()
-                    umnt.standardError = errPipe
-                    try umnt.run()
-                    let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                        .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                    umnt.waitUntilExit()
-                    if umnt.terminationStatus != 0 {
-                        let detail = errText.isEmpty ? "umount exited with status \(umnt.terminationStatus)" : errText
-                        throw NSError(domain: "app.fskit.bazel", code: Int(umnt.terminationStatus), userInfo: [
-                            NSLocalizedDescriptionKey: "Could not unmount \(mnt): \(detail).\n\nStop any active Bazel builds or shells using that directory and try again."
-                        ])
+                    if let unmountErr = DevFSHostApp.unmountBazelFS(mountRoot: mnt, force: force) {
+                        if !force {
+                            let blockers = DevFSHostApp.blockingProcesses(mountRoot: mnt)
+                            if !blockers.isEmpty || unmountErr.localizedCaseInsensitiveContains("busy") {
+                                throw RemountError.busy(mountRoot: mnt, detail: unmountErr, blockers: blockers)
+                            }
+                        }
+                        throw RemountError.failed("Could not unmount \(mnt): \(unmountErr).")
                     }
                     // Give fskitd a brief beat to retire the prior extension instance before mounting fresh.
                     try? await Task.sleep(nanoseconds: 600_000_000)
@@ -612,9 +616,7 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
 
                 // 2. Mount fresh with `-o nobrowse` (falling back without it).
                 if let mountErr = DevFSHostApp.mountBazelFS(casRoot: cas, mountRoot: mnt) {
-                    throw NSError(domain: "app.fskit.bazel", code: 1, userInfo: [
-                        NSLocalizedDescriptionKey: mountErr
-                    ])
+                    throw RemountError.failed(mountErr)
                 }
                 return ()
             }.result
@@ -636,11 +638,61 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
             case .failure(let error):
                 self.applySnapshot(self.lastSnapshot)
                 NSApplication.shared.activate(ignoringOtherApps: true)
-                let alert = NSAlert()
-                alert.alertStyle = .warning
-                alert.messageText = "Remount Failed"
-                alert.informativeText = error.localizedDescription
-                alert.runModal()
+                switch error {
+                case RemountError.busy(let busyMnt, let detail, let blockers):
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "Volume Is Busy"
+                    if blockers.isEmpty {
+                        alert.informativeText = """
+                        Could not unmount \(busyMnt): \(detail).
+
+                        Stop any active Bazel builds or shells using that directory and click Retry, or use Force Remount.
+                        """
+                    } else {
+                        let maxShown = 8
+                        var lines = blockers.prefix(maxShown).map { "• \($0.command) (pid \($0.pid))" }
+                        if blockers.count > maxShown {
+                            lines.append("• …and \(blockers.count - maxShown) more")
+                        }
+                        alert.informativeText = """
+                        Cannot unmount \(busyMnt) while active processes have files open inside it:
+
+                        \(lines.joined(separator: "\n"))
+
+                        Wait for them to finish and click Retry, or use Force Remount (active processes using the mount will be disrupted).
+                        """
+                    }
+                    alert.addButton(withTitle: "Retry")
+                    alert.addButton(withTitle: "Cancel")
+                    let forceBtn = alert.addButton(withTitle: "Force Remount")
+                    forceBtn.hasDestructiveAction = true
+                    let resp = alert.runModal()
+                    if resp == .alertFirstButtonReturn {
+                        self.performRemount(force: false)
+                        return
+                    } else if resp == .alertThirdButtonReturn {
+                        self.performRemount(force: true)
+                        return
+                    }
+                case RemountError.failed(let message):
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "Remount Failed"
+                    alert.informativeText = message
+                    alert.addButton(withTitle: "Retry")
+                    alert.addButton(withTitle: "Cancel")
+                    if alert.runModal() == .alertFirstButtonReturn {
+                        self.performRemount(force: force)
+                        return
+                    }
+                default:
+                    let alert = NSAlert()
+                    alert.alertStyle = .warning
+                    alert.messageText = "Remount Failed"
+                    alert.informativeText = error.localizedDescription
+                    alert.runModal()
+                }
                 await self.refreshMetrics(promptIfStale: false)
             }
         }
@@ -964,6 +1016,75 @@ struct DevFSHostApp {
         withExtendedLifetime((delegate, controller, menuBar)) {
             app.run()
         }
+    }
+
+    /// Lists processes currently holding open files or working directories on `mountRoot`.
+    /// Uses `lsof -F pc +f -- <mountRoot>` which queries the mount table directly without traversing the volume.
+    fileprivate static func blockingProcesses(mountRoot: String) -> [RemountBlocker] {
+        let p = Process()
+        p.executableURL = URL(fileURLWithPath: "/usr/sbin/lsof")
+        p.arguments = ["-F", "pc", "+f", "--", mountRoot]
+        let outPipe = Pipe()
+        p.standardOutput = outPipe
+        p.standardError = FileHandle.nullDevice
+        do {
+            try p.run()
+        } catch {
+            return []
+        }
+        let out = String(data: outPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
+        p.waitUntilExit()
+
+        var byPid: [Int: String] = [:]
+        var currentPid: Int?
+        for line in out.split(whereSeparator: \.isNewline) {
+            guard let first = line.first else { continue }
+            let rest = String(line.dropFirst())
+            if first == "p", let pid = Int(rest) {
+                currentPid = pid
+            } else if first == "c", let pid = currentPid, !rest.isEmpty {
+                byPid[pid] = rest
+            }
+        }
+        return byPid
+            .map { RemountBlocker(pid: $0.key, command: $0.value) }
+            .sorted {
+                let lhs = $0.command.lowercased()
+                let rhs = $1.command.lowercased()
+                return lhs == rhs ? $0.pid < $1.pid : lhs < rhs
+            }
+    }
+
+    /// Unmounts `mountRoot`. When `force` is true, runs `umount -f` with a `diskutil unmount force` fallback.
+    /// Returns `nil` on success, or an error description on failure.
+    fileprivate static func unmountBazelFS(mountRoot: String, force: Bool) -> String? {
+        func runTool(_ path: String, _ args: [String]) -> (Int32, String) {
+            let p = Process()
+            p.executableURL = URL(fileURLWithPath: path)
+            p.arguments = args
+            let pipe = Pipe()
+            p.standardOutput = pipe
+            p.standardError = pipe
+            do {
+                try p.run()
+            } catch {
+                return (-1, "Failed to launch \(path): \(error.localizedDescription)")
+            }
+            let text = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            p.waitUntilExit()
+            return (p.terminationStatus, text)
+        }
+
+        let umountArgs = force ? ["-f", mountRoot] : [mountRoot]
+        let (rc, msg) = runTool("/sbin/umount", umountArgs)
+        if rc == 0 { return nil }
+        if force {
+            let (drc, dmsg) = runTool("/usr/sbin/diskutil", ["unmount", "force", mountRoot])
+            if drc == 0 { return nil }
+            if !dmsg.isEmpty { return dmsg }
+        }
+        return msg.isEmpty ? "umount exited with status \(rc)" : msg
     }
 
     fileprivate static func isMounted(mountRoot: String) -> Bool {
