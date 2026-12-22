@@ -139,26 +139,6 @@ unsafe fn write_attr(out: *mut BazelFsAttr, a: Attr) {
 
 // ---- Lifecycle & Host Proxy ----
 
-fn pid_is_alive(pid: u32) -> bool {
-    if pid == 0 {
-        return true;
-    }
-    let Ok(cpid) = std::ffi::c_int::try_from(pid) else {
-        return true;
-    };
-    unsafe extern "C" {
-        fn kill(pid: std::ffi::c_int, sig: std::ffi::c_int) -> std::ffi::c_int;
-    }
-    // SAFETY: `kill(pid, 0)` performs a POSIX process existence probe without sending a signal.
-    let rc = unsafe { kill(cpid, 0) };
-    if rc == 0 {
-        return true;
-    }
-    // Only ESRCH (3 on macOS/BSD/Linux) confirms the PID does not exist; treat EPERM or other
-    // errors conservatively as alive so we never delete an active process's scratch files.
-    std::io::Error::last_os_error().raw_os_error() != Some(3)
-}
-
 fn exclusive_copy_file(src: &Path, dst: &Path) -> std::io::Result<()> {
     let mut reader = std::fs::File::open(src)?;
     let mut writer = std::fs::OpenOptions::new().write(true).create_new(true).open(dst)?;
@@ -221,7 +201,7 @@ pub unsafe extern "C" fn bazelfs_open_with_ros(
     let cas_path = PathBuf::from(&cas_str);
     let mount_path = opt_cstr(mount_root).map(PathBuf::from).unwrap_or_default();
     let Ok(cas) = CasStore::open(&cas_path).map(Arc::new) else { return std::ptr::null_mut(); };
-    cas.sweep_orphaned_scratch(pid_is_alive);
+    cas.sweep_prior_mount_scratch();
     if ros_port != 0 {
         cas.set_local_promoter(Some(Arc::new(HttpDiskCachePromoter::from_cas_root(cas_path.clone()))));
     }

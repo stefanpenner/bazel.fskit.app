@@ -1285,6 +1285,14 @@ impl BustTracker {
     }
 }
 
+fn bust_concurrency() -> usize {
+    std::env::var("BAZELFS_BUST_CONCURRENCY")
+        .ok()
+        .and_then(|s| s.trim().parse::<usize>().ok())
+        .map(|v| v.clamp(1, 64))
+        .unwrap_or(32)
+}
+
 #[derive(Clone)]
 struct RosVfsProxy {
     upstream: tonic::transport::Channel,
@@ -1784,7 +1792,7 @@ impl RosProxyServer {
                 views_state_path: None,
                 metrics,
                 bust_tracker: Arc::new(BustTracker::new()),
-                bust_sem: Arc::new(Semaphore::new(16)),
+                bust_sem: Arc::new(Semaphore::new(bust_concurrency())),
             };
             let listener = TcpListener::bind("127.0.0.1:0").await?;
             let addr = listener.local_addr()?;
@@ -1964,8 +1972,10 @@ pub fn run_ros_vfs_proxy_with_options(
             views_state_path,
             metrics,
             bust_tracker: Arc::new(BustTracker::new()),
-            // C24: Bound concurrent neg-bust syscalls to 16 so XNU vnode-reclaim never thundering-herds.
-            bust_sem: Arc::new(Semaphore::new(16)),
+            // C24: Bound concurrent neg-bust syscalls (default 32, override via BAZELFS_BUST_CONCURRENCY)
+            // so 16+ active build views don't queue behind a 16-slot global cap while still preventing
+            // unbounded XNU vnode-reclaim thundering herds.
+            bust_sem: Arc::new(Semaphore::new(bust_concurrency())),
         };
         let listener = TcpListener::bind(format!("127.0.0.1:{listen_port}")).await?;
         let mut builder = Server::builder()

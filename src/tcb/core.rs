@@ -1610,6 +1610,16 @@ impl FsCore {
 
     fn create_inner(&self, dir_ino: InodeId, name: &[u8], mode: u32, acquire_owner: bool) -> Result<(InodeId, Attr, Attr), FsError> {
         validate_component(name)?;
+        // Fast path for XNU neg-dentry bust probes (`O_CREAT|O_EXCL` on already-staged paths):
+        // return `AlreadyExists` (or dir validation error) under a shared read lock so bursts of
+        // concurrent `neg-bust` probes never contend on the global `state.write()` lock.
+        {
+            let st = self.state.read().unwrap();
+            let (_, d) = st.require_writable_dir(dir_ino)?;
+            if d.entries.contains_key(name) {
+                return Err(FsError::AlreadyExists);
+            }
+        }
         let mut st = self.state.write().unwrap();
         let (view_id, d) = st.require_writable_dir(dir_ino)?;
         if d.entries.contains_key(name) { return Err(FsError::AlreadyExists); }
@@ -1636,6 +1646,14 @@ impl FsCore {
 
     fn mkdir_inner(&self, dir_ino: InodeId, name: &[u8], mode: u32, acquire_owner: bool) -> Result<(InodeId, Attr, Attr), FsError> {
         validate_component(name)?;
+        // Shared-lock `AlreadyExists` fast path for directory neg-dentry bust probes.
+        {
+            let st = self.state.read().unwrap();
+            let (_, d) = st.require_writable_dir(dir_ino)?;
+            if d.entries.contains_key(name) {
+                return Err(FsError::AlreadyExists);
+            }
+        }
         let mut st = self.state.write().unwrap();
         let (view_id, d) = st.require_writable_dir(dir_ino)?;
         if d.entries.contains_key(name) { return Err(FsError::AlreadyExists); }

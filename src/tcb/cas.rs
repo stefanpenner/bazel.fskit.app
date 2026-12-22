@@ -362,6 +362,36 @@ impl CasStore {
         removed
     }
 
+    /// Exclusive mount-owner startup sweep: removes ALL prior-extension `d_<pid>_*` files in
+    /// `dirty/` and `t_<pid>_*` files in `tmp/` where `pid != current_pid`, without relying on
+    /// `kill(pid, 0)`. Avoids both macOS App Sandbox `EPERM` false-alives and OS PID recycling
+    /// leaks while strictly preserving current-process files and host-proxy `dc_<pid>_*` entries.
+    pub fn sweep_prior_mount_scratch(&self) -> usize {
+        let my_pid = std::process::id();
+        let mut removed = 0usize;
+        for (dir, prefix) in [(&self.dirty_dir, "d_"), (&self.tmp_dir, "t_")] {
+            if let Ok(entries) = fs::read_dir(dir) {
+                for e in entries.flatten() {
+                    let name = e.file_name();
+                    let s = name.to_string_lossy();
+                    let Some(rest) = s.strip_prefix(prefix) else {
+                        continue;
+                    };
+                    let Some(owner_pid) = rest.split('_').next().and_then(|p| p.parse::<u32>().ok()) else {
+                        continue;
+                    };
+                    if owner_pid == my_pid {
+                        continue;
+                    }
+                    if fs::remove_file(e.path()).is_ok() {
+                        removed += 1;
+                    }
+                }
+            }
+        }
+        removed
+    }
+
     pub fn hash_ops(&self) -> u64 {
         self.hash_ops.load(Ordering::SeqCst)
     }
@@ -894,6 +924,33 @@ mod cap_tests {
         fs::create_dir(&cas.cap_path).unwrap();
         assert!(cas.set_cap_gib(25).is_err());
         assert_eq!(cas.max_disk_bytes(), 1024 * GIB);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn sweep_prior_mount_scratch_reclaims_reused_pids_and_keeps_host_candidates() {
+        let root = std::env::temp_dir().join(format!("bazelfs-prior-sweep-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir(&root).unwrap();
+        let cas = CasStore::open_without_auto_gc(&root).unwrap();
+        let my_pid = std::process::id();
+        let other_pid = if my_pid == 1 { 2 } else { 1 }; // PID 1 is always alive (PID-reuse / EPERM case)
+
+        let stale_dirty = cas.dirty_dir().join(format!("d_{other_pid}_1"));
+        let own_dirty = cas.dirty_dir().join(format!("d_{my_pid}_1"));
+        let stale_tmp = root.join("tmp").join(format!("t_{other_pid}_1"));
+        let own_tmp = root.join("tmp").join(format!("t_{my_pid}_1"));
+        let host_dc = root.join("tmp").join(format!("dc_{other_pid}_1"));
+        for p in [&stale_dirty, &own_dirty, &stale_tmp, &own_tmp, &host_dc] {
+            fs::write(p, b"x").unwrap();
+        }
+
+        assert_eq!(cas.sweep_prior_mount_scratch(), 2);
+        assert!(!stale_dirty.exists());
+        assert!(!stale_tmp.exists());
+        assert!(own_dirty.exists());
+        assert!(own_tmp.exists());
+        assert!(host_dc.exists());
         fs::remove_dir_all(root).unwrap();
     }
 }
