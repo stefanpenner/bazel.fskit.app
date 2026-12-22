@@ -336,60 +336,48 @@ impl CasStore {
         &self.dirty_dir
     }
 
-    /// Removes orphaned `d_<pid>_*` / `t_<pid>_*` scratch files whose owning PID is confirmed dead.
-    /// Must only be invoked by the mount owner (never generic `CasStore::open()`), and never
-    /// touches files belonging to the current process, live PIDs, or unparseable names.
-    pub fn sweep_orphaned_scratch(&self, is_pid_alive: impl Fn(u32) -> bool) -> usize {
+    fn sweep_scratch_entries(
+        entries_by_dir: [(&Path, Option<&str>); 2],
+        is_pid_alive: impl Fn(u32) -> bool,
+    ) -> usize {
         let my_pid = std::process::id();
         let mut removed = 0usize;
-        for dir in [&self.dirty_dir, &self.tmp_dir] {
-            if let Ok(entries) = fs::read_dir(dir) {
-                for e in entries.flatten() {
-                    let name = e.file_name();
-                    let s = name.to_string_lossy();
-                    let Some(owner_pid) = s.split('_').nth(1).and_then(|p| p.parse::<u32>().ok()) else {
-                        continue;
-                    };
-                    if owner_pid == my_pid || is_pid_alive(owner_pid) {
-                        continue;
-                    }
-                    if fs::remove_file(e.path()).is_ok() {
-                        removed += 1;
-                    }
+        for (dir, req_prefix) in entries_by_dir {
+            let Ok(entries) = fs::read_dir(dir) else { continue; };
+            for e in entries.flatten() {
+                let name = e.file_name();
+                let s = name.to_string_lossy();
+                let pid_str = match req_prefix {
+                    Some(p) => s.strip_prefix(p).and_then(|rest| rest.split('_').next()),
+                    None => s.split('_').nth(1),
+                };
+                let Some(owner_pid) = pid_str.and_then(|p| p.parse::<u32>().ok()) else {
+                    continue;
+                };
+                if owner_pid == my_pid || is_pid_alive(owner_pid) {
+                    continue;
+                }
+                if fs::remove_file(e.path()).is_ok() {
+                    removed += 1;
                 }
             }
         }
         removed
     }
 
+    /// Removes orphaned `d_<pid>_*` / `t_<pid>_*` scratch files whose owning PID is confirmed dead.
+    /// Must only be invoked by the mount owner (never generic `CasStore::open()`), and never
+    /// touches files belonging to the current process, live PIDs, or unparseable names.
+    pub fn sweep_orphaned_scratch(&self, is_pid_alive: impl Fn(u32) -> bool) -> usize {
+        Self::sweep_scratch_entries([(&self.dirty_dir, None), (&self.tmp_dir, None)], is_pid_alive)
+    }
+
     /// Exclusive mount-owner startup sweep: removes ALL prior-extension `d_<pid>_*` files in
     /// `dirty/` and `t_<pid>_*` files in `tmp/` where `pid != current_pid`, without relying on
-    /// `kill(pid, 0)`. Avoids both macOS App Sandbox `EPERM` false-alives and OS PID recycling
-    /// leaks while strictly preserving current-process files and host-proxy `dc_<pid>_*` entries.
+    /// `kill(pid, 0)`. Avoids macOS App Sandbox `EPERM` false-alives and OS PID recycling leaks
+    /// while preserving current-process files and host-proxy `dc_<pid>_*` entries.
     pub fn sweep_prior_mount_scratch(&self) -> usize {
-        let my_pid = std::process::id();
-        let mut removed = 0usize;
-        for (dir, prefix) in [(&self.dirty_dir, "d_"), (&self.tmp_dir, "t_")] {
-            if let Ok(entries) = fs::read_dir(dir) {
-                for e in entries.flatten() {
-                    let name = e.file_name();
-                    let s = name.to_string_lossy();
-                    let Some(rest) = s.strip_prefix(prefix) else {
-                        continue;
-                    };
-                    let Some(owner_pid) = rest.split('_').next().and_then(|p| p.parse::<u32>().ok()) else {
-                        continue;
-                    };
-                    if owner_pid == my_pid {
-                        continue;
-                    }
-                    if fs::remove_file(e.path()).is_ok() {
-                        removed += 1;
-                    }
-                }
-            }
-        }
-        removed
+        Self::sweep_scratch_entries([(&self.dirty_dir, Some("d_")), (&self.tmp_dir, Some("t_"))], |_| false)
     }
 
     pub fn hash_ops(&self) -> u64 {
