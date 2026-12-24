@@ -1924,7 +1924,7 @@ pub fn run_ros_vfs_proxy_with_options(
         if !disk_caches.is_empty() {
             eprintln!("bazel.fskit: local Bazel --disk_cache fallback enabled: {disk_caches:?}");
         }
-        let _ = spawn_http_metrics_server(metrics_port, move |method, path| {
+        let spawned = spawn_http_metrics_server(metrics_port, move |method, path| {
             proxy_http_with_disk_cache(
                 method,
                 path,
@@ -1935,6 +1935,9 @@ pub fn run_ros_vfs_proxy_with_options(
                 clone_fn.as_ref(),
             )
         });
+        if let Err(e) = spawned {
+            eprintln!("bazel.fskit: no metrics, cannot listen on 127.0.0.1:{metrics_port}: {e}");
+        }
     }
     let rt = tokio::runtime::Builder::new_multi_thread().worker_threads(8).enable_all().build()?;
     rt.block_on(async move {
@@ -1969,7 +1972,9 @@ pub fn run_ros_vfs_proxy_with_options(
             // C24: Bound concurrent neg-bust syscalls to prevent XNU vnode-reclaim thundering herds.
             bust_sem: Arc::new(Semaphore::new(BUST_CONCURRENCY)),
         };
-        let listener = TcpListener::bind(format!("127.0.0.1:{listen_port}")).await?;
+        let listener = TcpListener::bind(format!("127.0.0.1:{listen_port}")).await.map_err(|e| {
+            std::io::Error::new(e.kind(), format!("cannot listen on 127.0.0.1:{listen_port}: {e}"))
+        })?;
         let mut builder = Server::builder()
             .tcp_nodelay(true)
             .concurrency_limit_per_connection(512)

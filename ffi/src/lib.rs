@@ -305,7 +305,10 @@ pub unsafe extern "C" fn bazelfs_run_ros_proxy_ex(
         experimental_local_reapi,
     ) {
         Ok(()) => 0,
-        Err(_) => 5,
+        Err(e) => {
+            eprintln!("bazel.fskit: ROS proxy stopped: {e}");
+            5
+        }
     }
 }
 
@@ -964,5 +967,34 @@ mod tests {
             bazelfs_close(h);
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[cfg(test)]
+mod bind_failure_tests {
+    use super::*;
+
+    /// The host must name the port and the reason when it cannot bind (not a silent exit 5).
+    #[test]
+    fn bind_failure_prints_port_and_reason() {
+        const PORT_VAR: &str = "BAZELFS_TEST_TAKEN_PORT";
+        if let Ok(port) = std::env::var(PORT_VAR) {
+            let mnt = std::ffi::CString::new("/nonexistent-bazelfs-mnt").unwrap();
+            let rc = unsafe {
+                bazelfs_run_ros_proxy_ex(port.parse().unwrap(), 1, mnt.as_ptr(), std::ptr::null(), 0, 0, false)
+            };
+            std::process::exit(rc);
+        }
+        let taken = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = taken.local_addr().unwrap().port();
+        let out = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "bind_failure_tests::bind_failure_prints_port_and_reason", "--nocapture"])
+            .env(PORT_VAR, port.to_string())
+            .output()
+            .unwrap();
+        let err = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(5), "stderr: {err}");
+        assert!(err.contains(&format!("127.0.0.1:{port}")), "stderr lacks the port: {err:?}");
+        assert!(err.contains("Address already in use"), "stderr lacks the reason: {err:?}");
     }
 }

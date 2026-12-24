@@ -39,7 +39,6 @@ private struct RemountBlocker: Sendable {
 
 private enum RemountError: Error, Sendable {
     case busy(mountRoot: String, detail: String, blockers: [RemountBlocker])
-    case failed(String)
 }
 
 private struct DiskBinaryIdentity: Sendable, Equatable {
@@ -184,6 +183,7 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
     private let presets = [10, 25, 50, 100, 200]
     private var controlPending = false
     private var remountPending = false
+    private let supervisor: MountSupervisor
     private var refreshInFlight = false
     private var promptedDiskSignature: String?
     private var lastSnapshot = MenuSnapshot()
@@ -209,7 +209,8 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
     private let customCapItem = NSMenuItem(title: "Custom…", action: #selector(customCap), keyEquivalent: "")
     private let remountItem = NSMenuItem(title: "Remount Volume…", action: #selector(remountVolumeManual), keyEquivalent: "r")
 
-    init(mountRoot: String, casRoot: String, listenPort: UInt16, metricsPort: UInt16, extMetricsPort: UInt16, updater: SPUStandardUpdaterController?, experimentalLocalReapi: Bool) {
+    init(mountRoot: String, casRoot: String, listenPort: UInt16, metricsPort: UInt16, extMetricsPort: UInt16, updater: SPUStandardUpdaterController?, experimentalLocalReapi: Bool, supervisor: MountSupervisor) {
+        self.supervisor = supervisor
         self.mountRoot = mountRoot
         self.casRoot = casRoot
         self.listenPort = listenPort
@@ -614,35 +615,14 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
     }
 
     private func performRemount(force: Bool = false) {
-        guard !remountPending else { NSSound.beep(); return }
+        guard !remountPending, let remount = supervisor.beginRemount(force: force) else { NSSound.beep(); return }
         remountPending = true
         remountItem.isEnabled = false
         remountItem.title = force ? "Force Remounting…" : "Remounting…"
-        let mnt = self.mountRoot
-        let cas = self.casRoot
 
         Task { [weak self] in
             let result: Result<Void, Error> = await Task.detached(priority: .userInitiated) {
-                // 1. Unmount if currently mounted.
-                if BazelFSHostApp.isMounted(mountRoot: mnt) {
-                    if let unmountErr = BazelFSHostApp.unmountBazelFS(mountRoot: mnt, force: force) {
-                        if !force {
-                            let blockers = BazelFSHostApp.blockingProcesses(mountRoot: mnt)
-                            if !blockers.isEmpty || unmountErr.localizedCaseInsensitiveContains("busy") {
-                                throw RemountError.busy(mountRoot: mnt, detail: unmountErr, blockers: blockers)
-                            }
-                        }
-                        throw RemountError.failed("Could not unmount \(mnt): \(unmountErr).")
-                    }
-                    // Give fskitd a brief beat to retire the prior extension instance before mounting fresh.
-                    try? await Task.sleep(nanoseconds: 600_000_000)
-                }
-
-                // 2. Mount fresh with `-o nobrowse` (falling back without it).
-                if let mountErr = BazelFSHostApp.mountBazelFS(casRoot: cas, mountRoot: mnt) {
-                    throw RemountError.failed(mountErr)
-                }
-                return ()
+                try remount()
             }.result
 
             guard let self else { return }
@@ -699,7 +679,7 @@ private final class MenuBarController: NSObject, NSMenuDelegate {
                         self.performRemount(force: true)
                         return
                     }
-                case RemountError.failed(let message):
+                case MountError.failed(let message):
                     let alert = NSAlert()
                     alert.alertStyle = .warning
                     alert.messageText = "Remount Failed"
@@ -890,9 +870,9 @@ struct BazelFSHostApp {
                 ?? "\(home)/.bazel/mnt"
         )
         let listenPort = UInt16(argValue(args, "--port") ?? env["BAZELFS_PORT"] ?? "")
-            ?? fileCfg.listen_port ?? 8980
+            ?? fileCfg.listen_port ?? DefaultPorts.hostListen
         let upstreamPort = UInt16(argValue(args, "--upstream-port") ?? env["BAZELFS_UPSTREAM_PORT"] ?? "")
-            ?? fileCfg.ros_port ?? 8981
+            ?? fileCfg.ros_port ?? DefaultPorts.extensionRos
         let metricsPort = UInt16(argValue(args, "--metrics-port") ?? env["BAZELFS_METRICS_PORT"] ?? "")
             ?? fileCfg.metrics_port ?? 9108
         let extMetricsPort = UInt16(env["BAZELFS_EXT_METRICS_PORT"] ?? "")
@@ -957,6 +937,7 @@ struct BazelFSHostApp {
             print("  --port <u16>                  Bazel ROS listen port (default: 8980, env: BAZELFS_PORT)")
             print("  --metrics-port <u16>          Prometheus HTTP port (default: 9108, env: BAZELFS_METRICS_PORT)")
             print("  --experimental-local-reapi    Enable opt-in local REAPI v2 cache on listen_port (env: BAZELFS_EXPERIMENTAL_LOCAL_REAPI=1)")
+            print("--serve mounts a lost volume again. To keep it unmounted, create <cas>/\(MountPolicy.holdFileName).")
             RunLoop.main.run(until: Date(timeIntervalSinceNow: 0.1))
             return
         }
@@ -969,12 +950,19 @@ struct BazelFSHostApp {
         let portPath = URL(fileURLWithPath: casRoot).appendingPathComponent("proxy_metrics_port")
         try? "\(metricsPort)\n".write(to: portPath, atomically: true, encoding: .utf8)
 
-        // Mount bazelfs via FSKit V3 if not already mounted at mountRoot.
-        if !isMounted(mountRoot: mountRoot) {
-            if let mountErr = mountBazelFS(casRoot: casRoot, mountRoot: mountRoot) {
-                fputs("bazel.fskit.app: \(mountErr)\n", stderr)
-                exit(1)
-            }
+        // Mount bazelfs via FSKit V3 unless held, then mount it again when it is lost.
+        let supervisor: MountSupervisor
+        do {
+            supervisor = try MountSupervisor.start(
+                casRoot: casRoot, mountPoint: mountRoot,
+                mount: { [casRoot, mountRoot] in mountBazelFS(casRoot: casRoot, mountRoot: mountRoot) },
+                unmount: { [mountRoot] force in try unmountForRemount(mountRoot: mountRoot, force: force) })
+        } catch MountError.failed(let mountErr) {
+            fputs("bazel.fskit.app: \(mountErr)\n", stderr)
+            exit(1)
+        } catch {
+            fputs("bazel.fskit.app: \(error)\n", stderr)
+            exit(1)
         }
 
         let reapiBanner = experimentalLocalReapi ? ", experimental local REAPI v2 cache ENABLED" : ""
@@ -994,7 +982,8 @@ struct BazelFSHostApp {
                     metricsPort: metricsPort,
                     enableAutoUpdate: enableAutoUpdate,
                     enableMenuBar: enableMenuBar,
-                    experimentalLocalReapi: experimentalLocalReapi
+                    experimentalLocalReapi: experimentalLocalReapi,
+                    supervisor: supervisor
                 )
             }
         } else {
@@ -1031,7 +1020,8 @@ struct BazelFSHostApp {
         metricsPort: UInt16,
         enableAutoUpdate: Bool,
         enableMenuBar: Bool,
-        experimentalLocalReapi: Bool
+        experimentalLocalReapi: Bool,
+        supervisor: MountSupervisor
     ) {
         let app = NSApplication.shared
         app.setActivationPolicy(.accessory)
@@ -1055,7 +1045,7 @@ struct BazelFSHostApp {
         let menuBar = enableMenuBar
             ? MenuBarController(mountRoot: mountRoot, casRoot: casRoot, listenPort: listenPort,
                                 metricsPort: metricsPort, extMetricsPort: extMetricsPort, updater: controller,
-                                experimentalLocalReapi: experimentalLocalReapi)
+                                experimentalLocalReapi: experimentalLocalReapi, supervisor: supervisor)
             : nil
         withExtendedLifetime((delegate, controller, menuBar)) {
             app.run()
@@ -1131,20 +1121,15 @@ struct BazelFSHostApp {
         return msg.isEmpty ? "umount exited with status \(rc)" : msg
     }
 
-    fileprivate static func isMounted(mountRoot: String) -> Bool {
-        let check = Process()
-        check.executableURL = URL(fileURLWithPath: "/sbin/mount")
-        let pipe = Pipe()
-        check.standardOutput = pipe
-        check.standardError = FileHandle.nullDevice
-        do {
-            try check.run()
-        } catch {
-            return false
+    private static func unmountForRemount(mountRoot: String, force: Bool) throws {
+        guard let unmountErr = unmountBazelFS(mountRoot: mountRoot, force: force) else { return }
+        if !force {
+            let blockers = blockingProcesses(mountRoot: mountRoot)
+            if !blockers.isEmpty || unmountErr.localizedCaseInsensitiveContains("busy") {
+                throw RemountError.busy(mountRoot: mountRoot, detail: unmountErr, blockers: blockers)
+            }
         }
-        let out = String(data: pipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8) ?? ""
-        check.waitUntilExit()
-        return out.contains(" on \(mountRoot) (bazelfs,")
+        throw MountError.failed("Could not unmount \(mountRoot): \(unmountErr).")
     }
 
     /// Mounts `bazelfs` at `mountRoot` with `-o nobrowse` (retrying without it on error).

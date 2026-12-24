@@ -20,6 +20,8 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       - name: Run workspace release tests
         run: cargo test --workspace --release
+      - name: Run host mount and port tests
+        run: ./scripts/test_swift.sh
       - name: Run offline TCB microbenchmark & scaling gate
         run: cargo test --release --test bench_tcb_gate -- --nocapture
       - name: Run strict clippy

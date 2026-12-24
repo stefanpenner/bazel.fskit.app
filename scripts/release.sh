@@ -94,6 +94,7 @@ if [[ "${BAZELFS_SKIP_TESTS:-0}" != "1" ]]; then
   echo "==> Running Rust workspace & FFI release tests & clippy..."
   cargo test --workspace --release
   cargo test --release --manifest-path ffi/Cargo.toml
+  "$REPO_ROOT/scripts/test_swift.sh"
   cargo clippy --workspace --release --all-targets -- -D warnings
 fi
 

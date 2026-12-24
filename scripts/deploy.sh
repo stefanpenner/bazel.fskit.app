@@ -46,6 +46,7 @@ if [[ "${BAZELFS_SKIP_TESTS:-0}" != "1" ]]; then
   echo "==> Running Rust workspace release tests & clippy..."
   cargo test --workspace --release
   cargo clippy --workspace --release --all-targets -- -D warnings
+  "$REPO_ROOT/scripts/test_swift.sh"
 fi
 
 echo "==> Building libbazelfs_ffi.a (release)..."

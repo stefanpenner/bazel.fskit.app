@@ -19,6 +19,9 @@ targets:
     platform: macOS
     sources:
       - path: HostAppMain.swift
+      - path: DefaultPorts.swift
+      - path: MountPolicy.swift
+      - path: MountSupervisor.swift
       - path: AppIcon.icns
         buildPhase: resources
     settings:
@@ -50,6 +53,7 @@ targets:
     platform: macOS
     sources:
       - path: BazelFSVolume.swift
+      - path: DefaultPorts.swift
       - path: BazelFSExtension.swift
       - path: FSKitHashFix.m
       - path: FSKitFastPack.m
