@@ -79,7 +79,7 @@ public final class BazelFSVolume: FSVolume,
 
     public struct RosConfig {
         public var mountRoot: String = ""
-        public var rosPort: UInt16 = 8980
+        public var rosPort: UInt16 = DefaultPorts.extensionRos
         public var remoteCache: String = ""
         public var headerKey: String = ""
         public var headerVal: String = ""

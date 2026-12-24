@@ -105,6 +105,14 @@ To run automatically at login, copy [`examples/app.fskit.bazel.plist.example`](e
 launchctl bootstrap gui/$(id -u) ~/Library/LaunchAgents/app.fskit.bazel.plist
 ```
 
+`--serve` mounts the volume again when it is lost, with a delay from 5 s to 300 s after failures. Any unmount that the host did not make counts as lost. A volume that is still listed but no longer answers is not detected: use **Remount** in the menu. The host never unmounts a volume on its own. To keep the volume unmounted, create the hold file, then unmount:
+
+```bash
+touch ~/.bazel/cas/mount-hold && umount ~/.bazel/mnt
+```
+
+Delete `~/.bazel/cas/mount-hold` to let the host mount again.
+
 ### 4. Enable in `~/.bazelrc`
 
 ```bazelrc
