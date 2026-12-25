@@ -4,7 +4,7 @@ resolver = "3"
 
 [package]
 name = "bazelfs"
-version = "0.4.1"
+version = "0.4.2"
 edition = "2024"
 license = "MIT"
 description = "Minimal-TCB content-addressed Apple FSKit V3 filesystem for Bazel Remote Output Service"
