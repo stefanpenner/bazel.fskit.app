@@ -967,28 +967,38 @@ struct BazelFSHostApp {
 
         let reapiBanner = experimentalLocalReapi ? ", experimental local REAPI v2 cache ENABLED" : ""
         fputs("bazel.fskit.app: serving ROS on 127.0.0.1:\(listenPort) -> 127.0.0.1:\(upstreamPort)\(reapiBanner), Prometheus on http://127.0.0.1:\(metricsPort)/metrics (mnt=\(mountRoot))\n", stderr)
+        // Prevent macOS App Nap / Darwin background throttling (PRI=20T) from starving ROS gRPC
+        // and XNU negative-dentry bust syscalls when running as a windowless LSUIElement daemon.
+        let activity = ProcessInfo.processInfo.beginActivity(
+            options: [.userInitiatedAllowingIdleSystemSleep, .latencyCritical],
+            reason: "Serve Bazel ROS gRPC and FSKit VFS coherency"
+        )
         let enableMenuBar = env["BAZELFS_NO_MENUBAR"] != "1"
         if enableAutoUpdate || enableMenuBar {
             Thread.detachNewThread {
                 let rc = bazelfs_run_ros_proxy_ex(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort, experimentalLocalReapi)
                 exit(rc)
             }
-            MainActor.assumeIsolated {
-                runBackgroundAppLoop(
-                    mountRoot: mountRoot,
-                    casRoot: casRoot,
-                    extMetricsPort: extMetricsPort,
-                    listenPort: listenPort,
-                    metricsPort: metricsPort,
-                    enableAutoUpdate: enableAutoUpdate,
-                    enableMenuBar: enableMenuBar,
-                    experimentalLocalReapi: experimentalLocalReapi,
-                    supervisor: supervisor
-                )
+            withExtendedLifetime(activity) {
+                MainActor.assumeIsolated {
+                    runBackgroundAppLoop(
+                        mountRoot: mountRoot,
+                        casRoot: casRoot,
+                        extMetricsPort: extMetricsPort,
+                        listenPort: listenPort,
+                        metricsPort: metricsPort,
+                        enableAutoUpdate: enableAutoUpdate,
+                        enableMenuBar: enableMenuBar,
+                        experimentalLocalReapi: experimentalLocalReapi,
+                        supervisor: supervisor
+                    )
+                }
             }
         } else {
-            let rc = bazelfs_run_ros_proxy_ex(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort, experimentalLocalReapi)
-            exit(rc)
+            withExtendedLifetime(activity) {
+                let rc = bazelfs_run_ros_proxy_ex(listenPort, upstreamPort, mountRoot, casRoot, metricsPort, extMetricsPort, experimentalLocalReapi)
+                exit(rc)
+            }
         }
     }
 

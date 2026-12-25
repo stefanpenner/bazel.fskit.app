@@ -13,6 +13,8 @@
     <true/>
     <key>KeepAlive</key>
     <true/>
+    <key>ProcessType</key>
+    <string>Interactive</string>
     <key>StandardOutPath</key>
     <string>/Users/<YOUR_USER>/.bazel/logs/host.stdout.log</string>
     <key>StandardErrorPath</key>

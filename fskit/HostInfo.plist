@@ -26,6 +26,8 @@
     <string>27.0</string>
     <key>LSUIElement</key>
     <true/>
+    <key>NSAppSleepDisabled</key>
+    <true/>
     <key>SUFeedURL</key>
     <string>https://github.com/stefanpenner/bazel.fskit.app/releases/latest/download/appcast.xml</string>
     <key>SUPublicEDKey</key>
