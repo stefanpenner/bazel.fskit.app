@@ -828,12 +828,10 @@ pub fn resolve_proxy_metrics_port(cas_root: &Path) -> u16 {
     {
         return p;
     }
-    for name in ["config.json"] {
-        if let Ok(text) = std::fs::read_to_string(cas_root.join(name))
-            && let Some(p) = extract_json_u16_field(&text, "metrics_port")
-        {
-            return p;
-        }
+    if let Ok(text) = std::fs::read_to_string(cas_root.join("config.json"))
+        && let Some(p) = extract_json_u16_field(&text, "metrics_port")
+    {
+        return p;
     }
     9108
 }
@@ -977,14 +975,11 @@ pub fn discover_bazel_disk_caches(cas_root: Option<&Path>) -> Vec<PathBuf> {
             candidates.push(expand(part));
         }
     }
-    if let Some(cr) = cas_root {
-        for name in ["config.json"] {
-            if let Ok(text) = std::fs::read_to_string(cr.join(name))
-                && let Some(val) = extract_json_string_field(&text, "disk_cache")
-            {
-                candidates.push(expand(&val));
-            }
-        }
+    if let Some(cr) = cas_root
+        && let Ok(text) = std::fs::read_to_string(cr.join("config.json"))
+        && let Some(val) = extract_json_string_field(&text, "disk_cache")
+    {
+        candidates.push(expand(&val));
     }
     if let Some(h) = &home {
         if let Ok(rc) = std::fs::read_to_string(h.join(".bazelrc")) {
