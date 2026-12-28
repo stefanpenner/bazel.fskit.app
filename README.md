@@ -43,7 +43,14 @@ Measured on Apple M4 Pro, macOS 27.0, Bazel 9.3.3 (`sc-rs` 30-crate Rust workspa
 | **Incremental edit → rebuild → test** | ~1.6 s | **1.36–1.58 s** | `InitialOutputPathContents` skips clean tree scans |
 | **Clean 542-action remote-cache build** | 21.4 s | **27.8 s** | **7.3 s** warm analysis (`+6.4 s` cold) |
 | **`readdir` 500-entry dir** | 248 µs | **735 µs** | ObjC fast-pack (`16.9 µs` Rust TCB; rest is FSKit IPC) |
-| **AppleDouble `._*` / `sudo` / sleep hangs** | No / No / No | **No / No / No** | Loopback NFSv3 requires `sudo`, emits `._*`, and hangs on sleep |
+| **AppleDouble `._*` / `sudo` / sleep hangs** | No / No / No | **No / No / No** | Loopback NFSv3 requires `sudo`, emits `._*`, and hangs on sleep (see `bb_clientd` / NFSv4 below) |
+
+### Why FSKit V3 instead of `bb_clientd` (NFSv4)?
+
+[`bb_clientd`](https://github.com/buildbarn/bb-clientd) solves the same Bazel Remote Output Service problem on macOS using an embedded loopback NFSv4 server. NFSv4 improves on NFSv3 with compound RPCs and optional `namedattr` support (disabled by default in macOS `mount_nfs`), but still routes calls through macOS's network NFS client, XDR marshaling, attribute revalidation, and stateless file-handle lifetimes.
+
+- **Choose `bazel.fskit.app`** on Apple Silicon macOS 27.0+ (Bazel 9.3+) for direct kernel-to-userspace FSKit V3 calls, `XattrHandler` digest reads (`~60 µs` for `bazelfs.sha256`, zero `._*` AppleDouble files), exact kernel vnode reclamation, a small `#![forbid(unsafe_code)]` Rust core, and a signed Mac menu bar app with a short JSON config.
+- **Choose `bb_clientd`** if you need Linux (FUSE), older macOS releases, hardlinks, browseable `cas/`/`scratch/` trees, or a full gRPC caching proxy.
 
 ### Trade-offs
 
