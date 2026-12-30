@@ -64,6 +64,8 @@ targets:
         com.apple.security.app-sandbox: true
         com.apple.security.network.client: true
         com.apple.security.network.server: true
+        com.apple.security.temporary-exception.files.absolute-path.read-write:
+          - "/Volumes/"
     settings:
       base:
         INFOPLIST_FILE: Info.plist
