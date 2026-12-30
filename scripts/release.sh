@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-set -euo pipefail
+set -Eeuo pipefail
+trap 'rc=$?; echo "ERROR: release.sh failed (rc=$rc) at line ${LINENO}: ${BASH_COMMAND}" >&2' ERR
 
 # Build, Developer ID sign, notarize, Sparkle-sign, and publish bazel.fskit.app to GitHub Releases.
 # Hosting:
